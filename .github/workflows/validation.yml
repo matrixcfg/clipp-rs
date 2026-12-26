@@ -24,6 +24,11 @@ on:
       - 'packaging/**'
       - 'assets/licenses/**'
   workflow_dispatch:
+    inputs:
+      macos_only:
+        description: Run only the two native macOS jobs (no release proof)
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -32,7 +37,7 @@ concurrency:
 
 jobs:
   windows:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: "!inputs.macos_only && (github.event_name != 'pull_request' || !github.event.pull_request.draft)"
     runs-on: windows-2025
     timeout-minutes: 90
     env:
@@ -100,7 +105,7 @@ jobs:
           compression-level: 0
 
   linux:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: "!inputs.macos_only && (github.event_name != 'pull_request' || !github.event.pull_request.draft)"
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -148,6 +153,38 @@ jobs:
           path: target/validated-linux/
           if-no-files-found: error
           compression-level: 0
+
+  macos:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      CLIPP_UPDATE_PUBLIC_KEY: ${{ vars.CLIPP_UPDATE_PUBLIC_KEY }}
+      CLIPP_SCOPE: validation-${{ github.run_id }}
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Confirm native architecture and toolchain
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          xcrun --show-sdk-version
+          rustc -vV
+      - name: Test native settings, installation paths and private IPC
+        run: |
+          cargo test --locked -p clipp-protocol
+          cargo clippy --locked -p clipp-protocol --all-targets -- -D warnings
 
   desktop:
     needs: [windows, linux]
