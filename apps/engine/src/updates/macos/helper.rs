@@ -9,7 +9,7 @@ use std::{
     io::{self, Read},
     os::unix::{
         ffi::OsStrExt,
-        fs::{MetadataExt, PermissionsExt},
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -23,6 +23,8 @@ pub struct Prepared {
     installed: PathBuf,
     staging: TempDir,
     digest: [u8; 32],
+    original: File,
+    replacement: File,
 }
 
 pub async fn prepare(stage: TempDir, version: &Version, json: &[u8]) -> Result<Prepared> {
@@ -31,25 +33,36 @@ pub async fn prepare(stage: TempDir, version: &Version, json: &[u8]) -> Result<P
     // Keep the lock on the original download while the disk image driver
     // opens its own read-only snapshot. Recheck that exact copy first.
     let image = snapshot(stage.path())?;
-    release.verify_setup(File::open(&image)?, &manifest::public_key()?, || Ok(()))?;
+    release.verify_setup(regular_file(&image)?, &manifest::public_key()?, || Ok(()))?;
     unpack(&image, version, installed)
 }
 
 fn snapshot(stage: &Path) -> Result<TempPath> {
-    let source = stage.join("package");
-    let meta = source.symlink_metadata()?;
-    ensure!(
-        meta.is_file() && meta.len() <= manifest::SETUP_LIMIT,
-        "Invalid disk image"
-    );
+    let source = regular_file(&stage.join("package"))?;
+    let meta = source.metadata()?;
+    ensure!(meta.len() <= manifest::SETUP_LIMIT, "Invalid disk image");
     require_space(stage, meta.len())?;
     let mut image = tempfile::Builder::new().suffix(".dmg").tempfile_in(stage)?;
-    let bytes = io::copy(&mut File::open(source)?.take(meta.len() + 1), &mut image)?;
+    let bytes = io::copy(&mut source.take(meta.len() + 1), &mut image)?;
     ensure!(bytes == meta.len(), "The disk image changed during staging");
     image
         .as_file()
         .set_permissions(fs::Permissions::from_mode(0o400))?;
     Ok(image.into_temp_path())
+}
+
+fn regular_file(path: &Path) -> Result<File> {
+    ensure!(path.symlink_metadata()?.is_file(), "Invalid update file");
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.nlink() == 1,
+        "Unexpected link or device in the update"
+    );
+    Ok(file)
 }
 
 fn require_space(dir: &Path, bytes: u64) -> Result<()> {
@@ -94,11 +107,7 @@ fn unpack(image: &Path, version: &Version, installed: PathBuf) -> Result<Prepare
         .arg(mount.path()))?;
     let digest = copy?;
     validate(&next, version)?;
-    Ok(Prepared {
-        installed,
-        staging,
-        digest,
-    })
+    Prepared::new(installed, staging, digest)
 }
 
 fn run(command: &mut Command) -> Result<()> {
@@ -152,7 +161,8 @@ fn validate(app: &Path, version: &Version) -> Result<()> {
     for tool in ["clipp-engine", "clipp-dashboard", "ffmpeg", "ffprobe"] {
         let file = app.join("Contents/MacOS").join(tool);
         let mut header = [0; 8];
-        File::open(&file)?.read_exact(&mut header)?;
+        let mut file = regular_file(&file)?;
+        file.read_exact(&mut header)?;
         ensure!(
             header[..4] == 0xfeedfacfu32.to_le_bytes()
                 && header[4..] == CPU_TYPE.to_le_bytes()
@@ -182,16 +192,14 @@ fn bundle_digest(app: &Path) -> Result<([u8; 32], u64)> {
                 digest.update(b"d");
                 size = size.saturating_add(hash(&entry.path(), digest)?);
             } else {
-                ensure!(
-                    meta.is_file(),
-                    "Unexpected link or device in the application"
-                );
+                let file = regular_file(&entry.path())?;
+                let meta = file.metadata()?;
                 digest.update(b"f");
                 digest.update((meta.mode() & 0o111).to_le_bytes());
                 digest.update(meta.len().to_le_bytes());
                 size = size.saturating_add(meta.len());
                 ensure!(
-                    io::copy(&mut File::open(entry.path())?, digest)? == meta.len(),
+                    io::copy(&mut file.take(meta.len().saturating_add(1)), digest)? == meta.len(),
                     "Application changed while verifying"
                 );
             }
@@ -204,6 +212,22 @@ fn bundle_digest(app: &Path) -> Result<([u8; 32], u64)> {
 }
 
 impl Prepared {
+    fn new(installed: PathBuf, staging: TempDir, digest: [u8; 32]) -> Result<Self> {
+        let directory = |path: &Path| {
+            File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(path)
+        };
+        Ok(Self {
+            original: directory(&installed)?,
+            replacement: directory(&staging.path().join(BUNDLE))?,
+            installed,
+            staging,
+            digest,
+        })
+    }
+
     pub fn alive(&self) -> Result<()> {
         ensure!(
             installation::running()?.dir == self.installed,
@@ -233,9 +257,18 @@ impl Prepared {
             bundle_digest(&next)?.0 == self.digest,
             "The staged application changed after verification"
         );
+        // A Finder copy or move may have replaced either directory while
+        // hashing the files, or during a failed launch. A rollback must
+        // never remove an unrelated app now occupying the same path.
+        check_directory(&self.installed, &self.original)?;
+        check_directory(&next, &self.replacement)?;
         swap(&self.installed, &next)?;
-        if let Err(launch_error) = launch(&self.installed) {
-            if let Err(restore_error) = swap(&self.installed, &next) {
+        let swapped = || -> Result<()> {
+            check_directory(&self.installed, &self.replacement)?;
+            check_directory(&next, &self.original)
+        };
+        if let Err(launch_error) = swapped().and_then(|_| launch(&self.installed)) {
+            if let Err(restore_error) = swapped().and_then(|_| swap(&self.installed, &next)) {
                 // Never let TempDir remove the only copy of the old app.
                 let backup = self.staging.keep().join(BUNDLE);
                 bail!(
@@ -247,6 +280,16 @@ impl Prepared {
         }
         Ok(())
     }
+}
+
+fn check_directory(path: &Path, expected: &File) -> Result<()> {
+    let actual = path.symlink_metadata()?;
+    let expected = expected.metadata()?;
+    ensure!(
+        actual.is_dir() && actual.dev() == expected.dev() && actual.ino() == expected.ino(),
+        "Application changed during update"
+    );
+    Ok(())
 }
 
 fn swap(installed: &Path, staged: &Path) -> Result<()> {

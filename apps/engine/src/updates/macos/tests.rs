@@ -9,11 +9,7 @@ fn prepare_test(root: &Path) -> Result<Prepared> {
     let installed = root.join("My renamed app.app");
     fs::create_dir(&installed)?;
     fs::write(installed.join("version"), "old")?;
-    Ok(Prepared {
-        installed,
-        staging,
-        digest: bundle_digest(&next)?.0,
-    })
+    Prepared::new(installed, staging, bundle_digest(&next)?.0)
 }
 
 #[test]
@@ -43,6 +39,50 @@ fn failed_relaunch_restores_the_original_bundle() -> Result<()> {
         bail!("Launch failed")
     });
     assert!(attempted && result.is_err());
+    assert_eq!(fs::read(installed.join("version"))?, b"old");
+    Ok(())
+}
+
+#[test]
+fn replacement_and_rollback_both_preserve_an_unrelated_application() -> Result<()> {
+    for before_launch in [true, false] {
+        let root = tempfile::tempdir()?;
+        let job = prepare_test(root.path())?;
+        let installed = job.installed.clone();
+        let backup = job.staging.path().join(BUNDLE);
+        let moved = root.path().join("moved.app");
+        let substitute = || -> Result<()> {
+            fs::rename(&installed, &moved)?;
+            fs::create_dir(&installed)?;
+            fs::write(installed.join("version"), "unrelated")?;
+            Ok(())
+        };
+        if before_launch {
+            substitute()?;
+        }
+        let result = job.replace(|_| {
+            assert!(!before_launch);
+            substitute()?;
+            bail!("Launch interrupted")
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(installed.join("version"))?, b"unrelated");
+        let old = if before_launch { moved } else { backup };
+        assert_eq!(fs::read(old.join("version"))?, b"old");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_hard_link_to_the_same_bytes_is_not_a_private_replacement() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let job = prepare_test(root.path())?;
+    let installed = job.installed.clone();
+    fs::hard_link(
+        job.staging.path().join(BUNDLE).join("version"),
+        root.path().join("outside"),
+    )?;
+    assert!(job.replace(|_| panic!("Unverified launch")).is_err());
     assert_eq!(fs::read(installed.join("version"))?, b"old");
     Ok(())
 }
