@@ -181,10 +181,16 @@ jobs:
           test "$(uname -m)" = "${{ matrix.arch }}"
           xcrun --show-sdk-version
           rustc -vV
-      - name: Test native settings, installation paths and private IPC
+      - name: Check native recorder interfaces against the installed SDK
         run: |
-          cargo test --locked -p clipp-protocol
-          cargo clippy --locked -p clipp-protocol --all-targets -- -D warnings
+          xcrun clang -fobjc-arc -fblocks -fsyntax-only -Werror=unguarded-availability-new \
+            apps/engine/src/capture/{macos,games}/*.m apps/engine/src/tray/macos/*.m
+      - name: Verify the native FFmpeg tools and required codecs
+        run: bash scripts/fetch-media-macos.sh
+      - name: Test native capture, private IPC, game detection and updates
+        run: |
+          cargo test --locked -p clipp-protocol -p clipp-engine
+          cargo clippy --locked -p clipp-protocol -p clipp-engine --all-targets -- -D warnings
 
   desktop:
     needs: [windows, linux]
