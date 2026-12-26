@@ -391,9 +391,13 @@ pub(crate) fn run() -> Result<()> {
                         )
                         .map(|_| serde_json::Value::Null),
                     Event::Bookmark => engine.command(Command::Bookmark),
-                    Event::Screenshot => engine.command(Command::Screenshot),
+                    Event::Screenshot => engine.command(Command::Screenshot {
+                        expected_target: None,
+                    }),
                     Event::Toggle if state.recording => engine.command(Command::StopSession),
-                    Event::Toggle => engine.command(Command::StartSession),
+                    Event::Toggle => engine.command(Command::StartSession {
+                        expected_target: None,
+                    }),
                     _ => unreachable!(),
                 };
                 if let Err(e) = result {

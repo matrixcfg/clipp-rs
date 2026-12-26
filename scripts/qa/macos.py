@@ -92,6 +92,17 @@ def exercise(bin_dir, home):
         assert not status["update"]["can_install"] and "start_at_login" not in status["capture"]
         assert not status["capture"]["active"] and not status["settings"]["replay_enabled"]
         assert status["settings"]["target"] == missing
+        # Simulate another client changing the target between the dashboard
+        # reading Status and the recorder receiving a queued action.
+        for op in ("screenshot", "start_session", "configure"):
+            args = {"settings": {"target": "window:0"}} if op == "configure" else {}
+            try:
+                command(op, expected_target="window:45", **args)
+            except RuntimeError as error:
+                assert "capture source changed" in str(error), error
+            else:
+                raise AssertionError(f"{op} accepted a stale window")
+        assert command("status")["settings"]["target"] == missing
         assert not (library / "media/Screenshot-1-2-6.capture").exists()
         for op, payload in [("screenshot", {}), ("start_session", {}),
                             ("configure", {"settings": {"target": "window:987654321"}})]:

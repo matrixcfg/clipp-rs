@@ -76,6 +76,11 @@ acknowledges admission to the media queue and reports the result in Status.
 | [Unix identity](../crates/protocol/src/pipe/unix.rs) | Same Unix transport with local peer credentials | Require private, user-owned runtime directories and matching peer UIDs on both ends. Hold a lock while serving the versioned socket so only its owner can replace a stale endpoint. |
 | [Dispatch](../apps/engine/src/ipc.rs) | Eight connections, a 32-event engine queue and per-request deadlines. |
 
+For Configure, StartSession and Screenshot the dashboard sends the source
+it observed in `expected_target`. The controller compares that value and acts
+in the same event, so a stale request cannot start capture on a new display.
+Local shortcuts and older clients can omit the field to use the current target.
+
 On shutdown the recorder closes the listener and gives admitted connections
 up to 250 ms to finish their replies. Joining the command thread lets the
 Unix listener remove its socket before releasing the recorder lease. The

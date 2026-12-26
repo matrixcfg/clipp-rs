@@ -312,6 +312,20 @@ impl Engine {
     }
 
     pub(super) fn command(&mut self, cmd: Command) -> Result<Value> {
+        // Check and execute in one controller event. An IPC status read
+        // cannot exclude an intervening source change from another client.
+        let expected = match &cmd {
+            Command::StartSession { expected_target }
+            | Command::Screenshot { expected_target }
+            | Command::Configure {
+                expected_target, ..
+            } => expected_target.as_deref(),
+            _ => None,
+        };
+        ensure!(
+            expected.is_none_or(|target| target == self.settings.target),
+            "The capture source changed. Check the selected source and try again"
+        );
         match cmd {
             #[cfg(unix)]
             Command::Quit => unreachable!("Quit is handled by the engine loop"),
@@ -341,7 +355,7 @@ impl Engine {
                     &self.settings,
                 )?)?);
             }
-            Command::Configure { mut settings } => {
+            Command::Configure { mut settings, .. } => {
                 settings
                     .game_presets
                     .clone_from(&self.settings.game_presets);
@@ -386,7 +400,7 @@ impl Engine {
                 self.capture.bookmark()?;
                 self.last = "Session bookmarked".into();
             }
-            Command::Screenshot => {
+            Command::Screenshot { .. } => {
                 self.find_game()?;
                 let selector = self
                     .capture
@@ -398,7 +412,7 @@ impl Engine {
                 )?;
                 self.last = "Taking screenshot".into();
             }
-            Command::StartSession => {
+            Command::StartSession { .. } => {
                 self.find_game()?;
                 let (settings, mode) =
                     super::effective(&self.settings, self.selected_window.as_deref());

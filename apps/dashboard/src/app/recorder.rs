@@ -82,12 +82,27 @@ impl App {
     }
 
     pub(super) fn toggle_session(&self, ui: &Dashboard) {
-        let command = if ui.get_session_active() {
-            Command::StopSession
-        } else {
-            Command::StartSession
-        };
-        self.request(ui, command);
+        if ui.get_session_active() {
+            self.request(ui, Command::StopSession);
+        } else if let Some(target) = self.capture_target(ui) {
+            self.request(
+                ui,
+                Command::StartSession {
+                    expected_target: Some(target.into()),
+                },
+            );
+        }
+    }
+
+    pub(super) fn take_screenshot(&self, ui: &Dashboard) {
+        if let Some(target) = self.capture_target(ui) {
+            self.request(
+                ui,
+                Command::Screenshot {
+                    expected_target: Some(target.into()),
+                },
+            );
+        }
     }
 
     pub(super) fn update_status(&mut self, ui: &Dashboard, status: Status) {
@@ -497,7 +512,11 @@ mod tests {
         }
         ui.invoke_take_screenshot();
         assert!(
-            matches!(jobs.try_recv()?, Job::Capture(Command::Screenshot, target) if target == "window:27")
+            matches!(jobs.try_recv()?, Job::Request(Command::Screenshot { expected_target: Some(target) }) if target == "window:27")
+        );
+        ui.invoke_toggle_session();
+        assert!(
+            matches!(jobs.try_recv()?, Job::Request(Command::StartSession { expected_target: Some(target) }) if target == "window:27")
         );
         ui.set_session_active(true);
         store.invoke_select_mode(0);

@@ -322,13 +322,7 @@ impl App {
     }
 
     fn request(&self, ui: &Dashboard, command: Command) {
-        if matches!(command, Command::StartSession | Command::Screenshot) {
-            if let Some(target) = self.capture_target(ui) {
-                self.send(ui, Job::Capture(command, target.into()));
-            }
-        } else {
-            self.send(ui, Job::Request(command));
-        }
+        self.send(ui, Job::Request(command));
     }
 }
 

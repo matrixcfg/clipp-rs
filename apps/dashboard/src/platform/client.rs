@@ -17,7 +17,6 @@ pub enum Job {
     Preset(Command),
     SaveShortcuts(Shortcuts),
     Request(Command),
-    Capture(Command, String),
     Render(Box<clipp_protocol::ClipEdit>),
     Updater(Command),
     Sources,
@@ -230,20 +229,6 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                     send(Update::Message(e.to_string()));
                 }
             }
-            Some(Job::Capture(command, target)) => {
-                // A recorder restart or another client can change the source
-                // after this action was queued.
-                let result = status().and_then(|current| {
-                    anyhow::ensure!(
-                        current.settings.target == target,
-                        "The capture source changed. Check the selected source and try again"
-                    );
-                    request(&command)
-                });
-                if let Err(error) = result {
-                    send(Update::Message(error.to_string()));
-                }
-            }
             Some(Job::Favorite(id, enabled)) => {
                 let result = request(&Command::Favorite {
                     id: id.clone(),
@@ -348,8 +333,10 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
 
 fn configure(edit: impl FnOnce(&mut Settings) -> Result<()>) -> Result<(), String> {
     let mut settings = status().map_err(|e| e.to_string())?.settings;
+    let expected_target = Some(settings.target.clone());
     edit(&mut settings).map_err(|e| e.to_string())?;
     request(&Command::Configure {
+        expected_target,
         settings: Box::new(settings),
     })
     .map(|_| ())

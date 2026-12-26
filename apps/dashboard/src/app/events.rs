@@ -514,7 +514,7 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
         app.borrow().save_clip(&ui);
     });
     on!(on_take_screenshot, |app, ui| {
-        app.borrow().request(&ui, Command::Screenshot);
+        app.borrow().take_screenshot(&ui);
     });
     on!(on_toggle_session, |app, ui| {
         app.borrow().toggle_session(&ui);

@@ -204,15 +204,23 @@ pub enum Command {
         limit: u32,
     },
     Configure {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_target: Option<String>,
         settings: Box<Settings>,
     },
     Save {
         seconds: u32,
     },
-    StartSession,
+    StartSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_target: Option<String>,
+    },
     StopSession,
     Bookmark,
-    Screenshot,
+    Screenshot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_target: Option<String>,
+    },
     Purge {
         id: String,
     },
