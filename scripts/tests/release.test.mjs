@@ -197,6 +197,17 @@ test('Windows signing and hosted publication round trip rejects altered artifact
     };
     restore(proof, true, gitSha, identity, signed);
     const manifestBytes = Buffer.from(proof.manifest, 'base64');
+    // A rehashed build record cannot authorize swapping the two disk images.
+    const arm = `clipp-rs-${version}-macos-arm64.dmg`;
+    const intel = `clipp-rs-${version}-macos-x64.dmg`;
+    const swapped = { ...record.packages, [arm]: record.packages[intel], [intel]: record.packages[arm] };
+    copyFileSync(join(signed, intel), join(source, arm));
+    copyFileSync(join(signed, arm), join(source, intel));
+    writeFileSync(join(source, 'build.json'), JSON.stringify({ ...record, packages: swapped }));
+    run(process.execPath, [cli, 'verify-build', source, version, gitSha], true);
+    restore(proof, false);
+    for (const file of [arm, intel]) copyFileSync(join(signed, file), join(source, file));
+    writeFileSync(join(source, 'build.json'), JSON.stringify(record));
     restore({ ...proof, manifest: Buffer.concat([manifestBytes, Buffer.from('\n')]).toString('base64') }, false);
     restore({ ...proof, signature: proof.validation }, false);
     restore(proof, false, gitSha, identity.replace('/997/', '/998/'));
