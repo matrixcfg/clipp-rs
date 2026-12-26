@@ -2,6 +2,9 @@
 
 [Replay](#save-the-last-few-seconds) · [Sessions](#record-a-session) · [Shortcuts](#shortcuts) · [Library](#library) · [Edit a clip](#trim-and-share-a-clip)
 
+See [Linux recording options](linux.md#make-your-first-clip) for desktop permissions,
+shortcuts and differences between Wayland and X11.
+
 ## Save the last few seconds
 
 1. Open **Settings → Capture**. Choose a display, window or game. If the game
@@ -33,7 +36,9 @@ The trash button clears a binding. **Shortcut help → Restore defaults** resets
 
 Only replay and bookmark can share a key. For two clip lengths, add a second
 duration in **Video & replay** and assign its shortcut. Both use the same buffer.
-Shortcuts work with the dashboard closed.
+You can change either length during a session. The recorder keeps enough
+footage for the longer shortcut. If you increase the length, the buffer
+fills as you record. Shortcuts work with the dashboard closed.
 
 ## Record a session
 
