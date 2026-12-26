@@ -1,4 +1,4 @@
-use super::audio;
+use super::{EncoderFailure, audio};
 use crate::capture::platform::{self, Input, Prepared};
 use crate::capture::progress::Progress;
 use anyhow::{Context, Result, bail, ensure};
@@ -30,7 +30,10 @@ fn input_failure(
 ) -> Option<String> {
     // Losing one source can make FFmpeg close every other input. Report
     // the original failure even if we observed a broken pipe first.
-    let error = errors.min_by_key(pipe_closed)?;
+    let error = errors.min_by_key(|e| (pipe_closed(e), e.is::<EncoderFailure>()))?;
+    if error.is::<EncoderFailure>() {
+        return Some(format!("{error:#}"));
+    }
     if !pipe_closed(&error) {
         return Some(format!("Capture input: {error:#}"));
     }
@@ -79,10 +82,12 @@ fn feed(input: Arc<Input>, mut pipe: ChildStdin, fps: u32, stop: Receiver<()>) -
         if encoded {
             // Compressed streams carry exactly one access unit per output
             // interval. The muxer cannot duplicate frames for us.
-            ensure!(
-                elapsed <= index + u64::from(fps),
-                "The hardware encoder cannot keep up. Reduce resolution or frame rate"
-            );
+            if elapsed > index + u64::from(fps) {
+                return Err(anyhow::anyhow!(
+                    "The hardware encoder cannot keep up. Reduce resolution or frame rate"
+                )
+                .context(EncoderFailure));
+            }
         } else {
             index = index.max(elapsed);
         }
@@ -131,11 +136,11 @@ impl Encoder {
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if encoder.child.try_wait()?.is_some() {
-                bail!("FFmpeg exited. {}", encoder.message())
-            }
             if let Some(error) = encoder.input_error() {
                 bail!("{error}")
+            }
+            if encoder.child.try_wait()?.is_some() {
+                bail!("FFmpeg exited. {}", encoder.message())
             }
             if encoder.progress.lock().unwrap().frames > 0 {
                 return Ok(encoder);
@@ -212,6 +217,20 @@ mod tests {
         let lost = anyhow::anyhow!("Microphone disconnected");
         let message = input_failure([closed(), lost].into_iter(), &progress).unwrap();
         assert!(message.contains("Microphone disconnected"));
+        assert!(super::super::source_failure(&message));
+    }
+
+    #[test]
+    fn first_frame_rejection_retries_but_never_masks_source_loss() {
+        let failed = || anyhow::anyhow!("Rejected the first surface").context(EncoderFailure);
+        let progress = Mutex::new(Progress::default());
+        let message = input_failure([failed()].into_iter(), &progress).unwrap();
+        assert!(message.contains("Rejected the first surface"));
+        assert!(!super::super::source_failure(&message));
+
+        let lost = anyhow::anyhow!("Screen sharing stopped");
+        let message = input_failure([failed(), lost].into_iter(), &progress).unwrap();
+        assert!(message.contains("Screen sharing stopped"));
         assert!(super::super::source_failure(&message));
     }
 }

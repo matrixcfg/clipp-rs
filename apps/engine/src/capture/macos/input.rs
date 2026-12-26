@@ -1,6 +1,7 @@
 //! Retain one ScreenCaptureKit source through hardware and software attempts.
 //! The framework owns the frame surfaces. Rust owns the recorder lifetime.
 use super::Selector;
+use crate::capture::unix::EncoderFailure;
 use anyhow::{Context, Result, ensure};
 use clipp_protocol::Settings;
 use serde_json::json;
@@ -139,6 +140,7 @@ impl Input {
         match unsafe { clipp_capture_write(self.context(), pipe.as_raw_fd(), error.as_mut_ptr()) } {
             0 => Ok(()),
             n if n > 0 => Err(io::Error::from_raw_os_error(n).into()),
+            -2 => Err(anyhow::anyhow!(detail(&error)).context(EncoderFailure)),
             _ => anyhow::bail!("{}", detail(&error)),
         }
     }

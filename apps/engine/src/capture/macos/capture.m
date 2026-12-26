@@ -174,7 +174,10 @@ int clipp_capture_write(void *context, int fd, char *error) {
         if (failure) return clipp_failure(error, failure);
         id image = screen.latest;
         if (!image) return clipp_failure(error, @"The selected source stopped providing frames");
-        return [screen.writer writeFrame:(__bridge CVPixelBufferRef)image to:fd error:error];
+        int result = [screen.writer writeFrame:(__bridge CVPixelBufferRef)image to:fd error:error];
+        // Positive values are errno. Only a writer failure (-2) can retry
+        // the first frame with a different encoder on this same source.
+        return result < 0 ? -2 : result;
     }
 }
 
