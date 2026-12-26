@@ -40,6 +40,10 @@ impl Engine {
             }
             capture["remembered_display"] = crate::linux::display::remembered(&self.root).into();
         }
+        #[cfg(target_os = "macos")]
+        if let Some(enabled) = tray::autostart::enabled() {
+            capture["start_at_login"] = enabled.into();
+        }
         capture["library_folder"] = json!(self.library_root);
         capture["max_filter_games"] = json!(clipp_protocol::MAX_FILTER_GAMES);
         capture["library_bytes"] = json!(
@@ -291,12 +295,16 @@ impl Engine {
 
     pub(super) fn command(&mut self, cmd: Command) -> Result<Value> {
         match cmd {
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Command::Quit => unreachable!("Quit is handled by the engine loop"),
             #[cfg(target_os = "linux")]
             Command::ForgetDisplay => crate::linux::display::forget(&self.root)?,
             #[cfg(target_os = "linux")]
             Command::SetStartAtLogin { enabled } => crate::linux::autostart::set(enabled)?,
+            #[cfg(target_os = "macos")]
+            Command::SetStartAtLogin { enabled } => tray::autostart::set(enabled)?,
+            #[cfg(target_os = "macos")]
+            Command::RequestCaptureAccess => crate::capture::Selector::request_access()?,
             Command::Status => return Ok(serde_json::to_value(self.status())?),
             Command::CheckForUpdates => self.updates.check()?,
             Command::SetUpdateChannel { allow_prereleases } => {

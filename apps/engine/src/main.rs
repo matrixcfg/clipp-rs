@@ -40,6 +40,11 @@ fn run() -> Result<()> {
             "Unknown engine arguments"
         );
     }
+    #[cfg(target_os = "macos")]
+    {
+        tray::run(runtime::run)
+    }
+    #[cfg(not(target_os = "macos"))]
     runtime::run()
 }
 

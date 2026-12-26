@@ -248,7 +248,7 @@ pub(crate) fn run() -> Result<()> {
         settings.replay_enabled = false;
         last = "Select the window again to resume capture".into();
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if let Some(notice) = crate::capture::Selector::restore_display(&mut settings) {
         settings.replay_enabled = false;
         last = notice.into();
@@ -300,7 +300,9 @@ pub(crate) fn run() -> Result<()> {
     let server = ipc::serve(reader, engine.media.revision.clone(), events)?;
     loop {
         engine.collect();
-        if let Err(e) = engine.find_game() {
+        if engine.settings.replay_enabled
+            && let Err(e) = engine.find_game()
+        {
             engine.note(format!("Game capture error: {e:#}"));
         }
         let state = engine.capture.state();
@@ -347,7 +349,7 @@ pub(crate) fn run() -> Result<()> {
             Event::Notice(s) => engine.note(s),
             Event::Request(cmd, reply) => {
                 if !reply.is_closed() {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(unix)]
                     if matches!(*cmd, Command::Quit) {
                         let _ = reply.send(Ok(serde_json::json!({"accepted":true})));
                         break;

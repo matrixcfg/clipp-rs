@@ -2,6 +2,10 @@
 mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{Tray, recording_sound, spawn};
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{Tray, autostart, recording_sound, run, spawn, talk_pressed};
 #[cfg(windows)]
 pub(crate) use windows::recording_sound;
 #[cfg(windows)]
@@ -43,6 +47,10 @@ fn chord(s: &str) -> Result<Option<Chord>> {
             "ALT" => Some(&mut alt),
             "SHIFT" => Some(&mut shift),
             "WIN" | "SUPER" => Some(&mut super_key),
+            #[cfg(target_os = "macos")]
+            "CMD" | "COMMAND" => Some(&mut super_key),
+            #[cfg(target_os = "macos")]
+            "OPTION" => Some(&mut alt),
             _ => None,
         };
         if let Some(flag) = modifier {
@@ -55,9 +63,15 @@ fn chord(s: &str) -> Result<Option<Chord>> {
         } else if let Some(n) = part
             .strip_prefix('F')
             .and_then(|n| n.parse::<u8>().ok())
-            .filter(|n| (1..=24).contains(n) && *n != 12)
+            .filter(|n| {
+                (1..=24).contains(n) && *n != 12 && (!cfg!(target_os = "macos") || *n <= 20)
+            })
         {
             Trigger::Function(n)
+        } else if cfg!(target_os = "macos") {
+            bail!(
+                "Use Control, Option, Shift or Command with a letter, digit or F1–F20 (F12 is reserved)"
+            )
         } else {
             bail!("Use Ctrl, Alt, Shift or Win with a letter, digit or F-key (F12 is reserved)")
         };
