@@ -326,7 +326,7 @@ pub(super) fn targets(
 
 #[derive(Default)]
 pub(crate) struct GameFinder {
-    inspected: HashSet<Window>,
+    non_games: HashSet<Window>,
     next: Option<Instant>,
 }
 
@@ -343,23 +343,33 @@ impl GameFinder {
         }
         self.next = Some(now + Duration::from_secs(2));
         let rows = windows(0)?;
-        self.inspected
-            .retain(|w| rows.iter().any(|r| r.window == *w));
+        let visible: HashSet<_> = rows.iter().map(|row| row.window).collect();
+        self.non_games.retain(|w| visible.contains(w));
         for row in rows {
-            if self.inspected.insert(row.window)
-                && games::automatic_candidate(root, settings, &row.path)
+            if let Some(binding) = self.candidate(root, settings, row)
+                && binding.alive()
             {
-                let binding = Binding {
-                    ticket: 0,
-                    window: row.window,
-                    executable: Some(row.path),
-                };
-                if binding.alive() {
-                    return Ok(Some(Arc::new(binding)));
-                }
+                return Ok(Some(Arc::new(binding)));
             }
         }
         Ok(None)
+    }
+
+    fn candidate(&mut self, root: &Path, settings: &Settings, row: Candidate) -> Option<Binding> {
+        // Only cache negative matches. A transient failure of the final
+        // liveness check must not hide a game until its window is recreated.
+        if self.non_games.contains(&row.window) {
+            return None;
+        }
+        if !games::automatic_candidate(root, settings, &row.path) {
+            self.non_games.insert(row.window);
+            return None;
+        }
+        Some(Binding {
+            ticket: 0,
+            window: row.window,
+            executable: Some(row.path),
+        })
     }
 }
 
@@ -384,6 +394,32 @@ mod tests {
         assert!(Display::find(&a.target(), &[Display { id: 1, ..b }]).is_err());
         assert!(Display::find(&a.target(), &[a, moved]).is_err());
         assert!(Display::find("display:0", &[a]).is_err());
+    }
+
+    #[test]
+    fn a_recognized_game_can_be_reconsidered_after_a_failed_bind() {
+        let root = tempfile::tempdir().unwrap();
+        let row = || Candidate {
+            window: Window {
+                id: 7,
+                pid: 3,
+                launch: 11,
+            },
+            path: root.path().join("Flight.app/Contents/MacOS/Pilot"),
+            label: "Flight".into(),
+        };
+        let mut settings = Settings::default();
+        settings.game_presets.push(clipp_protocol::GamePreset {
+            executable: row().path,
+            ..Default::default()
+        });
+        let mut finder = GameFinder::default();
+        for _ in 0..2 {
+            assert!(finder.candidate(root.path(), &settings, row()).is_some());
+        }
+        settings.game_presets[0].mode = clipp_protocol::GameMode::Off;
+        assert!(finder.candidate(root.path(), &settings, row()).is_none());
+        assert!(finder.non_games.contains(&row().window));
     }
 
     #[test]
