@@ -140,6 +140,50 @@ mod tests {
     }
 
     #[test]
+    fn steam_identity_requires_a_game_and_its_matching_bundle() {
+        let root = tempfile::tempdir().unwrap();
+        let apps = root.path().join("steamapps");
+        let install = apps.join("common/Flight");
+        let exe = install.join("Play.app/Contents/MacOS/Pilot");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(
+            install.join("Play.app/Contents/Info.plist"),
+            r#"<plist version="1.0"><dict><key>CFBundleExecutable</key>
+            <string>Pilot</string></dict></plist>"#,
+        )
+        .unwrap();
+        fs::write(
+            apps.join("appmanifest_876.acf"),
+            "\"installdir\" \"Flight\"\n\"name\" \"Sky Pilot\"",
+        )
+        .unwrap();
+        let cache = root.path().join("appcache");
+        fs::create_dir(&cache).unwrap();
+        let install_cache = |kind: &str, launch: &str| {
+            let body = format!(
+                "\0appinfo\0\0common\0\x01type\0{kind}\0\x08\0config\0\0launch\0\x000\0\x01executable\0{launch}\0\x08\x08\x08\x08\x08"
+            );
+            let mut vdf = Vec::new();
+            for word in [0x07564428, 1, 876, 60 + body.len() as u32] {
+                vdf.extend(word.to_le_bytes());
+            }
+            vdf.extend([0; 60]);
+            vdf.extend(body.as_bytes());
+            fs::write(cache.join("appinfo.vdf"), vdf).unwrap();
+        };
+        install_cache("Game", "./Play.app");
+        assert_eq!(
+            super::super::installed_title(&exe),
+            Some(("Sky Pilot".into(), Some(StoreId::Steam(876))))
+        );
+        assert!(super::super::installed_title(&exe.with_file_name("Updater")).is_none());
+        install_cache("Game", "Other.app");
+        assert!(super::super::installed_title(&exe).is_none());
+        install_cache("Application", "./Play.app");
+        assert!(super::super::installed_title(&exe).is_none());
+    }
+
+    #[test]
     fn steam_bundle_paths_are_exact() {
         use super::super::steam::matches_launch_path;
         let exe = Path::new("folder/Flight.app/Contents/MacOS/Pilot");

@@ -166,15 +166,16 @@ fn string<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
 }
 
 pub(super) fn matches_launch_path(launch: &str, exe: &Path) -> bool {
+    let matches =
+        |path: &Path, expected: &Path| same_path(path.strip_prefix(".").unwrap_or(path), expected);
     // macOS launches an application bundle. The caller also checks
     // CFBundleExecutable before accepting the process as the game.
     #[cfg(target_os = "macos")]
     if let Some(app) = super::macos::bundle(exe)
-        && same_path(Path::new(launch), app)
+        && matches(Path::new(launch), app)
     {
         return true;
     }
-    let matches = |path: &Path| same_path(path.strip_prefix(".").unwrap_or(path), exe);
     // Steam's Proton entries use Windows separators. The window owner
     // has already been resolved to a case-sensitive local path.
     if cfg!(target_os = "linux")
@@ -183,9 +184,9 @@ pub(super) fn matches_launch_path(launch: &str, exe: &Path) -> bool {
             .extension()
             .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
     {
-        return matches(Path::new(&launch.replace('\\', "/")));
+        return matches(Path::new(&launch.replace('\\', "/")), exe);
     }
-    matches(Path::new(launch))
+    matches(Path::new(launch), exe)
 }
 
 fn classify(mut data: &[u8], keys: Option<&[&[u8]]>, exe: &Path) -> Option<(bool, bool)> {
