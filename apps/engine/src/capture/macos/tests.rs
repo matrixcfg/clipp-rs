@@ -7,12 +7,51 @@ use clipp_protocol::{Encoding, Preferences, Settings, VideoFormat};
 use serde_json::Value;
 use std::{
     fs,
+    os::fd::AsRawFd,
     path::Path,
     process::Command,
     sync::Arc,
     thread,
     time::{Duration, Instant},
 };
+
+unsafe extern "C" {
+    fn clipp_pcm_fixture(output: *mut f32, allowed: bool, late: bool) -> bool;
+    fn clipp_png_fixture(fd: i32) -> bool;
+}
+
+#[test]
+fn microphone_gate_levels_and_expired_audio_slots() {
+    let mix = |allowed, late| {
+        let mut output = [0f32; 480 * 2];
+        // SAFETY: the fixture writes exactly 480 stereo samples.
+        assert!(unsafe { clipp_pcm_fixture(output.as_mut_ptr(), allowed, late) });
+        output
+    };
+    assert!(
+        mix(true, false)
+            .chunks_exact(2)
+            .all(|s| s == [0.25, -0.125])
+    );
+    assert_eq!(mix(false, false), [0.; 960]);
+    assert_eq!(mix(true, true), [0.; 960]);
+}
+
+#[test]
+fn image_io_writes_png_to_the_owned_file_descriptor() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("screenshot.capture");
+    let file = fs::File::create_new(&path)?;
+    // SAFETY: the bridge completes encoding before this borrowed file is dropped.
+    assert!(unsafe { clipp_png_fixture(file.as_raw_fd()) });
+    drop(file);
+    let mut reader = png::Decoder::new(std::io::Cursor::new(fs::read(path)?)).read_info()?;
+    let mut pixels = [0; 8];
+    let image = reader.next_frame(&mut pixels)?;
+    assert_eq!((image.width, image.height), (2, 1));
+    assert_eq!(pixels, [255, 0, 0, 255, 0, 0, 255, 255]);
+    Ok(())
+}
 
 fn round_trip(tools: &Path, format: VideoFormat, encoder: &str) -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -73,7 +112,7 @@ fn round_trip(tools: &Path, format: VideoFormat, encoder: &str) -> Result<()> {
     job.bookmark(1.25)?;
     job.finish_at(2.)?;
     job.pin(&run, 2)?;
-    fs::remove_dir_all(run)?;
+    fs::remove_dir_all(&run)?;
     let mut recovered = Job::load(job.dir)?;
     recovered.pin(&run, 2)?;
     assert!(recovered.ready());

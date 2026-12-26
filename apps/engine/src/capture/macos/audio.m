@@ -14,8 +14,7 @@ int64_t clipp_audio_clock(void) {
 // Time-stamp the slots so an empty interval never replays old audio.
 @interface CLPCM : NSObject
 @property(atomic, copy) NSString *failure;
-@property(nonatomic) uint16_t talkKey;
-- (void)receive:(CMSampleBufferRef)sample;
+- (void)receive:(CMSampleBufferRef)sample allowed:(BOOL)allowed;
 - (void)mix:(float *)stereo count:(size_t)count at:(int64_t)start gain:(float)gain;
 @end
 
@@ -71,9 +70,9 @@ int64_t clipp_audio_clock(void) {
     return status != AVAudioConverterOutputStatus_Error && _output.frameLength <= Capacity;
 }
 
-- (void)receive:(CMSampleBufferRef)sample {
+- (void)receive:(CMSampleBufferRef)sample allowed:(BOOL)allowed {
     if (!CMSampleBufferDataIsReady(sample) || !CMSampleBufferGetNumSamples(sample)) return;
-    if (_talkKey && !clipp_record_talk_pressed(_talkKey)) {
+    if (!allowed) {
         // Gate before conversion and clear the resampler's delayed samples.
         [_converter reset];
         return;
@@ -155,7 +154,7 @@ int64_t clipp_audio_clock(void) {
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample
         ofType:(SCStreamOutputType)type {
-    if (type == SCStreamOutputTypeAudio) [_pcm receive:sample];
+    if (type == SCStreamOutputTypeAudio) [_pcm receive:sample allowed:YES];
 }
 
 - (void)stop {
@@ -203,7 +202,8 @@ static AVCaptureDevice *microphone(NSString *name, char *error) {
     NSString *_game;
     dispatch_queue_t _discovery;
     dispatch_source_t _timer;
-    BOOL _allAudio, _pending;
+    BOOL _allAudio, _pending, _held;
+    uint16_t _talkKey;
 }
 
 - (BOOL)configure:(SCStreamConfiguration *)config settings:(NSDictionary *)settings
@@ -215,7 +215,7 @@ static AVCaptureDevice *microphone(NSString *name, char *error) {
         config.captureMicrophone = YES;
         config.microphoneCaptureDeviceID = _device.uniqueID;
         _mic = [CLPCM new];
-        _mic.talkKey = [settings[@"talk"] unsignedShortValue];
+        _talkKey = [settings[@"talk"] unsignedShortValue];
     }
     if ([settings[@"system"] boolValue] && filter.style == SCShareableContentStyleDisplay) {
         _system = [CLPCM new];
@@ -262,8 +262,14 @@ static AVCaptureDevice *microphone(NSString *name, char *error) {
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample
         ofType:(SCStreamOutputType)type {
-    if (type == SCStreamOutputTypeMicrophone) [_mic receive:sample];
-    if (type == SCStreamOutputTypeAudio) [_system receive:sample];
+    if (type == SCStreamOutputTypeMicrophone) {
+        // The first packet after key-down can contain speech from before
+        // the press. Admit only complete packets between two held samples.
+        BOOL down = !_talkKey || clipp_record_talk_pressed(_talkKey);
+        [_mic receive:sample allowed:!_talkKey || (_held && down)];
+        _held = down;
+    }
+    if (type == SCStreamOutputTypeAudio) [_system receive:sample allowed:YES];
 }
 
 - (void)stop {
@@ -426,5 +432,43 @@ char *clipp_audio_choices(void) {
         }
         NSData *bytes = [NSJSONSerialization dataWithJSONObject:@[devices, apps] options:0 error:NULL];
         return bytes ? strndup(bytes.bytes, bytes.length) : NULL;
+    }
+}
+
+// Use a real CoreMedia packet and converter, without touching any device.
+bool clipp_pcm_fixture(float *output, bool allowed, bool late) {
+    @autoreleasepool {
+        enum { Frames = 480 };
+        float samples[Frames * 2];
+        for (size_t i = 0; i < Frames; ++i) {
+            samples[2 * i] = 0.5;
+            samples[2 * i + 1] = -0.25;
+        }
+        AudioStreamBasicDescription asbd = {
+            .mSampleRate = Rate, .mFormatID = kAudioFormatLinearPCM,
+            .mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            .mBytesPerPacket = 8, .mFramesPerPacket = 1, .mBytesPerFrame = 8,
+            .mChannelsPerFrame = 2, .mBitsPerChannel = 32
+        };
+        CMAudioFormatDescriptionRef format;
+        if (CMAudioFormatDescriptionCreate(NULL, &asbd, 0, NULL, 0, NULL, NULL, &format)) return false;
+        CMBlockBufferRef block;
+        if (CMBlockBufferCreateWithMemoryBlock(NULL, samples, sizeof samples, kCFAllocatorNull,
+                NULL, 0, sizeof samples, 0, &block)) {
+            CFRelease(format);
+            return false;
+        }
+        int64_t start = clipp_audio_clock();
+        CMSampleBufferRef sample;
+        OSStatus status = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            NULL, block, format, Frames, CMTimeMake(start, Rate), NULL, &sample);
+        CFRelease(block);
+        CFRelease(format);
+        if (status) return false;
+        CLPCM *pcm = [CLPCM new];
+        [pcm receive:sample allowed:allowed];
+        CFRelease(sample);
+        [pcm mix:output count:Frames at:start + (late ? Capacity : 0) gain:0.5];
+        return pcm.failure == nil;
     }
 }

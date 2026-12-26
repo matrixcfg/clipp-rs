@@ -141,7 +141,7 @@ void *clipp_capture_open(uint32_t source, pid_t owner, const char *json, char *e
         if (!filter) return NULL;
         CLScreen *screen = [CLScreen new];
         NSData *bytes = [NSData dataWithBytes:json length:strlen(json)];
-        screen.settings = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil];
+        screen.settings = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:NULL];
         if (!screen.settings || ![screen start:filter error:error]) {
             [screen stop];
             return NULL;
@@ -182,6 +182,19 @@ static size_t png_write(void *info, const void *bytes, size_t count) {
     return clipp_write_all(*(int *)info, bytes, count) ? 0 : count;
 }
 
+static bool write_png(CGImageRef frame, int fd) {
+    CGDataConsumerCallbacks callbacks = { png_write, NULL };
+    CGDataConsumerRef sink = CGDataConsumerCreate(&fd, &callbacks);
+    CGImageDestinationRef dest = sink
+        ? CGImageDestinationCreateWithDataConsumer(sink, CFSTR("public.png"), 1, NULL) : NULL;
+    if (sink) CGDataConsumerRelease(sink);
+    if (!dest) return false;
+    CGImageDestinationAddImage(dest, frame, NULL);
+    bool ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    return ok;
+}
+
 bool clipp_capture_png(uint32_t source, pid_t owner, int fd, char *error) {
     @autoreleasepool {
         SCContentFilter *filter = resolve(source, owner, error);
@@ -213,18 +226,25 @@ bool clipp_capture_png(uint32_t source, pid_t owner, int fd, char *error) {
             clipp_failure(error, failure.localizedDescription);
             return false;
         }
-        CGDataConsumerCallbacks callbacks = { png_write, NULL };
-        CGDataConsumerRef sink = CGDataConsumerCreate(&fd, &callbacks);
-        CGImageDestinationRef dest = sink
-            ? CGImageDestinationCreateWithDataConsumer(sink, CFSTR("public.png"), 1, NULL) : NULL;
-        if (sink) CGDataConsumerRelease(sink);
-        bool ok = false;
-        if (dest) {
-            CGImageDestinationAddImage(dest, (__bridge CGImageRef)frame, NULL);
-            ok = CGImageDestinationFinalize(dest);
-            CFRelease(dest);
-        }
+        bool ok = write_png((__bridge CGImageRef)frame, fd);
         if (!ok) clipp_failure(error, @"Could not encode the captured PNG");
+        return ok;
+    }
+}
+
+bool clipp_png_fixture(int fd) {
+    @autoreleasepool {
+        uint8_t bytes[] = { 255, 0, 0, 255, 0, 0, 255, 255 };
+        CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef context = CGBitmapContextCreate(bytes, 2, 1, 8, 8, rgb,
+            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(rgb);
+        if (!context) return false;
+        CGImageRef image = CGBitmapContextCreateImage(context);
+        CGContextRelease(context);
+        if (!image) return false;
+        bool ok = write_png(image, fd);
+        CGImageRelease(image);
         return ok;
     }
 }
