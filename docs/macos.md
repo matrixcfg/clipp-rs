@@ -24,7 +24,7 @@ from Apple's checks.
 
 ## Make your first clip
 
-1. Open **Settings → Capture** and click **Refresh sources**. If prompted,
+1. Open [Settings → Capture](images/capture-macos.png) and click **Refresh sources**. If prompted,
    allow clipp-rs in **System Settings → Privacy & Security →
    [Screen & System Audio Recording](https://support.apple.com/guide/mac-help/mchld6aa7d23/mac)**.
    Audio-only access is insufficient for video. If macOS asks for a restart
@@ -64,7 +64,7 @@ After restoring access, check the source and turn Replay back on.
 
 ## Audio
 
-Open **Settings → Audio** to choose system audio, selected applications or
+Open [Settings → Audio](images/audio-macos.png) to choose system audio, selected applications or
 silence. Start the apps you want and click **Refresh sources**. Add up to
 eight entries under **Running apps**. The list includes silent apps.
 Set each volume separately. **Include game audio** follows the

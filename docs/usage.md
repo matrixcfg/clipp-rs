@@ -9,7 +9,7 @@ the menu bar and supported encoders.
 
 ## Save the last few seconds
 
-1. Open **Settings → Capture**. Choose a display, window or game. If the game
+1. Open [Settings → Capture](images/capture-shared.png). Choose a display, window or game. If the game
    isn't running yet, choose **Game → Automatically detect a game**.
 2. Set the clip length in **Video & replay** and turn on **Replay** in the title bar.
 3. Wait for **Replay buffer active**. Press <kbd>F8</kbd> or click **Clip 30s**.
@@ -89,17 +89,18 @@ your bitrate. If recording stutters, try **Performance**.
 
 **Automatic** tries hardware first, then software for the same codec.
 Software AV1 can use a lot of CPU. Windows may need the HEVC or AV1 extension.
-HDR conversion requires AVX and F16C. **Record mouse cursor** includes the pointer.
+On Windows, HDR conversion requires AVX and F16C. **Record mouse cursor** includes the pointer.
 
 ### Audio
 
-In [Audio](images/recording-audio.png), pick a playback device for **System audio**
+In [Audio](images/audio-shared.png), choose what to include in **System audio**
 and an input for **Microphone**. **Refresh sources** finds newly connected devices.
 Test the mic for five seconds. Turn both sources off for silent video.
 
-- **Specific applications** records chosen apps and their child processes.
+- On [Windows](images/recording-audio.png), **Specific applications** records chosen apps and their child processes.
   Add an executable or pick from **Apps playing sound**. **Include game audio**
-  follows the recognized game. Adjust each level separately.
+  follows the recognized game. Adjust each level separately. On Mac use
+  [Selected applications](macos.md#audio) to pick from running apps.
 - **Audio mix** keeps the original level at 100%. **Mono microphone** averages
   both channels. **Push to talk** records the mic only while you hold its key.
 - **Microphone noise suppression** reduces steady noise locally. It can soften
