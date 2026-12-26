@@ -24,6 +24,8 @@ slint = { version = "=1.18.1", default-features = false, features = ["std", "bac
 gst = { package = "gstreamer", version = "0.24" }
 gst-app = { package = "gstreamer-app", version = "0.24" }
 gst-video = { package = "gstreamer-video", version = "0.24" }
+
+[target.'cfg(unix)'.dependencies]
 rfd = "0.18"
 
 [target.'cfg(windows)'.dependencies]
@@ -52,6 +54,7 @@ windows = { version = "0.62.2", features = [
 ] }
 
 [build-dependencies]
+cc = "1"
 embed-resource.workspace = true
 slint-build = "=1.18.1"
 

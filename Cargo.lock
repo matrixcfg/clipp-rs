@@ -819,6 +819,7 @@ version = "0.1.0-alpha.10"
 dependencies = [
  "anyhow",
  "arboard",
+ "cc",
  "chrono",
  "clipp-protocol",
  "cpal",
@@ -845,6 +846,7 @@ dependencies = [
  "anyhow",
  "ashpd",
  "base64 0.22.1",
+ "cc",
  "clipp-protocol",
  "cpal",
  "embed-resource",
@@ -854,6 +856,7 @@ dependencies = [
  "gstreamer-video",
  "http",
  "ksni",
+ "libc",
  "libpulse-binding",
  "memmap2",
  "minisign-verify",
