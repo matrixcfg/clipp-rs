@@ -228,3 +228,41 @@ bool clipp_capture_png(uint32_t source, pid_t owner, int fd, char *error) {
         return ok;
     }
 }
+
+// Linked by the macOS media tests only. No SCStream, permission checks or
+// desktop input are involved in producing the padded test surface.
+void *clipp_capture_fixture(const char *json) {
+    @autoreleasepool {
+        CLScreen *screen = [CLScreen new];
+        NSData *bytes = [NSData dataWithBytes:json length:strlen(json)];
+        screen.settings = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:NULL];
+        BOOL hdr = [screen.settings[@"hdr"] boolValue];
+        OSType format = hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        size_t width = [screen.settings[@"width"] unsignedIntegerValue];
+        size_t height = [screen.settings[@"height"] unsignedIntegerValue];
+        NSDictionary *attributes = @{
+            (__bridge id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+            (__bridge id)kCVPixelBufferBytesPerRowAlignmentKey: @128
+        };
+        CVPixelBufferRef image;
+        if (CVPixelBufferCreate(NULL, width, height, format,
+            (__bridge CFDictionaryRef)attributes, &image)) return NULL;
+        screen.latest = CFBridgingRelease(image);
+        if (CVPixelBufferLockBaseAddress(image, 0)) return NULL;
+        for (size_t plane = 0; plane < 2; ++plane) {
+            uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(image, plane);
+            size_t stride = CVPixelBufferGetBytesPerRowOfPlane(image, plane);
+            for (size_t y = 0; y < CVPixelBufferGetHeightOfPlane(image, plane); ++y) {
+                for (size_t x = 0; x < width; ++x) {
+                    uint8_t value = plane ? 128 : (x < width / 2 ? 48 : 192);
+                    if (hdr) ((uint16_t *)base)[x] = (uint16_t)value << 8;
+                    else base[x] = value;
+                }
+                base += stride;
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(image, 0);
+        return (__bridge_retained void *)screen;
+    }
+}

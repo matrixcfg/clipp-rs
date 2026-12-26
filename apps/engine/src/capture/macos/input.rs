@@ -26,6 +26,8 @@ unsafe extern "C" {
     fn clipp_capture_close(context: *mut c_void);
     fn clipp_capture_encode(context: *mut c_void, hardware: bool, error: *mut c_char) -> bool;
     fn clipp_capture_write(context: *mut c_void, fd: i32, error: *mut c_char) -> i32;
+    #[cfg(test)]
+    fn clipp_capture_fixture(json: *const c_char) -> *mut c_void;
 }
 
 pub(super) fn detail(error: &[c_char; 512]) -> String {
@@ -100,6 +102,15 @@ impl Input {
         self.context.as_ptr()
     }
 
+    #[cfg(test)]
+    pub(super) fn fixture(s: &Settings) -> Result<Self> {
+        let json = options(s)?;
+        // SAFETY: the fixture copies the options and returns an owned surface.
+        let raw = unsafe { clipp_capture_fixture(json.as_ptr()) };
+        ensure!(!raw.is_null(), "Could not allocate a synthetic surface");
+        Self::new(raw, &[0; 512])
+    }
+
     pub(super) fn encode(&self, hardware: bool) -> Result<()> {
         let _writer = self.writer.lock().unwrap();
         let mut error = [0; 512];
@@ -130,5 +141,42 @@ impl Input {
             n if n > 0 => Err(io::Error::from_raw_os_error(n).into()),
             _ => anyhow::bail!("{}", detail(&error)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clipp_protocol::{APPLICATION_AUDIO, ApplicationAudio, Preferences};
+
+    #[test]
+    fn application_selection_can_never_open_the_system_mix() -> Result<()> {
+        let mut settings = Settings {
+            desktop_audio: APPLICATION_AUDIO.into(),
+            ..Default::default()
+        };
+        let config = |s: &Settings| -> Result<serde_json::Value> {
+            Ok(serde_json::from_slice(options(s)?.as_bytes())?)
+        };
+        assert_eq!(config(&settings)?["system"], false);
+        settings.preferences = Some(Preferences {
+            applications: vec![ApplicationAudio {
+                executable: "/Applications/Synthetic.app/Contents/MacOS/Synthetic".into(),
+                volume: 39,
+            }],
+            game_volume: Some(87),
+            ..Default::default()
+        });
+        let selected = config(&settings)?;
+        assert_eq!(selected["system"], false);
+        assert_eq!(selected["applications"][0]["volume"], 39);
+        assert_eq!(selected["gameVolume"], 87);
+        settings.desktop_audio.clear();
+        let off = config(&settings)?;
+        assert_eq!(off["system"], false);
+        assert!(off["applications"].is_null() && off["gameVolume"].is_null());
+        settings.desktop_audio = "stale-device".into();
+        assert!(options(&settings).is_err());
+        Ok(())
     }
 }

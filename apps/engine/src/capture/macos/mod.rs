@@ -3,6 +3,8 @@ mod encoding;
 mod input;
 pub(crate) mod screenshot;
 mod target;
+#[cfg(test)]
+mod tests;
 
 use anyhow::{Result, ensure};
 use clipp_protocol::{Settings, Sources};
