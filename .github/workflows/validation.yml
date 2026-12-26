@@ -32,7 +32,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: validation-${{ github.workflow }}-${{ github.ref }}
+  # A focused Mac run should never cancel an active full desktop validation.
+  group: validation-${{ github.workflow }}-${{ github.ref }}-${{ inputs.macos_only && 'macos' || 'desktop' }}
   cancel-in-progress: true
 
 jobs:
@@ -165,7 +166,7 @@ jobs:
           - runner: macos-15-intel
             arch: x86_64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 150
     env:
       SIGN_MACOS: ${{ github.repository == 'ohne-b/clipp-rs' && github.ref == 'refs/heads/main' && !inputs.macos_only && vars.CLIPP_SIGN_MACOS == 'true' }}
       CLIPP_UPDATE_PUBLIC_KEY: ${{ vars.CLIPP_UPDATE_PUBLIC_KEY }}
@@ -197,12 +198,23 @@ jobs:
           xcrun clang -fobjc-arc -fblocks -fsyntax-only -Werror=unguarded-availability-new \
             apps/engine/src/capture/{macos,games}/*.m apps/engine/src/tray/macos/*.m \
             apps/engine/src/updates/macos/*.m apps/dashboard/src/platform/macos/*.m
-      - name: Verify the native FFmpeg tools and required codecs
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        id: media-cache
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        with:
+          path: target/media
+          key: media-${{ matrix.runner }}-${{ hashFiles('scripts/fetch-media-macos.sh') }}
+      - name: Build native FFmpeg and verify the required codecs
         id: media
         run: bash scripts/fetch-media-macos.sh
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: steps.media-cache.outcome == 'success' && steps.media-cache.outputs.cache-hit != 'true'
+        with:
+          path: target/media
+          key: ${{ steps.media-cache.outputs.cache-primary-key }}
       - name: Test AVFoundation playback with synthetic media
         run: bash scripts/test-macos-playback.sh
-      - name: Test ScreenCaptureKit isolation with two overlapping fixture windows
+      - name: Test ScreenCaptureKit video and screenshot isolation
         if: "!cancelled() && steps.media.outcome == 'success'"
         run: bash scripts/test-macos-window.sh
       - name: Check native capture, private IPC, game detection and updates
