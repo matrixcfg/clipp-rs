@@ -1,0 +1,230 @@
+#import "capture.h"
+#import <ImageIO/ImageIO.h>
+
+static SCContentFilter *resolve(uint32_t source, pid_t owner, char *error) {
+    if (!source || owner < 0) {
+        clipp_failure(error, @"Choose a display or window");
+        return nil;
+    }
+    if (!CGPreflightScreenCaptureAccess() && !CGRequestScreenCaptureAccess()) {
+        clipp_failure(error, @"Allow Screen & System Audio Recording in System Settings > "
+                              "Privacy & Security, then relaunch clipp-rs");
+        return nil;
+    }
+
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block SCShareableContent *content;
+    __block NSError *failure;
+    [SCShareableContent getShareableContentExcludingDesktopWindows:YES
+                                              onScreenWindowsOnly:NO
+                                                completionHandler:^(SCShareableContent *list,
+                                                                    NSError *reason) {
+        content = list;
+        failure = reason;
+        dispatch_semaphore_signal(done);
+    }];
+    if (!clipp_wait(done, 5)) {
+        clipp_failure(error, @"ScreenCaptureKit did not return the source list");
+        return nil;
+    }
+    if (!content) {
+        clipp_failure(error, failure.localizedDescription);
+        return nil;
+    }
+    if (owner) {
+        for (SCWindow *window in content.windows) {
+            if (window.windowID == source && window.owningApplication.processID == owner) {
+                return [[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
+            }
+        }
+        clipp_failure(error, @"The selected window closed. Choose a window again");
+        return nil;
+    }
+    for (SCDisplay *display in content.displays) {
+        if (display.displayID == source) {
+            return [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
+        }
+    }
+    clipp_failure(error, @"The selected display disconnected. Choose a display again");
+    return nil;
+}
+
+@implementation CLScreen
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    self.failure = error.localizedDescription ?: @"Screen sharing stopped";
+    dispatch_semaphore_signal(_ready);
+}
+
+- (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample
+        ofType:(SCStreamOutputType)type {
+    if (type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sample)) return;
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
+    if (!attachments || !CFArrayGetCount(attachments)) return;
+    NSDictionary *frame = (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
+    NSNumber *status = frame[SCStreamFrameInfoStatus];
+    if (!status || status.integerValue != SCFrameStatusComplete) {
+        // Idle/dropped frames can reuse the last valid image. A stopped
+        // stream must never let that image masquerade as a live source.
+        if (status.integerValue == SCFrameStatusStopped) {
+            self.failure = @"Screen sharing stopped";
+            dispatch_semaphore_signal(_ready);
+        }
+        return;
+    }
+    CVPixelBufferRef image = CMSampleBufferGetImageBuffer(sample);
+    if (!image) return;
+    BOOL first = self.latest == nil;
+    self.latest = (__bridge id)image;
+    if (first) dispatch_semaphore_signal(_ready);
+}
+
+- (void)stop {
+    [_audio stop];
+    [_stream stopCaptureWithCompletionHandler:nil];
+    _stream = nil;
+}
+
+- (BOOL)start:(SCContentFilter *)filter error:(char *)error {
+    BOOL hdr = [_settings[@"hdr"] boolValue];
+    SCStreamConfiguration *config = hdr
+        ? [SCStreamConfiguration streamConfigurationWithPreset:
+              SCStreamConfigurationPresetCaptureHDRStreamCanonicalDisplay]
+        : [SCStreamConfiguration new];
+    config.width = [_settings[@"width"] unsignedIntegerValue];
+    config.height = [_settings[@"height"] unsignedIntegerValue];
+    config.minimumFrameInterval = CMTimeMake(1, [_settings[@"fps"] intValue]);
+    config.queueDepth = 3;
+    config.scalesToFit = YES;
+    config.preservesAspectRatio = YES;
+    config.ignoreShadowsSingleWindow = YES;
+    config.showsCursor = [_settings[@"cursor"] boolValue];
+    config.pixelFormat = hdr ? kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
+                             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    config.colorSpaceName = hdr ? kCGColorSpaceITUR_2100_PQ : kCGColorSpaceITUR_709;
+    config.colorMatrix = hdr ? kCVImageBufferYCbCrMatrix_ITU_R_2020
+                             : kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+    _ready = dispatch_semaphore_create(0);
+    _audio = [CLCaptureAudio new];
+    if (![_audio configure:config settings:_settings filter:filter error:error]) return NO;
+    _stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:self];
+    dispatch_queue_t queue = dispatch_queue_create("clipp.video", DISPATCH_QUEUE_SERIAL);
+    NSError *failure = nil;
+    if (![_stream addStreamOutput:self type:SCStreamOutputTypeScreen
+               sampleHandlerQueue:queue error:&failure]) {
+        clipp_failure(error, failure.localizedDescription);
+        return NO;
+    }
+    if (![_audio attach:_stream error:error]) return NO;
+
+    __weak CLScreen *weakSelf = self;
+    [_stream startCaptureWithCompletionHandler:^(NSError *reason) {
+        if (reason) {
+            CLScreen *screen = weakSelf;
+            if (screen) {
+                screen.failure = reason.localizedDescription;
+                dispatch_semaphore_signal(screen.ready);
+            }
+        }
+    }];
+    if (!clipp_wait(_ready, 6) || self.failure || !self.latest) {
+        clipp_failure(error, self.failure ?: @"The selected source did not provide a frame");
+        return NO;
+    }
+    return YES;
+}
+@end
+
+void *clipp_capture_open(uint32_t source, pid_t owner, const char *json, char *error) {
+    @autoreleasepool {
+        SCContentFilter *filter = resolve(source, owner, error);
+        if (!filter) return NULL;
+        CLScreen *screen = [CLScreen new];
+        NSData *bytes = [NSData dataWithBytes:json length:strlen(json)];
+        screen.settings = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil];
+        if (!screen.settings || ![screen start:filter error:error]) {
+            [screen stop];
+            return NULL;
+        }
+        return (__bridge_retained void *)screen;
+    }
+}
+
+void clipp_capture_close(void *context) {
+    @autoreleasepool {
+        CLScreen *screen = (__bridge_transfer CLScreen *)context;
+        [screen stop];
+    }
+}
+
+bool clipp_capture_encode(void *context, bool hardware, char *error) {
+    @autoreleasepool {
+        CLScreen *screen = (__bridge CLScreen *)context;
+        screen.writer = nil;
+        screen.writer = [[CLVideoWriter alloc] initWithSettings:screen.settings
+                                                      hardware:hardware error:error];
+        return screen.writer != nil;
+    }
+}
+
+int clipp_capture_write(void *context, int fd, char *error) {
+    @autoreleasepool {
+        CLScreen *screen = (__bridge CLScreen *)context;
+        NSString *failure = screen.failure ?: screen.audio.failure;
+        if (failure) return clipp_failure(error, failure);
+        id image = screen.latest;
+        if (!image) return clipp_failure(error, @"The selected source stopped providing frames");
+        return [screen.writer writeFrame:(__bridge CVPixelBufferRef)image to:fd error:error];
+    }
+}
+
+static size_t png_write(void *info, const void *bytes, size_t count) {
+    return clipp_write_all(*(int *)info, bytes, count) ? 0 : count;
+}
+
+bool clipp_capture_png(uint32_t source, pid_t owner, int fd, char *error) {
+    @autoreleasepool {
+        SCContentFilter *filter = resolve(source, owner, error);
+        if (!filter) return false;
+        SCStreamConfiguration *config = [SCStreamConfiguration new];
+        config.showsCursor = NO;
+        config.ignoreShadowsSingleWindow = YES;
+        config.width = ceil(filter.contentRect.size.width * filter.pointPixelScale);
+        config.height = ceil(filter.contentRect.size.height * filter.pointPixelScale);
+        if (!config.width || !config.height || config.width > 16384 || config.height > 16384 ||
+            config.width * config.height > 67108864) {
+            clipp_failure(error, @"The source has no usable screenshot dimensions");
+            return false;
+        }
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block id frame;
+        __block NSError *failure;
+        [SCScreenshotManager captureImageWithFilter:filter configuration:config
+                               completionHandler:^(CGImageRef image, NSError *reason) {
+            frame = (__bridge id)image;
+            failure = reason;
+            dispatch_semaphore_signal(done);
+        }];
+        if (!clipp_wait(done, 5)) {
+            clipp_failure(error, @"ScreenCaptureKit did not return the screenshot");
+            return false;
+        }
+        if (!frame) {
+            clipp_failure(error, failure.localizedDescription);
+            return false;
+        }
+        CGDataConsumerCallbacks callbacks = { png_write, NULL };
+        CGDataConsumerRef sink = CGDataConsumerCreate(&fd, &callbacks);
+        CGImageDestinationRef dest = sink
+            ? CGImageDestinationCreateWithDataConsumer(sink, CFSTR("public.png"), 1, NULL) : NULL;
+        if (sink) CGDataConsumerRelease(sink);
+        bool ok = false;
+        if (dest) {
+            CGImageDestinationAddImage(dest, (__bridge CGImageRef)frame, NULL);
+            ok = CGImageDestinationFinalize(dest);
+            CFRelease(dest);
+        }
+        if (!ok) clipp_failure(error, @"Could not encode the captured PNG");
+        return ok;
+    }
+}

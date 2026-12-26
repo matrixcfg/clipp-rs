@@ -1,0 +1,134 @@
+//! Retain one ScreenCaptureKit source through hardware and software attempts.
+//! The framework owns the frame surfaces. Rust owns the recorder lifetime.
+use super::Selector;
+use anyhow::{Context, Result, ensure};
+use clipp_protocol::Settings;
+use serde_json::json;
+use std::{
+    ffi::{CStr, CString, c_char, c_void},
+    io,
+    os::fd::AsRawFd,
+    process::ChildStdin,
+    ptr::NonNull,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+unsafe extern "C" {
+    fn clipp_capture_open(
+        source: u32,
+        owner: i32,
+        json: *const c_char,
+        error: *mut c_char,
+    ) -> *mut c_void;
+    fn clipp_capture_close(context: *mut c_void);
+    fn clipp_capture_encode(context: *mut c_void, hardware: bool, error: *mut c_char) -> bool;
+    fn clipp_capture_write(context: *mut c_void, fd: i32, error: *mut c_char) -> i32;
+}
+
+pub(super) fn detail(error: &[c_char; 512]) -> String {
+    // All native errors use strlcpy into this zero-initialized buffer.
+    unsafe { CStr::from_ptr(error.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub(in crate::capture) struct Input {
+    context: NonNull<c_void>,
+    writer: Mutex<()>,
+    compressed: AtomicBool,
+}
+
+// SAFETY: the retained Objective-C owner uses atomic snapshots and synchronized
+// audio queues. Only one Rust thread may configure or use its video writer.
+unsafe impl Send for Input {}
+unsafe impl Sync for Input {}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        // SAFETY: the final Arc owns the only retained reference passed to Rust.
+        unsafe { clipp_capture_close(self.context.as_ptr()) }
+    }
+}
+
+fn options(s: &Settings) -> Result<CString> {
+    let prefs = s.preferences.as_ref();
+    let encoding = s.encoding.unwrap_or_default();
+    let apps = s.desktop_audio == clipp_protocol::APPLICATION_AUDIO;
+    ensure!(
+        matches!(s.desktop_audio.as_str(), "" | "default") || apps,
+        "Choose system audio, applications or Off"
+    );
+    let values = json!({
+        "width": s.width, "height": s.height, "fps": s.fps, "bitrate": s.bitrate_kbps * 1000,
+        "codec": encoding.format.codec(), "hdr": encoding.format.hdr(), "fast": encoding.performance,
+        "cursor": s.recording_options.unwrap_or_default().capture_cursor,
+        "system": s.desktop_audio == "default",
+        "applications": prefs.filter(|_| apps).map(|p| &p.applications),
+        "gameVolume": prefs.filter(|_| apps).and_then(|p| p.game_volume),
+        "microphone": s.microphone,
+        "talk": prefs.map_or(0, |p| p.talk_key),
+    });
+    Ok(CString::new(serde_json::to_vec(&values)?)?)
+}
+
+impl Input {
+    fn new(context: *mut c_void, error: &[c_char; 512]) -> Result<Self> {
+        Ok(Self {
+            context: NonNull::new(context).with_context(|| detail(error))?,
+            writer: Mutex::new(()),
+            compressed: AtomicBool::new(false),
+        })
+    }
+
+    pub(super) fn open(selector: Selector, s: &Settings) -> Result<Self> {
+        let options = options(s)?;
+        selector.check()?;
+        let (source, owner) = selector.native();
+        let mut error = [0; 512];
+        // SAFETY: the bridge copies its arguments before returning a retained source.
+        let context =
+            unsafe { clipp_capture_open(source, owner, options.as_ptr(), error.as_mut_ptr()) };
+        let input = Self::new(context, &error)?;
+        selector.check()?;
+        Ok(input)
+    }
+
+    pub(super) fn context(&self) -> *mut c_void {
+        self.context.as_ptr()
+    }
+
+    pub(super) fn encode(&self, hardware: bool) -> Result<()> {
+        let _writer = self.writer.lock().unwrap();
+        let mut error = [0; 512];
+        // SAFETY: this exclusive writer guard prevents encoder replacement during a write.
+        ensure!(
+            unsafe { clipp_capture_encode(self.context(), hardware, error.as_mut_ptr()) },
+            "{}",
+            detail(&error)
+        );
+        self.compressed.store(hardware, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(in crate::capture) fn compressed(&self) -> bool {
+        self.compressed.load(Ordering::Relaxed)
+    }
+
+    pub(in crate::capture) fn write_frame(
+        &self,
+        pipe: &mut ChildStdin,
+        _first: bool,
+    ) -> Result<()> {
+        let _writer = self.writer.lock().unwrap();
+        let mut error = [0; 512];
+        // SAFETY: the descriptor is exclusively borrowed for this synchronous write.
+        match unsafe { clipp_capture_write(self.context(), pipe.as_raw_fd(), error.as_mut_ptr()) } {
+            0 => Ok(()),
+            n if n > 0 => Err(io::Error::from_raw_os_error(n).into()),
+            _ => anyhow::bail!("{}", detail(&error)),
+        }
+    }
+}
