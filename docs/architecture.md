@@ -12,34 +12,39 @@
 
 ### Platform boundaries
 
-The workspace builds the same two executables on Windows and Linux. Rust
+The workspace builds the same two executables on Windows, Linux and macOS. Rust
 selects native modules at compile time. Keep decisions about when to record,
 which segments to retain and how to recover a save in the shared controller.
 
-| Boundary | Shared code | Windows | Linux |
-| --- | --- | --- | --- |
-| [Capture](../apps/engine/src/capture/mod.rs) | Source selection, run lifecycle, game timeline, spool and export | [Windows Graphics Capture and DXGI](../apps/engine/src/capture/windows/mod.rs) | [ScreenCast, PipeWire and X11](../apps/engine/src/capture/linux/mod.rs) |
-| [Tray](../apps/engine/src/tray.rs) | Shortcut validation and recorder events | [Win32](../apps/engine/src/tray/windows.rs) | [StatusNotifierItem, portal and X11](../apps/engine/src/tray/linux.rs) |
-| [Dashboard](../apps/dashboard/src/platform/mod.rs) | Slint views, commands, editing and playback state | [Win32 and Media Foundation](../apps/dashboard/src/platform/windows/mod.rs) | [winit, desktop dialogs and GStreamer](../apps/dashboard/src/platform/linux/mod.rs) |
-| [Transport](../crates/protocol/src/pipe.rs) | Framing, connection limits and deadlines | [Named pipes](../crates/protocol/src/pipe/windows.rs) | [Unix sockets](../crates/protocol/src/pipe/unix.rs) |
-| [Updates](../apps/engine/src/updates/mod.rs) | Release eligibility, downloads, verification and drain | [Setup helper](../apps/engine/src/updates/windows/helper.rs) | [AppImage replacement and Debian handoff](../apps/engine/src/updates/linux/helper.rs) |
+| Boundary | Shared code | Windows | Linux | macOS |
+| --- | --- | --- | --- | --- |
+| [Capture](../apps/engine/src/capture/mod.rs) | Source selection, run lifecycle, game timeline, spool and export | [Windows Graphics Capture and DXGI](../apps/engine/src/capture/windows/mod.rs) | [ScreenCast, PipeWire and X11](../apps/engine/src/capture/linux/mod.rs) | [ScreenCaptureKit and VideoToolbox](../apps/engine/src/capture/macos/mod.rs) |
+| [Tray](../apps/engine/src/tray.rs) | Shortcut validation and recorder events | [Win32](../apps/engine/src/tray/windows.rs) | [StatusNotifierItem, portal and X11](../apps/engine/src/tray/linux.rs) | [AppKit, Carbon and ServiceManagement](../apps/engine/src/tray/macos/mod.rs) |
+| [Dashboard](../apps/dashboard/src/platform/mod.rs) | Slint views, commands, editing and playback state | [Win32 and Media Foundation](../apps/dashboard/src/platform/windows/mod.rs) | [winit, desktop dialogs and GStreamer](../apps/dashboard/src/platform/linux/mod.rs) | [AppKit and AVFoundation](../apps/dashboard/src/platform/macos/mod.rs) |
+| [Transport](../crates/protocol/src/pipe.rs) | Framing, connection limits and deadlines | [Named pipes](../crates/protocol/src/pipe/windows.rs) | [Unix sockets](../crates/protocol/src/pipe/unix.rs) | Same Unix transport with local peer credentials |
+| [Updates](../apps/engine/src/updates/mod.rs) | Release eligibility, downloads, verification and drain | [Setup helper](../apps/engine/src/updates/windows/helper.rs) | [AppImage replacement and Debian handoff](../apps/engine/src/updates/linux/helper.rs) | [Verified disk image and bundle exchange](../apps/engine/src/updates/macos/helper.rs) |
 
-A new backend, such as macOS, implements the same module interfaces. Start
-with scoped storage, transport and process lifetime. Add source discovery,
-input, encoding, playback and shortcuts behind those interfaces. Publish
-supported controls and encoder choices to the shared Slint models. Keep native
-dependencies, packaging and update handoff specific to the target.
+Linux and macOS share the [Unix encoder process](../apps/engine/src/capture/unix/process.rs),
+including pipe ownership, progress, timeouts and shutdown. Each backend
+chooses the video input format and produces its own audio samples. The
+dashboard publishes platform capabilities and labels to the Slint models.
 
 ## Process lifetime
 
 | Event | Behavior |
 | --- | --- |
-| Launch | The dashboard connects to its sibling engine, starting it if needed. The engine locks the library. Later launches activate the open dashboard using a Windows session mutex and window marker or a Linux lock and private datagram socket. |
+| Launch | The dashboard connects to its sibling engine, starting it if needed. The engine locks the library. Later launches activate the open dashboard using a Windows session mutex and window marker or a Unix lock and private datagram socket. |
 | Close dashboard | The player and window exit. The engine continues capture and handles registered shortcuts. |
 | Idle | The controller blocks on events. During capture it checks the spool on events or after 100 ms. |
-| Quit from tray or Linux Settings | Stop capture, finish pending recording exports, drain the library worker and close the dashboard. |
+| Quit from tray, menu bar or Settings | Stop capture, finish pending recording exports, drain the library worker and close the dashboard. |
 
 [Runtime](../apps/engine/src/runtime.rs) · [Tray](../apps/engine/src/tray.rs)
+
+On macOS AppKit owns the recorder's main thread. The status menu and
+registered shortcuts send events to the recorder controller. The dashboard
+starts the engine in its own process group. Optional sign-in startup uses
+a per-user `SMAppService` login agent whose launcher starts the same engine
+without opening a dashboard. A test scope bypasses desktop integration.
 
 ## Discord Rich Presence
 
@@ -68,7 +73,7 @@ acknowledges admission to the media queue and reports the result in Status.
 | --- | --- |
 | [Frame](../crates/protocol/src/pipe/frame.rs) | Four-byte little-endian length and UTF-8 JSON with `version` and `body`. Maximum 256 KiB and 64 clips per page. Media stays in local files. |
 | [Windows identity](../crates/protocol/src/pipe/security.rs) | Pipe name includes version, user SID and test scope. Require first-instance ownership, a user-only ACL and local clients. The client verifies the server token SID. |
-| [Unix identity](../crates/protocol/src/pipe/unix.rs) | Require private, user-owned runtime directories and matching peer UIDs on both ends. Hold a lock while serving the versioned socket so only its owner can replace a stale endpoint. |
+| [Unix identity](../crates/protocol/src/pipe/unix.rs) | Same Unix transport with local peer credentials | Require private, user-owned runtime directories and matching peer UIDs on both ends. Hold a lock while serving the versioned socket so only its owner can replace a stale endpoint. |
 | [Dispatch](../apps/engine/src/ipc.rs) | Eight connections, a 32-event engine queue and per-request deadlines. |
 
 On shutdown the recorder closes the listener and gives admitted connections
@@ -129,12 +134,45 @@ This keeps the strict `status.settings` schema readable by older dashboards.
    the encoder a bounded time to flush and finalizes pinned ranges. Losing the
    selected source ends capture.
 
+### macOS
+
+1. **Select a source.** [The picker](../apps/engine/src/capture/macos/target.rs)
+   binds a display UUID or a temporary window ticket to a WindowServer ID,
+   PID and process start time. Passive discovery checks existing consent.
+   Refresh in Capture settings or an explicit capture action can ask for
+   screen access. An unarmed or missing window selection blocks capture,
+   including screenshots. Switching sources first retires the old target.
+2. **Capture.** [ScreenCaptureKit](../apps/engine/src/capture/macos/capture.m)
+   resolves the chosen display or a desktop-independent window and retains
+   the latest pixel buffer. A static surface can reuse its last frame.
+   Stopped, blank and suspended streams end capture. A one-shot screenshot
+   uses the same filter with SCScreenshotManager and ImageIO.
+3. **Encode.** [VideoToolbox](../apps/engine/src/capture/macos/encoding.m)
+   consumes NV12 surfaces directly. HDR uses a 10-bit conversion surface.
+   The hardware session emits ordered H.264 or HEVC access units and forces a
+   keyframe each second. FFmpeg assigns timestamps and muxes the segments.
+   Automatic mode can retry an encoder failure using raw video and software
+   encoding on the same input. A lost source ends the run.
+4. **Mix.** [Audio](../apps/engine/src/capture/macos/audio.m) uses the
+   selected microphone and either system sound or individual application
+   filters. Changing application owners replaces the matching audio tap.
+   The host clock aligns both PCM tracks to the first video frame.
+   [Unix audio](../apps/engine/src/capture/unix/audio.rs) supplies the mix,
+   optional separate AAC tracks and microphone filters to the same muxer.
+
 ### Game detection
 
 With Replay enabled and automatic game capture waiting, the engine scans
 for new windows every two seconds. On X11 the recorder uses window process
 IDs, local executable paths, Steam metadata and custom registrations. Wayland
 uses the user's portal selection and skips automatic window enumeration.
+
+On macOS [bundle detection](../apps/engine/src/capture/games/macos.rs)
+checks the running executable against the app's property list before using
+its category, engine resources or local Steam data. The Steam launch entry
+can identify a bundle or its executable. A preset or custom registration
+can name an otherwise unknown application. Automatic detection waits for a
+game window and can resume waiting after a game exits.
 
 On Windows, [Epic recognition](../apps/engine/src/capture/games/epic.rs)
 checks for an `.egstore` directory and matches a complete Windows installation
@@ -227,6 +265,13 @@ local files with GStreamer and passes RGBA frames to Slint through a bounded
 appsink. A paused seek uses the preroll frame. The reusable hover player is
 released when the card leaves the preview state.
 
+The [Mac player](../apps/dashboard/src/platform/macos/player.rs) uses
+AVFoundation for timing, audio selection and seeking. Core Image scales
+video output for the Slint view and hover previews. For unsupported video
+a bounded [FFmpeg worker](../apps/dashboard/src/platform/macos/player/software.rs)
+decodes frames while the native player keeps the clock and audio. Closing
+the player releases the decoder. Trimming and export stay in the engine.
+
 Win32 uses the Slint layout bounds to distinguish draggable caption space from
 recorder controls at the current display scale. The library loads visible rows
 and one extra row on each side. Opening the player or settings releases the grid
@@ -246,6 +291,14 @@ in `latest-v2.json`, verifies its exact URL and platform-specific signature,
 and checks the staged copy again before installation. It replaces a user-owned
 AppImage by atomic rename and restores the previous file if spawning fails.
 For Debian it opens the verified package in the system installer.
+
+On macOS both executables and the pinned media tools live in the app
+bundle. The engine selects the signed disk image for its build architecture.
+It mounts a verified copy read-only, checks the staged app and prepares it on
+the installation volume. After draining, the updater rechecks identity and
+content and atomically exchanges the two bundles. If the startup probe or
+dashboard launch fails, it attempts the reverse exchange. A failed restore
+preserves the backup and reports its path.
 
 On Windows the NSIS wizard runs as the current user. Its native plugin validates the destination
 and calls Windows Installer directly with the embedded per-user package. The MSI owns the

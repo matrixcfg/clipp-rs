@@ -93,6 +93,75 @@ cargo build --locked -p clipp-engine
 scripts/test-wayland.sh
 ```
 
+### macOS
+
+Use a native Apple silicon or Intel machine on macOS 15 or later with an
+Xcode toolchain and macOS 15 SDK or newer, Rust from `rust-toolchain.toml`,
+Python 3 and Node.js 24. The media script checks pinned downloads and uses
+the system developer tools. It does not install packages.
+
+```sh
+export MACOSX_DEPLOYMENT_TARGET=15.0 CLIPP_SCOPE=source
+bash scripts/fetch-media-macos.sh
+cargo fmt --all -- --check
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo build --locked --workspace
+target/debug/clipp-dashboard
+```
+
+This scope uses `~/Library/Application Support/clipp-rs-tests/source`.
+It skips menu bar integration, global shortcuts, sign-in startup, in-app
+updates and Discord. Choose **Settings → General → Quit clipp-rs** when done.
+Keep the dashboard and recorder together. Do not start a development build
+against an existing library.
+
+On a **disposable graphical Mac** run the native and packaged checks. The
+window test shares one of two generated windows owned by the test. The
+playback test generates its files, and package QA uses a temporary home.
+No step should ask for permission to record the desktop or microphone.
+
+```sh
+bash scripts/test-macos-window.sh
+bash scripts/test-macos-playback.sh
+bash scripts/package-macos.sh
+python3 scripts/qa/macos.py
+set -- dist/macos/*.dmg
+test "$#" = 1 && test -f "$1" &&
+CLIPP_TEST_MACOS_DMG="$PWD/$1" cargo test --locked -p clipp-engine install_packaged_disk_image -- --ignored
+```
+
+The packaged tests exercise duplicate launches, incomplete captures,
+missing sources, bookmark recovery, trimming, export across dashboard exit,
+reconnection and bundle replacement. [Release signing](releases.md#mac-signing)
+is optional for these checks.
+
+#### Checks on real Macs
+
+Use a clean test account, synthetic media and the packaged app for checks
+that need desktop integration. Record the OS, chip, display, codec, resolution
+and frame rate. Keep personal sessions, window titles and device names out
+of published evidence.
+
+- Deny then grant screen and microphone access separately. Restart both
+  processes after permission changes. Confirm opening the library or listing
+  audio apps never prompts. Revoke access and stop sharing during a session.
+- Cover, minimize and close a chosen game window. Disconnect and reorder
+  displays. Verify loss cannot expose another window, including through a
+  shortcut, screenshot or relaunch. Check automatic detection, a custom game,
+  Steam metadata and preset changes between sessions.
+- Play independent test tones in two apps. Check filtering, app relaunch,
+  microphone disconnect, suppression, hold-to-talk, separate tracks and sync
+  over a long recording. Review a recovered save after terminating only the
+  disposable recorder.
+- Check VideoToolbox H.264 and HEVC on both chip families, Main 10 and HDR on
+  supported Apple silicon hardware, plus software AV1. Check color tags and
+  output in a compatible player. Measure CPU, GPU, memory, dropped frames and
+  audio drift with the dashboard open and closed, including sleep and wake.
+- Verify global shortcuts, menu, notifications, clipboard, dialogs, startup
+  and removal of the login item. Test first launch from a downloaded image
+  and a signed upgrade under a standard account.
+
 ### Windows
 
 Use Windows 11 x64, Rust 1.97.1 for MSVC, Visual Studio C++ Build Tools, and the
@@ -158,7 +227,10 @@ or workspace tests. The Linux job also lints and runs the private desktop test.
 Changes to scripts, workflows, release resources or the
 changelog also run the release tool tests. Main and manual runs also lint,
 package and test installation.
-Dispatch Validation on the branch for full checks before merging.
+Dispatch Validation on the branch for full checks before merging. The
+`macos_only` input runs both native Mac jobs with ad hoc signing and package
+tests. It cannot produce a release proof. The full workflow checks Intel
+and Apple silicon on their respective runners.
 
 [Website](../.github/workflows/website.yml) checks the site and its browser
 demo when their sources, shared dashboard UI, assets, license or Rust toolchain
