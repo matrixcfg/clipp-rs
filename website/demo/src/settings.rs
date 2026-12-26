@@ -134,7 +134,7 @@ pub fn connect(ui: &Dashboard) {
     ui.on_toggle_session(unavailable());
     ui.on_save_clip(unavailable());
     ui.on_take_screenshot(unavailable());
-    ui.on_refresh_sources(unavailable());
+    store.on_refresh_capture_sources(unavailable());
     store.on_refresh_sources(unavailable());
     store.on_choose_folder(unavailable());
     store.on_add_audio_app(unavailable());
