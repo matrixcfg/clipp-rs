@@ -100,6 +100,12 @@ pub(in crate::capture) fn output(cmd: &mut Command, s: &Settings, filter: &str) 
         if format.hdr() { "bt2020" } else { "bt709" },
         "-color_trc",
         if format.hdr() { "smpte2084" } else { "bt709" },
+    ]);
+    segments(cmd, format);
+}
+
+pub(in crate::capture) fn segments(cmd: &mut Command, format: VideoFormat) {
+    cmd.args([
         "-f",
         "hls",
         "-hls_time",

@@ -59,6 +59,10 @@ pub(in crate::capture) struct Encoder {
 // Sample the latest frame on each deadline. FFmpeg uses actual arrival
 // timestamps and fills skipped intervals at the requested output rate.
 fn feed(input: Arc<Input>, mut pipe: ChildStdin, fps: u32, stop: Receiver<()>) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let encoded = input.compressed();
+    #[cfg(target_os = "linux")]
+    let encoded = false;
     let origin = Instant::now();
     let mut index = 0u64;
     loop {
@@ -71,7 +75,17 @@ fn feed(input: Arc<Input>, mut pipe: ChildStdin, fps: u32, stop: Receiver<()>) -
         }
         input.write_frame(&mut pipe, index == 0)?;
         let elapsed = (origin.elapsed().as_secs_f64() * f64::from(fps)) as u64;
-        index = (index + 1).max(elapsed);
+        index += 1;
+        if encoded {
+            // Compressed streams carry exactly one access unit per output
+            // interval. The muxer cannot duplicate frames for us.
+            ensure!(
+                elapsed <= index + u64::from(fps),
+                "The hardware encoder cannot keep up. Reduce resolution or frame rate"
+            );
+        } else {
+            index = index.max(elapsed);
+        }
     }
     Ok(())
 }
