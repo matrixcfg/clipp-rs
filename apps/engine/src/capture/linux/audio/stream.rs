@@ -9,88 +9,17 @@ use libpulse_binding::{
     stream::{self, PeekResult, Stream},
 };
 use std::{
-    io::{self, Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{net::UnixStream, process::CommandExt},
-    },
-    process::Command,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
-    time::Duration,
+    io::{self, Write},
+    os::unix::net::UnixStream,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
-pub(in crate::capture::linux) struct Track {
-    stop: Arc<AtomicBool>,
-    worker: Option<thread::JoinHandle<Result<()>>>,
-}
-
-impl Track {
-    pub(super) fn attach(cmd: &mut Command, name: &'static str, source: &Source) -> Result<Self> {
-        let (reader, writer) = UnixStream::pair()?;
-        writer.set_write_timeout(Some(Duration::from_secs(2)))?;
-        let fd = reader.as_raw_fd();
-        ensure!(fd > 2, "Audio pipe would replace a standard stream");
-        cmd.args([
-            "-thread_queue_size",
-            "64",
-            "-probesize",
-            "32",
-            "-f",
-            "s16le",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-i",
-            &format!("pipe:{fd}"),
-        ]);
-        // SAFETY: the command owns the descriptor. Only the child clears
-        // close-on-exec, using the async-signal-safe fcntl syscall.
-        unsafe {
-            cmd.pre_exec(move || {
-                rustix::io::fcntl_setfd(&reader, rustix::io::FdFlags::empty()).map_err(Into::into)
-            });
-        }
-        let source = source.to_owned();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = stop.clone();
-        let worker = thread::Builder::new()
-            .name(format!("audio-{name}"))
-            .spawn(move || {
-                record(name, &source, writer, &stopping)
-                    .with_context(|| format!("PulseAudio {name} input stopped"))
-            })?;
-        Ok(Self {
-            stop,
-            worker: Some(worker),
-        })
-    }
-
-    pub(in crate::capture::linux) fn error(&mut self) -> Option<anyhow::Error> {
-        if !self.worker.as_ref()?.is_finished() {
-            return None;
-        }
-        match self.worker.take()?.join() {
-            Ok(Err(error)) => Some(error),
-            _ => Some(anyhow::anyhow!("PulseAudio input worker stopped")),
-        }
-    }
-}
-
-impl Drop for Track {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-fn record(name: &str, device: &Source, mut pipe: UnixStream, stop: &AtomicBool) -> Result<()> {
+pub(super) fn record(
+    name: &str,
+    device: &Source,
+    mut pipe: UnixStream,
+    stop: &AtomicBool,
+) -> Result<()> {
     let mut client = Client::connect()?;
     let spec = Spec {
         format: Format::S16le,

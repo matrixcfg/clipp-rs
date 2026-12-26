@@ -6,6 +6,8 @@ use linux as platform;
 mod progress;
 mod recovery;
 mod spool;
+#[cfg(unix)]
+mod unix;
 #[cfg(windows)]
 mod windows;
 pub(crate) use platform::{

@@ -5,7 +5,6 @@ mod input;
 mod pipewire;
 mod pixels;
 mod portal;
-mod process;
 pub(crate) mod screenshot;
 mod target;
 mod x11;
@@ -14,8 +13,10 @@ use anyhow::{Result, ensure};
 use clipp_protocol::{Settings, Sources};
 use std::{path::Path, sync::Arc};
 
-pub(super) use encoding::candidates;
-pub(super) use process::Encoder;
+pub(crate) use super::unix::available_space;
+pub(super) use super::unix::{Encoder, source_failure};
+pub(super) use encoding::{candidates, command};
+pub(super) use input::Input;
 pub(crate) use target::{Binding, GameFinder, Selector, WindowOffers};
 
 pub(crate) fn replay_policy() -> super::ReplayPolicy {
@@ -43,7 +44,7 @@ pub(super) fn sources(
 
 // Keep source selection fixed across hardware and software encoder attempts.
 pub(super) struct Prepared {
-    video: Arc<input::Input>,
+    pub(super) video: Arc<Input>,
     audio: audio::Inputs,
 }
 
@@ -67,13 +68,4 @@ pub(super) fn backend(selector: Selector) -> &'static str {
         Selector::Window(_) => "xcomposite",
         Selector::PortalMonitor | Selector::PortalWindow => "pipewire",
     }
-}
-
-pub(super) fn source_failure(message: &str) -> bool {
-    message.starts_with("Capture input:") || message.contains("Error opening input")
-}
-
-pub(crate) fn available_space(dir: &Path) -> Result<u64> {
-    let stats = rustix::fs::statvfs(dir)?;
-    Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
 }

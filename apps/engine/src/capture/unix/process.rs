@@ -1,4 +1,5 @@
-use super::{Prepared, audio, encoding, input::Input};
+use super::audio;
+use crate::capture::platform::{self, Input, Prepared};
 use crate::capture::progress::Progress;
 use anyhow::{Context, Result, bail, ensure};
 use clipp_protocol::Settings;
@@ -47,14 +48,14 @@ pub(in crate::capture) struct Encoder {
     pub child: Child,
     pub progress: Arc<Mutex<Progress>>,
     pub name: String,
-    pub(super) input: Arc<Input>,
+    pub(in crate::capture) input: Arc<Input>,
     audio: Vec<audio::Track>,
     writer: Option<thread::JoinHandle<Result<()>>>,
     stop: mpsc::Sender<()>,
     interval: f64,
 }
 
-// Opening PulseAudio and hardware codecs can block the pipe at startup.
+// Opening audio devices and hardware codecs can block the pipe at startup.
 // Sample the latest frame on each deadline. FFmpeg uses actual arrival
 // timestamps and fills skipped intervals at the requested output rate.
 fn feed(input: Arc<Input>, mut pipe: ChildStdin, fps: u32, stop: Receiver<()>) -> Result<()> {
@@ -68,12 +69,7 @@ fn feed(input: Arc<Input>, mut pipe: ChildStdin, fps: u32, stop: Receiver<()>) -
         ) {
             break;
         }
-        let frame = if index == 0 {
-            input.snapshot()
-        } else {
-            input.next()?
-        };
-        frame.write(&mut pipe)?;
+        input.write_frame(&mut pipe, index == 0)?;
         let elapsed = (origin.elapsed().as_secs_f64() * f64::from(fps)) as u64;
         index = (index + 1).max(elapsed);
     }
@@ -86,12 +82,11 @@ impl Encoder {
         settings: &Settings,
         prepared: &Prepared,
         name: &str,
-        _game: Option<PathBuf>,
+        game: Option<PathBuf>,
     ) -> Result<Self> {
         let path = clipp_protocol::media::media_dir()?.join("ffmpeg");
         let input = &prepared.video;
-        let (mut cmd, audio) =
-            encoding::command(&path, &input.snapshot(), settings, &prepared.audio, name)?;
+        let (mut cmd, audio) = platform::command(&path, prepared, settings, name, game)?;
         let mut child = cmd
             .current_dir(dir)
             .stdin(Stdio::piped())
