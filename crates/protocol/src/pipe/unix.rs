@@ -36,11 +36,12 @@ fn socket_dir() -> Result<PathBuf> {
 // directory can already consume most of it before adding a scope.
 #[cfg(target_os = "macos")]
 fn socket_dir() -> Result<PathBuf> {
-    Ok(PathBuf::from(format!(
-        "/tmp/clipp-rs-{}-{}",
-        geteuid().as_raw(),
-        scope()?
-    )))
+    Ok(darwin_directory(&scope()?))
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_directory(scope: &str) -> PathBuf {
+    PathBuf::from(format!("/tmp/clipp-rs-{}-{scope}", geteuid().as_raw()))
 }
 
 pub fn runtime_dir() -> Result<PathBuf> {
@@ -114,5 +115,29 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_peers_of_a_private_connection_have_our_uid() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let (reader, writer) = UnixStream::pair().unwrap();
+        assert!(same_user(&reader));
+        assert!(same_user(&writer));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn even_the_longest_scope_fits_a_darwin_socket() {
+        let path = darwin_directory(&"a".repeat(40)).join(format!("engine-v{VERSION}.sock"));
+        assert!(path.as_os_str().len() < 104);
     }
 }
