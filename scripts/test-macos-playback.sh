@@ -5,9 +5,9 @@ cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 native=apps/dashboard/src/platform/macos
-xcrun clang -fobjc-arc -fblocks -mmacosx-version-min=15.0 -I"$native" \
+xcrun clang -fobjc-arc -fblocks -Wall -Wextra -mmacosx-version-min=15.0 -I"$native" \
     "$native/player.m" scripts/tests/macos-playback.m \
-    -framework Foundation -framework AVFoundation -framework CoreImage \
+    -framework Foundation -framework CoreFoundation -framework AVFoundation -framework CoreImage \
     -framework CoreMedia -framework CoreGraphics -framework CoreVideo -o "$work/playback"
 clip="$work/clip #1.mp4"
 target/media/ffmpeg -nostdin -v error \

@@ -14,6 +14,7 @@ fn main() {
         for framework in [
             "AppKit",
             "AVFoundation",
+            "CoreFoundation",
             "CoreMedia",
             "CoreVideo",
             "CoreImage",
