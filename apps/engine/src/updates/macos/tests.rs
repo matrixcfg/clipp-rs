@@ -12,8 +12,23 @@ fn prepare_test(root: &Path) -> Result<Prepared> {
     Ok(Prepared {
         installed,
         staging,
-        digest: bundle_digest(&next)?,
+        digest: bundle_digest(&next)?.0,
     })
+}
+
+#[test]
+fn disk_image_snapshot_is_private_and_rejects_redirects() -> Result<()> {
+    let stage = tempfile::tempdir()?;
+    let source = stage.path().join("package");
+    fs::write(&source, "signed")?;
+    let copy = snapshot(stage.path())?;
+    fs::write(&source, "altered")?;
+    assert_eq!(fs::read(&copy)?, b"signed");
+    assert_eq!(copy.metadata()?.mode() & 0o777, 0o400);
+    fs::remove_file(&source)?;
+    symlink(&copy, &source)?;
+    assert!(snapshot(stage.path()).is_err());
+    Ok(())
 }
 
 #[test]
@@ -60,8 +75,10 @@ fn install_packaged_disk_image() -> Result<()> {
     fs::create_dir(&installed)?;
     fs::write(installed.join("version"), "old")?;
     let version = manifest::version(manifest::CURRENT)?;
-    let image = root.path().join("package");
-    fs::copy(std::env::var("CLIPP_TEST_MACOS_DMG")?, &image)?;
+    let source = root.path().join("package");
+    fs::copy(std::env::var("CLIPP_TEST_MACOS_DMG")?, &source)?;
+    let _guard = installation::lock(&source, false)?;
+    let image = snapshot(root.path())?;
     let prepare = || unpack(&image, &version, installed.clone());
 
     let tampered = prepare()?;
@@ -79,6 +96,7 @@ fn install_packaged_disk_image() -> Result<()> {
         validate(app, &version)?;
         let bin = app.join("Contents/MacOS");
         run(Command::new(bin.join("clipp-engine")).arg("--update-public-key"))?;
+        run(Command::new(bin.join("clipp-engine")).arg("--check-application"))?;
         run(Command::new(bin.join("ffmpeg")).arg("-version"))
     })?;
     assert!(!installed.join("version").exists());

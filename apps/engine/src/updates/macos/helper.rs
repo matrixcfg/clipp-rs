@@ -1,4 +1,5 @@
 use super::{installation, manifest};
+use crate::capture::{FREE_SPACE_RESERVE, available_space};
 use anyhow::{Context, Result, bail, ensure};
 use semver::Version;
 use sha2::{Digest, Sha256};
@@ -14,7 +15,7 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
-use tempfile::TempDir;
+use tempfile::{TempDir, TempPath};
 
 const BUNDLE: &str = "clipp-rs.app";
 
@@ -27,11 +28,36 @@ pub struct Prepared {
 pub async fn prepare(stage: TempDir, version: &Version, json: &[u8]) -> Result<Prepared> {
     let installed = installation::running()?.dir;
     let release = manifest::parse(json, version)?;
-    let image = stage.path().join("package");
-    // The download was checked before offering installation. Verify the
-    // private file again before handing any bytes to the disk image driver.
+    // Keep the lock on the original download while the disk image driver
+    // opens its own read-only snapshot. Recheck that exact copy first.
+    let image = snapshot(stage.path())?;
     release.verify_setup(File::open(&image)?, &manifest::public_key()?, || Ok(()))?;
     unpack(&image, version, installed)
+}
+
+fn snapshot(stage: &Path) -> Result<TempPath> {
+    let source = stage.join("package");
+    let meta = source.symlink_metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= manifest::SETUP_LIMIT,
+        "Invalid disk image"
+    );
+    require_space(stage, meta.len())?;
+    let mut image = tempfile::Builder::new().suffix(".dmg").tempfile_in(stage)?;
+    let bytes = io::copy(&mut File::open(source)?.take(meta.len() + 1), &mut image)?;
+    ensure!(bytes == meta.len(), "The disk image changed during staging");
+    image
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o400))?;
+    Ok(image.into_temp_path())
+}
+
+fn require_space(dir: &Path, bytes: u64) -> Result<()> {
+    ensure!(
+        available_space(dir)?.saturating_sub(bytes) > FREE_SPACE_RESERVE,
+        "The update needs more space to keep recording safely"
+    );
+    Ok(())
 }
 
 fn unpack(image: &Path, version: &Version, installed: PathBuf) -> Result<Prepared> {
@@ -58,7 +84,8 @@ fn unpack(image: &Path, version: &Version, installed: PathBuf) -> Result<Prepare
     let mounted = mount.path().join(BUNDLE);
     let next = staging.path().join(BUNDLE);
     let copy = (|| -> Result<_> {
-        let digest = bundle_digest(&mounted)?;
+        let (digest, size) = bundle_digest(&mounted)?;
+        require_space(parent, size)?;
         run(Command::new("/usr/bin/ditto").arg(&mounted).arg(&next))?;
         Ok(digest)
     })();
@@ -139,8 +166,9 @@ fn validate(app: &Path, version: &Version) -> Result<()> {
 // An ad-hoc code signature alone does not bind the staged app to the
 // Minisign-verified DMG. Compare all names, executable bits and contents
 // against the mounted image again immediately before replacement.
-fn bundle_digest(app: &Path) -> Result<[u8; 32]> {
-    fn hash(path: &Path, digest: &mut Sha256) -> Result<()> {
+fn bundle_digest(app: &Path) -> Result<([u8; 32], u64)> {
+    fn hash(path: &Path, digest: &mut Sha256) -> Result<u64> {
+        let mut size = 0u64;
         ensure!(path.symlink_metadata()?.is_dir(), "Invalid app directory");
         let mut entries = fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?;
         entries.sort_by_key(|e| e.file_name());
@@ -152,7 +180,7 @@ fn bundle_digest(app: &Path) -> Result<[u8; 32]> {
             let meta = entry.metadata()?;
             if meta.is_dir() {
                 digest.update(b"d");
-                hash(&entry.path(), digest)?;
+                size = size.saturating_add(hash(&entry.path(), digest)?);
             } else {
                 ensure!(
                     meta.is_file(),
@@ -161,17 +189,18 @@ fn bundle_digest(app: &Path) -> Result<[u8; 32]> {
                 digest.update(b"f");
                 digest.update((meta.mode() & 0o111).to_le_bytes());
                 digest.update(meta.len().to_le_bytes());
+                size = size.saturating_add(meta.len());
                 ensure!(
                     io::copy(&mut File::open(entry.path())?, digest)? == meta.len(),
                     "Application changed while verifying"
                 );
             }
         }
-        Ok(())
+        Ok(size)
     }
     let mut digest = Sha256::new();
-    hash(app, &mut digest)?;
-    Ok(digest.finalize().into())
+    let size = hash(app, &mut digest)?;
+    Ok((digest.finalize().into(), size))
 }
 
 impl Prepared {
@@ -187,7 +216,7 @@ impl Prepared {
         self.alive()?;
         self.replace(|app| {
             let bin = app.join("Contents/MacOS");
-            run(Command::new(bin.join("clipp-engine")).arg("--update-public-key"))?;
+            run(Command::new(bin.join("clipp-engine")).arg("--check-application"))?;
             // The new dashboard waits for both old instance locks before
             // connecting to a recorder or showing a window.
             Command::new(bin.join("clipp-dashboard"))
@@ -201,7 +230,7 @@ impl Prepared {
     fn replace(self, launch: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
         let next = self.staging.path().join(BUNDLE);
         ensure!(
-            bundle_digest(&next)? == self.digest,
+            bundle_digest(&next)?.0 == self.digest,
             "The staged application changed after verification"
         );
         swap(&self.installed, &next)?;
