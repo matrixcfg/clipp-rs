@@ -22,6 +22,26 @@ const pwsh = join(process.env.SystemRoot ?? '', 'System32/WindowsPowerShell/v1.0
 delete process.env.PSModulePath;
 const ps = (script, ...args) => ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', join(root, 'scripts', script), ...args];
 
+test('Developer ID signing fails closed outside hosted main validation and with missing credentials', () => {
+  const bash = process.platform === 'win32'
+    ? resolve(execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim(), '../../../bin/bash.exe')
+    : '/bin/bash';
+  const env = {
+    PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted',
+    GITHUB_REPOSITORY: repo, GITHUB_REF: 'refs/heads/main', GITHUB_EVENT_NAME: 'push',
+    GITHUB_WORKFLOW_REF: `${repo}/.github/workflows/validation.yml@refs/heads/main`
+  };
+  for (const change of [{ GITHUB_ACTIONS: 'false' }, { GITHUB_REF: 'refs/heads/feature' }, { RUNNER_ENVIRONMENT: 'self-hosted' },
+    { GITHUB_EVENT_NAME: 'pull_request' }, { GITHUB_EVENT_NAME: 'pull_request_target' }, { GITHUB_REPOSITORY: 'fork/clipp-rs' },
+    { GITHUB_WORKFLOW_REF: 'other' }, {}, { GITHUB_EVENT_NAME: 'workflow_dispatch' }]) {
+    const result = spawnSync(bash, ['scripts/sign-macos-ci.sh'], { cwd: root, env: { ...env, ...change }, encoding: 'utf8' });
+    if (result.error) throw result.error;
+    assert.notEqual(result.status, 0);
+    const trusted = !Object.keys(change).length || change.GITHUB_EVENT_NAME === 'workflow_dispatch';
+    assert.match(result.stderr, trusted ? /CLIPP_MACOS_P12_BASE64/ : /requires hosted validation/);
+  }
+});
+
 test('Windows revisions and Mac bundle builds increase in the same order as supported release tags', () => {
   const versions = ['0.1.0-alpha.0', '0.1.0-alpha.19999', '0.1.0-beta.0', '0.1.0-beta.19999', '0.1.0-rc.0', '0.1.0-rc.19999', '0.1.0', '0.1.1-alpha.0'];
   assert.deepEqual(versions.slice(0, -1).map(v => packageVersion(v).split('.').pop()), ['0', '19999', '20000', '39999', '40000', '59999', '65535']);
