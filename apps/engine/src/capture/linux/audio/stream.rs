@@ -9,7 +9,7 @@ use libpulse_binding::{
     stream::{self, PeekResult, Stream},
 };
 use std::{
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::net::UnixStream,
     sync::atomic::{AtomicBool, Ordering},
 };
