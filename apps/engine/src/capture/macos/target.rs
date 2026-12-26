@@ -390,7 +390,7 @@ mod tests {
             path: "/app".into(),
             label: String::new(),
         };
-        let ticket = |row| offers.refresh(std::slice::from_ref(row))[0].ticket;
+        let ticket = |row: &Candidate| offers.refresh(std::slice::from_ref(row))[0].ticket;
         let first = ticket(&row);
         assert_ne!(first, 0);
         assert_eq!(first, ticket(&row));
