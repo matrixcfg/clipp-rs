@@ -21,6 +21,7 @@ int64_t clipp_audio_clock(void) {
 @implementation CLPCM {
     AVAudioConverter *_converter;
     AVAudioPCMBuffer *_input, *_output;
+    int64_t _next;
     float _stereo[Capacity][2];
     int64_t _stamp[Capacity];
 }
@@ -76,18 +77,24 @@ int64_t clipp_audio_clock(void) {
     if (!allowed) {
         // Gate before conversion and clear the resampler's delayed samples.
         [_converter reset];
+        _next = 0;
         return;
     }
+    int64_t now = clipp_audio_clock();
     if (![self convert:sample]) {
         self.failure = @"Could not convert captured audio to stereo";
         return;
     }
-    int64_t now = clipp_audio_clock();
     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
     int64_t start = CMTimeConvertScale(pts, Rate, kCMTimeRoundingMethod_Default).value;
-    if (!CMTIME_IS_NUMERIC(pts) || start < now - Capacity || start > now + Capacity) {
+    // Some microphones report a different clock domain or deliver packets
+    // after the normal jitter window. Anchor those to arrival, then bridge
+    // small conversion/clock rounding gaps without hiding real silences.
+    if (!CMTIME_IS_NUMERIC(pts) || start < now - Rate / 25 || start > now + Rate / 25) {
         start = now - _output.frameLength;
     }
+    if (_next && llabs(start - _next) <= Rate / 200) start = _next;
+    _next = start + _output.frameLength;
     const float *audio = _output.audioBufferList->mBuffers[0].mData;
     @synchronized (self) {
         for (size_t i = 0; i < _output.frameLength; ++i) {

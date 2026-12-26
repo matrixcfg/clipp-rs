@@ -5,8 +5,9 @@ use crate::capture::unix::audio::{self, Track};
 use anyhow::{Result, ensure};
 use clipp_protocol::{Choice, Settings};
 use std::{
+    collections::VecDeque,
     ffi::{CStr, CString, c_char, c_void},
-    io::Write,
+    io::{self, Write},
     path::PathBuf,
     process::Command,
     sync::{
@@ -96,6 +97,42 @@ enum Batch {
     Done,
 }
 
+// FFmpeg can wait for the next keyframe or parser boundary before it starts
+// reading PCM. Keep draining the native ring at the sample clock, even at
+// 1 FPS. Allocate a backlog only when the socket actually fills.
+fn send_packet(out: &mut impl Write, pending: &mut VecDeque<u8>, bytes: &[u8]) -> Result<()> {
+    fn send(out: &mut impl Write, bytes: &[u8]) -> io::Result<usize> {
+        loop {
+            match out.write(bytes) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(0),
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                result => return result,
+            }
+        }
+    }
+    while !pending.is_empty() {
+        let count = send(out, pending.as_slices().0)?;
+        if count == 0 {
+            break;
+        }
+        pending.drain(..count);
+    }
+    let written = if pending.is_empty() {
+        send(out, bytes)?
+    } else {
+        0
+    };
+    let remaining = &bytes[written..];
+    const LIMIT: usize = 2 * RATE as usize * size_of::<[f32; 2]>();
+    ensure!(
+        pending.len() + remaining.len() <= LIMIT,
+        "FFmpeg stopped accepting audio"
+    );
+    pending.extend(remaining);
+    Ok(())
+}
+
 pub(super) fn choices() -> Result<(Vec<Choice>, Vec<Choice>, Vec<Choice>)> {
     // SAFETY: native code returns a new NUL-terminated JSON allocation.
     let bytes = unsafe { clipp_audio_choices() };
@@ -159,6 +196,8 @@ pub(super) fn configure(
     audio::configure(cmd, settings, output, microphone, |cmd, name, source| {
         let input = Arc::clone(source);
         Track::attach(cmd, name, "f32le", move |mut writer, stopping| {
+            writer.set_nonblocking(true)?;
+            let mut pending = VecDeque::new();
             let mut offset = 0;
             loop {
                 let (start, count) =
@@ -166,7 +205,7 @@ pub(super) fn configure(
                         .clock
                         .next(offset, stopping.load(Ordering::Relaxed), now())
                     {
-                        Batch::Done => return Ok(()),
+                        Batch::Done => break,
                         Batch::Expired => anyhow::bail!("Audio input fell behind the video clock"),
                         Batch::Wait(delay) => {
                             thread::sleep(delay);
@@ -191,9 +230,21 @@ pub(super) fn configure(
                 let bytes = unsafe {
                     std::slice::from_raw_parts(stereo.as_ptr().cast(), size_of_val(&stereo))
                 };
-                writer.write_all(&bytes[..count * 2 * size_of::<f32>()])?;
+                send_packet(
+                    &mut writer,
+                    &mut pending,
+                    &bytes[..count * size_of::<[f32; 2]>()],
+                )?;
                 offset += count as i64;
             }
+            // Restore the bounded blocking write for a normal encoder drain.
+            if !pending.is_empty() && input.clock.end.load(Ordering::Acquire) != 0 {
+                writer.set_nonblocking(false)?;
+                let (front, back) = pending.as_slices();
+                writer.write_all(front)?;
+                writer.write_all(back)?;
+            }
+            Ok(())
         })
     })
 }
@@ -201,6 +252,45 @@ pub(super) fn configure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_muxer_stalls_preserve_every_byte_in_order_and_cap_memory() -> Result<()> {
+        struct Sink {
+            space: usize,
+            data: Vec<u8>,
+        }
+        impl Write for Sink {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if self.space == 0 {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                let n = self.space.min(data.len());
+                self.data.extend_from_slice(&data[..n]);
+                self.space -= n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut sink = Sink {
+            space: 3,
+            data: Vec::new(),
+        };
+        let mut pending = VecDeque::new();
+        send_packet(&mut sink, &mut pending, b"abcd")?;
+        send_packet(&mut sink, &mut pending, b"efgh")?;
+        assert_eq!(sink.data, b"abc");
+        sink.space = 9;
+        send_packet(&mut sink, &mut pending, b"ijkl")?;
+        assert_eq!(sink.data, b"abcdefghijkl");
+        assert!(pending.is_empty());
+        let second = vec![0; RATE as usize * size_of::<[f32; 2]>()];
+        send_packet(&mut sink, &mut pending, &second)?;
+        send_packet(&mut sink, &mut pending, &second)?;
+        assert!(send_packet(&mut sink, &mut pending, &[0]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn buffered_audio_uses_first_video_time_and_drains_exactly_to_stop() {
