@@ -73,7 +73,7 @@ impl Player {
         Ok(player)
     }
 
-    pub(super) fn load(
+    pub(in crate::platform) fn load(
         ui: Option<&Dashboard>,
         path: &Path,
         media: &mut Option<PlaybackRuntime>,
@@ -126,7 +126,7 @@ impl Player {
         Ok(player)
     }
 
-    pub(super) fn frame(&mut self) -> Result<Option<Image>> {
+    pub(in crate::platform) fn frame(&mut self) -> Result<Option<Image>> {
         while let Some(message) = self.bus.pop() {
             match message.view() {
                 gst::MessageView::Error(e) => bail!("Playback failed. {}", e.error()),
@@ -210,7 +210,7 @@ impl Player {
         ui.global::<Store>().set_playback_frame(Image::default());
     }
 
-    pub(super) fn duration(&self) -> f64 {
+    pub(in crate::platform) fn duration(&self) -> f64 {
         self.pipeline
             .query_duration::<ClockTime>()
             .map_or(0., |t| t.seconds_f64())
@@ -293,7 +293,7 @@ impl Player {
         Ok(rate as f32)
     }
 
-    pub(super) fn has_audio(&self) -> bool {
+    pub(in crate::platform) fn has_audio(&self) -> bool {
         self.pipeline.property::<i32>("n-audio") > 0
     }
 

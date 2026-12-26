@@ -1,4 +1,4 @@
-use super::player::{PlaybackRuntime, Player};
+use crate::platform::player::{PlaybackRuntime, Player};
 use anyhow::Result;
 use slint::Image;
 use std::path::Path;

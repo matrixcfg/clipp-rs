@@ -2,10 +2,15 @@ pub(crate) mod client;
 pub(crate) mod clipboard;
 pub(crate) mod filmstrip;
 
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub(crate) use unix::{dialogs, frame, preview};
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{ENCODERS, FORMATS, configure, dialogs, frame, microphone, player, preview};
+pub(crate) use linux::{ENCODERS, FORMATS, configure, microphone, player};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
