@@ -34,7 +34,11 @@ fn mac_audio_settings_preserve_the_selected_modifier() -> anyhow::Result<()> {
     store.set_settings_section(SettingsSection::Audio);
     store.set_has_push_to_talk(true);
     store.set_has_presets(true);
-    let base = Settings {
+    // Keep the baseline independent of the platform running this headless test.
+    ui.set_integrated_frame(true);
+    store.set_system_titlebar(false);
+    let mut base = Settings {
+        session_hotkey: "Alt+F7".into(),
         preferences: Some(Preferences {
             talk_key: 0xa5,
             separate_tracks: true,
@@ -75,6 +79,14 @@ fn mac_audio_settings_preserve_the_selected_modifier() -> anyhow::Result<()> {
     assert_eq!(store.get_right_alt_name(), "right Alt");
     snapshot("audio-before")?;
     configure(&ui);
+    base.session_hotkey = "Option+F7".into();
+    settings::populate_shortcuts(&ui, &base, (&base).into());
+    assert_eq!(ui.get_session_shortcut_display(), "Option+F7");
+    // The native system frame lives outside Slint's client-area snapshot.
+    assert_eq!(
+        store.get_system_titlebar(),
+        std::env::var_os("CLIPP_SYSTEM_TITLEBAR").is_none_or(|v| v != "0")
+    );
     assert_eq!(store.get_right_alt_name(), "right Option");
     assert_eq!(store.get_talk_index(), 2);
     snapshot("audio-macos")?;
