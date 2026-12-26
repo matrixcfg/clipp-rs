@@ -31,7 +31,7 @@ try {
     if ($Local) {
         $hash = Invoke-Release verify-local-build $ArtifactDirectory $Version $Commit
     } else {
-        $linux = (Invoke-Release linux-packages $Version) | ConvertFrom-Json
+        $packages = (Invoke-Release desktop-packages $Version) | ConvertFrom-Json
         $zip = Join-Path $scratch 'validation.zip'
         $candidate = (Invoke-Release download-validation $Version $zip) | ConvertFrom-Json
         $Commit = $candidate.commit
@@ -45,8 +45,8 @@ try {
             $stream.Position = 0
             $archive = [IO.Compression.ZipArchive]::new($stream)
             try {
-                if ($archive.Entries.Count -ne (2 + $linux.Count)) { throw 'Unexpected validation archive contents.' }
-                foreach ($file in (@('build.json', $name) + $linux.name)) {
+                if ($archive.Entries.Count -ne (2 + $packages.Count)) { throw 'Unexpected validation archive contents.' }
+                foreach ($file in (@('build.json', $name) + $packages.name)) {
                     $entry = $archive.GetEntry($file)
                     $limit = if ($file -eq 'build.json') { 16KB } else { 512MB }
                     if (!$entry -or !$entry.Length -or $entry.Length -gt $limit) { throw "Invalid validation archive entry: $file" }
@@ -69,13 +69,13 @@ try {
         Invoke-Release manifest $assets $Version $signature
         if (!$Local) {
             $record = Get-Content -Raw -LiteralPath (Join-Path $ArtifactDirectory 'build.json') | ConvertFrom-Json
-            foreach ($package in $linux) {
+            foreach ($package in $packages) {
                 $file = Join-Path $assets $package.name
                 Copy-Item -LiteralPath (Join-Path $ArtifactDirectory $package.name) -Destination $file
                 $packageLock = [IO.File]::OpenRead($file)
                 try {
-                    $expected = $record.linux.PSObject.Properties[$package.name].Value
-                    if ((Get-FileHash -InputStream $packageLock).Hash -ne $expected) { throw 'Linux package changed before signing.' }
+                    $expected = $record.packages.PSObject.Properties[$package.name].Value
+                    if ((Get-FileHash -InputStream $packageLock).Hash -ne $expected) { throw 'Desktop package changed before signing.' }
                     $detached = Join-Path $scratch ($package.platform + '.minisig')
                     Sign-File $file $detached ($package.platform + ':' + $Version)
                 } finally { $packageLock.Dispose() }

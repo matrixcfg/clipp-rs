@@ -84,16 +84,18 @@ function manifest(signature, version, date) {
   };
 }
 
-function linuxPackages(version) {
+function desktopPackages(version) {
   packageVersion(version);
-  return ['AppImage', 'deb'].map(ext => ({
-    name: 'clipp-rs-' + version + '-linux-x64.' + ext,
-    platform: 'linux-x86_64-' + ext.toLowerCase()
-  }));
+  return [
+    { system: 'linux', platform: 'linux-x86_64-appimage', name: `clipp-rs-${version}-linux-x64.AppImage` },
+    { system: 'linux', platform: 'linux-x86_64-deb', name: `clipp-rs-${version}-linux-x64.deb` },
+    { system: 'macos', platform: 'macos-aarch64-dmg', name: `clipp-rs-${version}-macos-arm64.dmg` },
+    { system: 'macos', platform: 'macos-x86_64-dmg', name: `clipp-rs-${version}-macos-x64.dmg` },
+  ];
 }
 
-function linuxRecord(directory, version) {
-  return Object.fromEntries(linuxPackages(version).map(({ name }) => {
+function packageHashes(directory, packages) {
+  return Object.fromEntries(packages.map(({ name }) => {
     const file = join(directory, name);
     checkSize(file);
     return [name, digest(file)];
@@ -104,7 +106,7 @@ function linuxRecord(directory, version) {
 function desktopManifest(legacy, signatures) {
   const { version } = legacy;
   const platforms = { ...legacy.platforms };
-  for (const { name, platform } of linuxPackages(version)) {
+  for (const { name, platform } of desktopPackages(version)) {
     const signature = checkSignature(signatures[platform], platform + ':' + version);
     platforms[platform] = {
       url: url + '/releases/download/v' + version + '/' + name,
@@ -116,7 +118,7 @@ function desktopManifest(legacy, signatures) {
 
 function assetNames(version, desktop) {
   const names = [setupName(version), 'latest.json'];
-  if (desktop) names.push(...linuxPackages(version).map(p => p.name), 'latest-v2.json');
+  if (desktop) names.push(...desktopPackages(version).map(p => p.name), 'latest-v2.json');
   return names;
 }
 
@@ -156,14 +158,14 @@ export function verifyAssets(directory, version, setupHash) {
   const signature = Buffer.from(encoded, 'base64').toString('utf8');
   if (!isDeepStrictEqual(data, manifest(signature, version, data.pub_date))) fail('Manifest differs from the signed setup metadata.');
   if (desktop) {
-    linuxRecord(directory, version);
+    for (const { name } of desktopPackages(version)) checkSize(join(directory, name));
     const file = join(directory, 'latest-v2.json');
     if (statSync(file).size > 65536) fail('Desktop manifest is too large.');
     const current = parseManifest(read(file));
     const signatures = {};
-    for (const { platform } of linuxPackages(version)) {
+    for (const { platform } of desktopPackages(version)) {
       const encoded = current.platforms?.[platform]?.signature;
-      if (typeof encoded !== 'string' || encoded.length > 4096) fail('Missing or oversized Linux signature.');
+      if (typeof encoded !== 'string' || encoded.length > 4096) fail('Missing or oversized desktop signature.');
       signatures[platform] = Buffer.from(encoded, 'base64').toString('utf8');
     }
     if (!isDeepStrictEqual(current, desktopManifest(data, signatures))) fail('Desktop manifest differs from the signed metadata.');
@@ -291,14 +293,22 @@ function stage(directory, commit) {
   writeJson(join(directory, 'build.json'), source);
 }
 
-function combine(directory, linux, commit) {
+function combine(directory, linux, commit, macos) {
   const version = workspaceVersion();
   verifyBuild(directory, version, commit, false);
-  const packages = linuxRecord(linux, version);
-  if (!isDeepStrictEqual(readdirSync(linux).sort(), Object.keys(packages).sort())) fail('Unexpected Linux files.');
-  for (const name of Object.keys(packages)) copyFileSync(join(linux, name), join(directory, name));
+  const packages = desktopPackages(version);
+  const sources = { linux, macos };
+  const hashes = {};
+  for (const [system, source] of Object.entries(sources)) {
+    const group = packages.filter(p => p.system === system);
+    if (!isDeepStrictEqual(readdirSync(source).sort(), group.map(p => p.name).sort())) fail(`Unexpected ${system} files.`);
+    Object.assign(hashes, packageHashes(source, group));
+  }
+  for (const { system, name } of packages) {
+    copyFileSync(join(sources[system], name), join(directory, name));
+  }
   const file = join(directory, 'build.json');
-  writeJson(file, { ...readJson(file), linux: packages });
+  writeJson(file, { ...readJson(file), packages: hashes });
   verifyBuild(directory, version, commit);
 }
 
@@ -306,8 +316,8 @@ export function verifyBuild(directory, version, commit, desktop = true) {
   const expected = buildInfo(directory, version, commit);
   const names = [expected.setup, 'build.json'];
   if (desktop) {
-    expected.linux = linuxRecord(directory, version);
-    names.push(...Object.keys(expected.linux));
+    expected.packages = packageHashes(directory, desktopPackages(version));
+    names.push(...Object.keys(expected.packages));
   }
   if (!isDeepStrictEqual(readdirSync(directory).sort(), names.sort())) fail('Unexpected files in the tested artifact.');
   if (!isDeepStrictEqual(expected, readJson(join(directory, 'build.json')))) fail('Build commit, version, key or installer hash mismatch.');
@@ -376,8 +386,9 @@ function releaseCandidate(version, expectedIdentity, draftId, directory, tagStat
   const artifacts = pages(`actions/runs/${latest.id}/artifacts`, '[.artifacts[] | {id, name, expired, digest, size_in_bytes}]').filter(a => a.name === artifact && !a.expired);
   if (artifacts.length !== 1) fail('The exact tested artifact is unavailable.');
   const { id, digest: archiveDigest, size_in_bytes: size } = artifacts[0];
+  const archiveLimit = (1 + 512 * (1 + desktopPackages(version).length)) * 1024 * 1024;
   if (!Number.isSafeInteger(id) || id <= 0 || !/^sha256:[a-f0-9]{64}$/.test(archiveDigest) ||
-      !Number.isSafeInteger(size) || size <= 0 || size > 1537 * 1024 * 1024) fail('Invalid validation archive identity, digest or size.');
+      !Number.isSafeInteger(size) || size <= 0 || size > archiveLimit) fail('Invalid validation archive identity, digest or size.');
   const archiveHash = archiveDigest.slice(7);
   const identity = `${artifact}/${id}/${archiveHash}`;
   if (expectedIdentity && expectedIdentity !== identity) fail('The tested archive or validation attempt was superseded.');
@@ -439,7 +450,7 @@ function verifySigned(directory, version, hash, minisign) {
     verifySignature(minisign, join(directory, setupName(version)), file);
     if (hasDesktopManifest(directory)) {
       const { platforms } = readJson(join(directory, 'latest-v2.json'));
-      for (const { platform, name } of linuxPackages(version)) {
+      for (const { platform, name } of desktopPackages(version)) {
         writeFileSync(file, Buffer.from(platforms[platform].signature, 'base64'));
         verifySignature(minisign, join(directory, name), file);
       }
@@ -479,7 +490,7 @@ function restoreProof(source, destination, version, commit, identity, minisign) 
     const current = parseManifest(read(file));
     const signature = Buffer.from(current.platforms[platform].signature, 'base64').toString('utf8');
     writeJson(join(assets, 'latest.json'), manifest(signature, version, current.pub_date));
-    for (const name of [setupName(version), ...linuxPackages(version).map(p => p.name)]) {
+    for (const name of [setupName(version), ...desktopPackages(version).map(p => p.name)]) {
       copyFileSync(join(source, name), join(assets, name));
     }
     writeFileSync(join(assets, 'SHA256SUMS'), checksums(assets, version));
@@ -499,11 +510,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       case 'bump': prepare(a); break;
       case 'publish-flags': console.log(JSON.stringify(publicationFlags(a))); break;
       case 'body': writeFileSync(b, notesFor(a, read(join(root, 'CHANGELOG.md')))); break;
-      case 'combine': combine(a, b, c); break;
-      case 'linux-packages': console.log(JSON.stringify(linuxPackages(a))); break;
+      case 'combine': combine(...args); break;
+      case 'desktop-packages': console.log(JSON.stringify(desktopPackages(a))); break;
       case 'desktop-manifest': {
         const signatures = {};
-        for (const { platform } of linuxPackages(b)) signatures[platform] = signatureText(join(c, platform + '.minisig'), platform + ':' + b);
+        for (const { platform } of desktopPackages(b)) signatures[platform] = signatureText(join(c, platform + '.minisig'), platform + ':' + b);
         writeJson(join(a, 'latest-v2.json'), desktopManifest(readJson(join(a, 'latest.json')), signatures));
         break;
       }

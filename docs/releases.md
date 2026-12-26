@@ -18,7 +18,8 @@
    `chore(release): prepare VERSION (#NUMBER)`.
 5. Require successful Validation on the resulting `main` commit. Start a manual
    run if automatic validation skipped it. This tests the workspace, portable
-   files, Windows setup and both [Linux packages](CONTRIBUTING.md#linux).
+   files, Windows setup, both [Linux packages](CONTRIBUTING.md#linux) and
+   the macOS disk images for Apple silicon and Intel.
    The final job combines the tested files and build record from the same
    commit, run and attempt into one immutable `desktop-` artifact. Rerun
    all jobs together when a new release candidate is needed.
@@ -47,7 +48,7 @@ Get-Content -Raw -LiteralPath $proof
 ```
 
 The script downloads the immutable Validation artifact, checks archive size
-and digest, all three package hashes and the public key, then rechecks
+and digest, all five package hashes and the public key, then rechecks
 `main` and the run attempt. It signs each package with a platform-specific
 trusted comment and signs the combined manifest. The public proof binds
 these signatures to the repository, commit, run, attempt, artifact ID,
@@ -69,9 +70,11 @@ The portable ZIP stays in `dist`.
 | `clipp-rs-<version>-windows-x64-setup.exe` | Windows installer |
 | `clipp-rs-<version>-linux-x64.AppImage` | User-owned Linux executable |
 | `clipp-rs-<version>-linux-x64.deb` | System-managed Debian package |
+| `clipp-rs-<version>-macos-arm64.dmg` | Apple silicon application bundle |
+| `clipp-rs-<version>-macos-x64.dmg` | Intel Mac application bundle |
 | `latest.json` | Windows-only schema 2 metadata for existing clients with strict manifest parsing |
-| `latest-v2.json` | Schema 2 metadata with URLs and signatures for `windows-x86_64-nsis`, `linux-x86_64-appimage` and `linux-x86_64-deb` |
-| `SHA256SUMS` | SHA-256 digests of the three packages and both manifests |
+| `latest-v2.json` | Schema 2 metadata with URLs and signatures for `windows-x86_64-nsis`, `linux-x86_64-appimage`, `linux-x86_64-deb`, `macos-aarch64-dmg` and `macos-x86_64-dmg` |
+| `SHA256SUMS` | SHA-256 digests of the five packages and both manifests |
 
 A failed publication can leave a draft and, after tag reservation, an unpublished draft with a tag. Inspect its ID, tag target, asset digests and failed workflow step before deciding how to recover. Each fresh publication requires an unused tag and release name. A newer commit or superseded validation requires a new successful validation on current `main`.
 

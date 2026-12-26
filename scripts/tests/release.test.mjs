@@ -126,10 +126,10 @@ test('Windows signing and hosted publication round trip rejects altered artifact
     mkdirSync(source);
     copyFileSync(join(process.env.SystemRoot, 'System32/where.exe'), join(source, name));
     const hash = sha(join(source, name));
-    const linux = JSON.parse(execFileSync(process.execPath, [cli, 'linux-packages', version])).map(p => p.name);
-    for (const file of linux) writeFileSync(join(source, file), 'test package ' + file);
+    const packages = JSON.parse(execFileSync(process.execPath, [cli, 'desktop-packages', version])).map(p => p.name);
+    for (const file of packages) writeFileSync(join(source, file), 'test package ' + file);
     const record = { version, commit: gitSha, packageVersion: packageVersion(version), sha256: hash, setup: name, publicKey: key,
-      linux: Object.fromEntries(linux.map(file => [file, sha(join(source, file))])) };
+      packages: Object.fromEntries(packages.map(file => [file, sha(join(source, file))])) };
     writeFileSync(join(source, 'build.json'), JSON.stringify(record));
     const env = { ...process.env, CLIPP_UPDATE_PUBLIC_KEY: key };
     const run = (binary, args, expected, override = env) => {
@@ -159,7 +159,7 @@ test('Windows signing and hosted publication round trip rejects altered artifact
     writeFileSync(join(dir, 'assets/clipp.rc'), resourceFor(read(join(root, 'assets/clipp.rc')), version));
     writeFileSync(join(dir, 'CHANGELOG.md'), heading(version));
     const zip = join(dir, 'validation.zip');
-    execFileSync('tar.exe', ['-acf', zip, '-C', source, name, ...linux, 'build.json']);
+    execFileSync('tar.exe', ['-acf', zip, '-C', source, name, ...packages, 'build.json']);
     const validationRun = { repository: { full_name: repo }, head_repository: { full_name: repo }, head_sha: gitSha, head_branch: 'main',
       path: '.github/workflows/validation.yml', event: 'push', status: 'completed', conclusion: 'success', id: 33, run_number: 14, run_attempt: 2 };
     const artifact = validateRun(validationRun, gitSha);
@@ -187,7 +187,7 @@ test('Windows signing and hosted publication round trip rejects altered artifact
     run(pwsh, sign, false, { ...signingEnv, CLIPP_UPDATE_PUBLIC_KEY: differentKey.toString('base64') });
     assert.equal(existsSync(keyUses), false);
     run(pwsh, sign, true, signingEnv);
-    assert.equal(read(keyUses).trim().split(/\r?\n/).length, 4);
+    assert.equal(read(keyUses).trim().split(/\r?\n/).length, 6);
     const proof = JSON.parse(read(proofFile));
     const restore = (proof, expected, commit = gitSha, validation = identity, out = join(dir, 'rejected')) => {
       run(process.execPath, [cli, 'restore-proof', source, out, version, commit, validation, minisign], expected,
@@ -211,7 +211,7 @@ test('Windows signing and hosted publication round trip rejects altered artifact
     writeFileSync(join(source, 'build.json'), JSON.stringify(record));
     run(pwsh, verify, true);
     assert.equal(readdirSync(dir).filter(v => /^clipp-.*\.key$/.test(v)).length, 0);
-    assert.deepEqual(readdirSync(signed).sort(), [name, ...linux, 'latest.json', 'latest-v2.json', 'SHA256SUMS'].sort());
+    assert.deepEqual(readdirSync(signed).sort(), [name, ...packages, 'latest.json', 'latest-v2.json', 'SHA256SUMS'].sort());
     assert.equal(sha(join(signed, name)), hash);
     run(pwsh, sign, false, signingEnv);
     for (const change of [{ sha256: 'f'.repeat(64) }, { publicKey: 'other' }, { commit: 'b'.repeat(40) }]) {
@@ -305,18 +305,23 @@ test('desktop proof binds the tested packages and preserves the legacy Windows f
     const sign = (message, file, comment) => execFileSync('minisign', ['-S', '-W', '-s', key, '-m', message, '-x', file, '-t', comment]);
     const version = workspaceVersion();
     const source = join(dir, 'windows');
-    const linux = join(dir, 'linux');
+    const inputs = { linux: join(dir, 'linux'), macos: join(dir, 'macos') };
     const assets = join(dir, 'assets');
-    for (const folder of [source, linux, assets]) mkdirSync(folder);
+    for (const folder of [source, ...Object.values(inputs), assets]) mkdirSync(folder);
     const setup = 'clipp-rs-' + version + '-windows-x64-setup.exe';
     writeFileSync(join(source, setup), 'fixture installer');
     const hash = sha(join(source, setup));
     writeFileSync(join(source, 'build.json'), JSON.stringify({
       version, packageVersion: packageVersion(version), commit: gitSha, publicKey, setup, sha256: hash
     }));
-    const packages = JSON.parse(run('linux-packages', version));
-    for (const { name } of packages) writeFileSync(join(linux, name), 'fixture ' + name);
-    run('combine', source, linux, gitSha);
+    const packages = JSON.parse(run('desktop-packages', version));
+    const combine = () => run('combine', source, inputs.linux, gitSha, inputs.macos);
+    assert.deepEqual(packages.filter(p => p.system === 'macos').map(p => p.platform), ['macos-aarch64-dmg', 'macos-x86_64-dmg']);
+    for (const { system, name } of packages) {
+      assert.throws(combine, /Unexpected/);
+      writeFileSync(join(inputs[system], name), 'fixture ' + name);
+    }
+    combine();
     assert.equal(run('verify-build', source, version, gitSha), hash);
     copyFileSync(join(source, setup), join(assets, setup));
     const setupSig = join(dir, 'setup.minisig');
@@ -338,6 +343,12 @@ test('desktop proof binds the tested packages and preserves the legacy Windows f
     run('restore-proof', source, restored, version, gitSha, identity, 'minisign');
     assert.deepEqual(Object.keys(JSON.parse(read(join(restored, 'latest.json'))).platforms), ['windows-x86_64-nsis']);
     assert.equal(read(join(assets, 'SHA256SUMS')), read(join(restored, 'SHA256SUMS')));
+    const { platforms } = JSON.parse(read(join(restored, 'latest-v2.json')));
+    for (const { platform, name } of packages) {
+      assert.equal(platforms[platform].url, `https://github.com/${repo}/releases/download/v${version}/${name}`);
+      const signature = Buffer.from(platforms[platform].signature, 'base64').toString();
+      assert.ok(signature.includes(`trusted comment: ${platform}:${version}`));
+    }
     for (const { name } of packages) {
       writeFileSync(join(restored, name), 'changed');
       run('checksums', restored, version);
