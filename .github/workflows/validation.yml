@@ -196,7 +196,7 @@ jobs:
         run: |
           xcrun clang -fobjc-arc -fblocks -fsyntax-only -Werror=unguarded-availability-new \
             apps/engine/src/capture/{macos,games}/*.m apps/engine/src/tray/macos/*.m \
-            apps/dashboard/src/platform/macos/*.m
+            apps/engine/src/updates/macos/*.m apps/dashboard/src/platform/macos/*.m
       - name: Verify the native FFmpeg tools and required codecs
         id: media
         run: bash scripts/fetch-media-macos.sh
@@ -250,7 +250,7 @@ jobs:
           python3 scripts/qa/macos.py
           images=(dist/macos/*.dmg)
           test "${#images[@]}" = 1
-          CLIPP_TEST_MACOS_DMG="${images[0]}" cargo test --locked -p clipp-engine install_packaged_disk_image -- --ignored
+          CLIPP_TEST_MACOS_DMG="$PWD/${images[0]}" cargo test --locked -p clipp-engine install_packaged_disk_image -- --ignored
       - &mac-upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: github.repository == 'ohne-b/clipp-rs' && steps.package.outcome == 'success'
