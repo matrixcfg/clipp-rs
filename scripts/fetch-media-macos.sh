@@ -61,7 +61,7 @@ done
 ./ffmpeg -hide_banner -bsfs > "$work/bsfs"
 grep -x setts "$work/bsfs" || { echo "Missing VideoToolbox timestamp filter" >&2; exit 1; }
 ./ffmpeg -hide_banner -filters > "$work/filters"
-for filter in afftdn aformat amix asplit aresample pan volume scale pad setsar format; do
+for filter in afftdn aformat amix asplit aresample pan volume scale pad setsar setparams format; do
     grep -F " $filter " "$work/filters" || { echo "Missing filter: $filter" >&2; exit 1; }
 done
 
