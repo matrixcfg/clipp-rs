@@ -303,6 +303,8 @@ pub(crate) fn run() -> Result<()> {
         if engine.settings.replay_enabled
             && let Err(e) = engine.find_game()
         {
+            #[cfg(target_os = "macos")]
+            let e = replay::restart_failed(&engine.root, &mut engine.settings, e);
             engine.note(format!("Game capture error: {e:#}"));
         }
         let state = engine.capture.state();

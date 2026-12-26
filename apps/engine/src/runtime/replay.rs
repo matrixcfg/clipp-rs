@@ -14,7 +14,9 @@ pub(super) fn restart_failed(
     if !settings.replay_enabled || !crate::capture::replay_policy().requires_grant {
         return error;
     }
-    match pause_after_interruption(root, settings) {
+    // A failed change to application audio or a game preset must not
+    // silently reopen the previous microphone or app, even in Auto mode.
+    match pause(root, settings) {
         Ok(()) => error.context("Replay paused"),
         Err(save) => error.context(format!(
             "Replay paused, but could not save the change: {save:#}"
@@ -22,12 +24,16 @@ pub(super) fn restart_failed(
     }
 }
 
+fn pause(root: &Path, settings: &mut Settings) -> Result<()> {
+    settings.replay_enabled = false;
+    store_settings(root, settings)
+}
+
 pub(super) fn pause_after_interruption(root: &Path, settings: &mut Settings) -> Result<()> {
     // Automatic game capture stays armed between windows. A manually selected
     // source needs an explicit restart after its grant or device disappears.
     if settings.replay_enabled && settings.target != clipp_protocol::AUTO_GAME {
-        settings.replay_enabled = false;
-        store_settings(root, settings)?;
+        pause(root, settings)?;
     }
     Ok(())
 }
@@ -36,6 +42,28 @@ pub(super) fn pause_after_interruption(root: &Path, settings: &mut Settings) -> 
 mod tests {
     use super::*;
     use crate::storage::settings::load_settings;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_auto_capture_change_cannot_restore_the_previous_input() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut settings = Settings {
+            target: clipp_protocol::AUTO_GAME.into(),
+            replay_enabled: true,
+            microphone: "prior microphone".into(),
+            ..Default::default()
+        };
+        store_settings(root.path(), &settings)?;
+        let error = restart_failed(
+            root.path(),
+            &mut settings,
+            anyhow::anyhow!("Permission denied"),
+        );
+        assert!(format!("{error:#}").contains("Replay paused"));
+        assert!(!settings.replay_enabled);
+        assert_eq!(load_settings(root.path())?, settings);
+        Ok(())
+    }
 
     #[test]
     fn interrupted_replay_requires_an_explicit_restart() -> Result<()> {

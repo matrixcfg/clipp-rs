@@ -215,6 +215,12 @@ impl Engine {
                     self.capture.stop_input()?;
                     self.collect();
                 }
+                // Automatic selection can be armed before a window exists.
+                // Request access on this explicit action, never on a scan.
+                #[cfg(target_os = "macos")]
+                if next.replay_enabled && next.target == clipp_protocol::AUTO_GAME && !arm {
+                    crate::capture::Selector::request_access()?;
+                }
                 if arm {
                     self.capture
                         .start(&next_capture, selected_window.as_deref())?;
