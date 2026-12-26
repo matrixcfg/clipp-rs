@@ -5,7 +5,9 @@ pub(crate) use linux::{Tray, recording_sound, spawn};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{Tray, autostart, recording_sound, run, spawn, talk_pressed};
+pub(crate) use macos::{
+    Tray, autostart, check_application, recording_sound, run, spawn, talk_pressed,
+};
 #[cfg(windows)]
 pub(crate) use windows::recording_sound;
 #[cfg(windows)]
