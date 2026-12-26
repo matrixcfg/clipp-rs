@@ -8,9 +8,8 @@ use serde_json::Value;
 use std::{
     fs,
     os::fd::AsRawFd,
-    path::Path,
     process::Command,
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -73,7 +72,14 @@ fn image_io_writes_png_to_the_owned_file_descriptor() -> Result<()> {
     Ok(())
 }
 
-fn round_trip(tools: &Path, format: VideoFormat, encoder: &str) -> Result<()> {
+fn round_trip(format: VideoFormat, encoder: &str) -> Result<()> {
+    // Run each encoder independently, but never contend for the same real-time
+    // hardware or CPU budget. A failed assertion must not skip the next codec.
+    static LIVE_ENCODER: Mutex<()> = Mutex::new(());
+    let _slot = LIVE_ENCODER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tools = clipp_protocol::media::media_dir()?;
     let dir = tempfile::tempdir()?;
     let run = dir.path().join("input");
     fs::create_dir(&run)?;
@@ -136,7 +142,7 @@ fn round_trip(tools: &Path, format: VideoFormat, encoder: &str) -> Result<()> {
     let mut recovered = Job::load(job.dir)?;
     recovered.pin(&run, 2)?;
     assert!(recovered.ready());
-    let (path, _) = spool::export(&recovered.dir, tools, dir.path())?;
+    let (path, _) = spool::export(&recovered.dir, &tools, dir.path())?;
     let meta = fs::read(path.with_extension("bookmarks.json"))?;
     assert_eq!(
         serde_json::from_slice::<Value>(&meta)?["timestamps_ms"][0],
@@ -203,20 +209,42 @@ fn round_trip(tools: &Path, format: VideoFormat, encoder: &str) -> Result<()> {
 }
 
 #[test]
-fn native_encoder_segments_round_trip() -> Result<()> {
-    let tools = clipp_protocol::media::media_dir()?;
-    for format in [
-        VideoFormat::H264,
-        VideoFormat::Hevc,
-        VideoFormat::Av1,
-        VideoFormat::HevcHdr,
-        VideoFormat::Av1Hdr,
-    ] {
-        round_trip(&tools, format, "software").with_context(|| format!("{format:?} software"))?;
-        if format.codec() != "av1" && (!format.hdr() || cfg!(target_arch = "aarch64")) {
-            round_trip(&tools, format, "videotoolbox")
-                .with_context(|| format!("{format:?} hardware"))?;
-        }
-    }
-    Ok(())
+fn h264_software_segments_round_trip() -> Result<()> {
+    round_trip(VideoFormat::H264, "software")
+}
+
+#[test]
+fn h264_videotoolbox_segments_round_trip() -> Result<()> {
+    round_trip(VideoFormat::H264, "videotoolbox")
+}
+
+#[test]
+fn hevc_software_segments_round_trip() -> Result<()> {
+    round_trip(VideoFormat::Hevc, "software")
+}
+
+#[test]
+fn hevc_videotoolbox_segments_round_trip() -> Result<()> {
+    round_trip(VideoFormat::Hevc, "videotoolbox")
+}
+
+#[test]
+fn hevc_hdr_software_segments_round_trip() -> Result<()> {
+    round_trip(VideoFormat::HevcHdr, "software")
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn hevc_hdr_videotoolbox_segments_round_trip() -> Result<()> {
+    round_trip(VideoFormat::HevcHdr, "videotoolbox")
+}
+
+#[test]
+fn av1_software_segments_round_trip() -> Result<()> {
+    round_trip(VideoFormat::Av1, "software")
+}
+
+#[test]
+fn av1_hdr_software_segments_round_trip() -> Result<()> {
+    round_trip(VideoFormat::Av1Hdr, "software")
 }
