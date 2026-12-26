@@ -16,6 +16,11 @@ green play button replaces the letter R. [Original artwork](https://github.com/r
 The Windows package includes FFmpeg and its shared libraries. The build, upstream
 source and checksums are listed in [Media tools](docs/media-tools.md).
 
+The macOS package includes FFmpeg and ffprobe from OSXExperts or evermeet.cx.
+See [Mac media tools](docs/media-tools.md#mac-media-tools) and the
+[Mac notices](packaging/macos/FFmpeg.txt) for the corresponding versions,
+source archives and license files.
+
 The README shows the clipp-rs sample library with these cropped and resized thumbnails.
 
 - **Forza Horizon 2** frames from [Klen’s LaFerrari video](https://www.youtube.com/watch?v=hNTi9YfHhn0) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)

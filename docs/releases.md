@@ -90,6 +90,41 @@ The public trust anchor is the single base64 Minisign public key line in [assets
 
 Restrict `prod` to authorized releases from `main` and limit who can publish releases or modify `v*` tags. Checkout and artifact actions use pinned revisions. The production signing key stays on the Windows account. Validation uses a disposable key for its signing tests, and publication uses the public key and proof.
 
+### Mac signing
+
+The [package script](../scripts/package-macos.sh) signs each helper and then
+the application with the hardened runtime. Local and branch builds default
+to ad hoc code signing. Those images have no verified Apple publisher.
+For a local Developer ID build, set `CLIPP_MACOS_SIGN_IDENTITY` to the
+Developer ID Application identity in your keychain. Set
+`CLIPP_MACOS_NOTARY_PROFILE` to a stored `notarytool` profile to submit
+and staple the app and DMG.
+
+To enable Developer ID signing in full Validation on canonical `main`, follow these steps.
+
+1. Create a protected `macos-signing` environment limited to the main branch.
+   Use environment secrets for `CLIPP_MACOS_P12_BASE64` (the base64-encoded
+   Developer ID Application certificate with private key),
+   `CLIPP_MACOS_P12_PASSWORD` and `CLIPP_MACOS_API_KEY_BASE64` (a base64-encoded
+   App Store Connect team API private key).
+2. Set `CLIPP_MACOS_TEAM_ID`, `CLIPP_MACOS_API_KEY_ID` and
+   `CLIPP_MACOS_API_ISSUER_ID` as environment variables in GitHub Actions.
+   Set the **repository** Actions variable `CLIPP_SIGN_MACOS` to `true`
+   after configuring the environment. Keep private credentials out of
+   repository variables, artifacts and the checkout.
+3. Run full Validation. Both native builds must finish before separate
+   protected runners receive the app archives. Only the
+   [signing step](../scripts/sign-macos-ci.sh) receives credentials. It
+   imports one matching identity into a temporary keychain, signs and
+   notarizes both the application and image, then removes the keychain.
+   Signature, installation and rollback checks run on the resulting files
+   before either image can enter the combined release.
+4. Verify the signing status and test the downloaded images on real Macs.
+   If signing is enabled, a signing or notarization failure blocks release
+   assembly. With signing off, disclose ad hoc signing in the release notes.
+   In both cases each update still needs its platform-specific Minisign
+   signature over the tested release payload.
+
 ### Local Windows signing
 
 The local identity uses `%LOCALAPPDATA%\clipp-rs-signing`, outside the checkout and recorder library. Its Minisign secret key is password-encrypted. Windows CurrentUser DPAPI protects that password. Signing needs access to the provisioned Windows profile and its DPAPI keys. The desktop app and CI do not read this local store.

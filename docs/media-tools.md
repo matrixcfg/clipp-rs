@@ -4,6 +4,35 @@
 same absolute directory on `PATH`. Playback and PipeWire capture use GStreamer.
 See the [Linux guide](linux.md) for runtime packages.
 
+## Mac media tools
+
+Run [fetch-media-macos.sh](../scripts/fetch-media-macos.sh) on a native
+Mac to populate `target/media`. It selects the architecture with `uname -m`,
+checks each SHA-256 digest, inspects Mach-O slices and linked libraries, and
+requires the encoders, bitstream and audio/video filters used by the recorder.
+The app launches only its packaged tools under `Contents/MacOS`.
+
+| CPU | FFmpeg and ffprobe | Upstream project |
+| --- | --- | --- |
+| Apple silicon | 9.0, arm64 | [OSXExperts](https://www.osxexperts.net/) |
+| Intel | 9.1, x86_64 | [evermeet.cx](https://evermeet.cx/ffmpeg/) |
+
+The [versioned mirror](https://github.com/ponder-dev/ffmpeg-builds/releases/tag/macos-1)
+also hosts the upstream FFmpeg source archives. Packaging includes the
+matching archive, license texts, configuration output and
+[notices](../packaging/macos/FFmpeg.txt) in `Contents/Resources`. Inspect
+`ffmpeg -buildconf` for the additional libraries linked into each build.
+Check source availability and redistribution terms for those dependencies
+when reviewing a release.
+
+[ScreenCaptureKit](architecture.md#macos) provides video, system audio and
+microphone samples. VideoToolbox can encode H.264 and HEVC. The software
+path sends NV12 or P010 planes to libx264, libx265 or libaom-av1. The
+recorder marks SDR as BT.709 and HDR as BT.2020 with PQ transfer. AV1
+capture uses software on both architectures. FFmpeg muxes the replay
+segments, filters and mixes 48 kHz audio, and produces edited exports.
+The [Mac guide](macos.md) covers controls, permissions and device limits.
+
 ## Windows media tools
 
 clipp-rs runs its frame clock in a private worker mode of the same engine executable. It loads the local clipp-media.dll adapter and shared FFmpeg libraries only inside the capture worker. File probing and export use the independent FFmpeg command-line tools. Each portable build places `media/ffmpeg.exe`, `media/ffprobe.exe` and the upstream `media/LICENSE` beside the engine. A source build also checks `target/media` in the checkout.
