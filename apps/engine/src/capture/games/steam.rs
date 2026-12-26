@@ -55,10 +55,6 @@ pub(super) fn game(
             .filter(|p| p.is_file())
             .or_else(|| steam_home().map(|p| p.join("appcache/appinfo.vdf")))
             .and_then(|p| app_info(&p, id, relative));
-        #[cfg(target_os = "macos")]
-        if super::macos::bundle(exe).is_some() && !super::macos::is_bundle_main(exe) {
-            return None;
-        }
         return match info {
             Some((game, launch)) => (game
                 && (launch || engine_layout || super::title_key(&title) == exe_name))

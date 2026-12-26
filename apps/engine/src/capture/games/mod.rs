@@ -117,6 +117,12 @@ fn title_key(title: &str) -> String {
 }
 
 fn installed_title(exe: &Path) -> Option<(String, Option<StoreId>)> {
+    // App metadata, never a similarly named file in a shared ancestor
+    // such as /Applications, establishes the game identity on macOS.
+    #[cfg(target_os = "macos")]
+    if let Some(app) = macos::bundle(exe) {
+        return macos::installed_bundle(app, exe);
+    }
     let dir = exe.parent()?;
     let stem = exe.file_stem()?.to_str()?;
     let lower = stem.to_ascii_lowercase();
@@ -167,10 +173,6 @@ fn installed_title(exe: &Path) -> Option<(String, Option<StoreId>)> {
             f.read_exact(&mut head).is_ok() && head == *b"GDPC"
         });
     let layout = unity || unreal || godot;
-    #[cfg(target_os = "macos")]
-    let bundle_game = macos::game_title(exe);
-    #[cfg(target_os = "macos")]
-    let layout = layout || bundle_game.is_some();
     for folder in dir.ancestors().take(6).filter(|p| p.parent().is_some()) {
         if let Some(common) = folder.parent()
             && common
@@ -193,10 +195,6 @@ fn installed_title(exe: &Path) -> Option<(String, Option<StoreId>)> {
         if let Some(name) = gog_title(folder, exe, &exe_name) {
             return Some((name, None));
         }
-    }
-    #[cfg(target_os = "macos")]
-    if let Some(title) = bundle_game {
-        return Some((title, None));
     }
     if !layout {
         return None;

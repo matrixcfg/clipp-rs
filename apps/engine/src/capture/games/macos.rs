@@ -1,6 +1,6 @@
 //! Match only the main executable of a game bundle. File names alone
 //! cannot distinguish an application, a helper and a nested launcher.
-use super::read_small;
+use super::{StoreId, read_small, steam, title_key};
 use anyhow::{Result, ensure};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
@@ -53,25 +53,35 @@ fn metadata(exe: &Path) -> Option<(bool, String)> {
     Some((kind == 2, title.to_owned()))
 }
 
-pub(super) fn is_bundle_main(exe: &Path) -> bool {
-    metadata(exe).is_some()
+pub(super) fn installed_bundle(app: &Path, exe: &Path) -> Option<(String, Option<StoreId>)> {
+    let (game, title) = metadata(exe)?;
+    let game = game || engine_resources(app, exe);
+    for folder in app.ancestors().take(6) {
+        if let Some(common) = folder.parent()
+            && common.ends_with("steamapps/common")
+        {
+            return steam::game(common.parent()?, folder, exe, game, &title_key(&title))
+                .map(|(name, id)| (name, Some(StoreId::Steam(id))));
+        }
+    }
+    game.then_some((title, None))
 }
 
-pub(super) fn game_title(exe: &Path) -> Option<String> {
-    let (game, title) = metadata(exe)?;
-    let contents = bundle(exe)?.join("Contents");
+fn engine_resources(app: &Path, exe: &Path) -> bool {
+    let contents = app.join("Contents");
     let resources = contents.join("Resources");
     let unity = contents.join("Frameworks/UnityPlayer.dylib").is_file()
         && resources.join("Data/globalgamemanagers").is_file();
-    let unreal =
-        resources.join("UE/Engine").is_dir() && resources.join("UE/Engine/Content").is_dir();
-    let godot = resources.join(exe.file_name()?).with_extension("pck");
+    let unreal = resources.join("UE/Engine/Content/Paks").is_dir();
+    let godot = resources
+        .join(exe.file_name().unwrap_or_default())
+        .with_extension("pck");
     let godot = std::fs::File::open(godot).is_ok_and(|mut file| {
         use std::io::Read;
         let mut signature = [0; 4];
         file.read_exact(&mut signature).is_ok() && signature == *b"GDPC"
     });
-    (game || unity || unreal || godot).then_some(title)
+    unity || unreal || godot
 }
 
 pub(super) fn cache(root: &Path, name: &str, exe: &Path) -> Result<()> {
@@ -112,13 +122,21 @@ mod tests {
         <key>LSApplicationCategoryType</key><string>public.app-category.action-games</string>
         </dict></plist>"#;
         fs::write(&plist, xml).unwrap();
-        assert_eq!(game_title(&exe).as_deref(), Some("Sky Pilot"));
-        assert!(game_title(&contents.join("MacOS/CrashReporter")).is_none());
+        assert_eq!(
+            super::super::installed_title(&exe),
+            Some(("Sky Pilot".into(), None))
+        );
+        assert!(super::super::installed_title(&contents.join("MacOS/CrashReporter")).is_none());
         fs::write(&plist, xml.replace("action-games", "utilities")).unwrap();
-        assert!(game_title(&exe).is_none());
-        assert!(is_bundle_main(&exe));
+        fs::write(
+            temp.path().join("goggame-1.info"),
+            br#"{"name":"Pilot","playTasks":[{"isPrimary":true,"path":"Another.exe"}]}"#,
+        )
+        .unwrap();
+        assert!(super::super::installed_title(&exe).is_none());
+        assert!(metadata(&exe).is_some());
         fs::write(&plist, b"broken").unwrap();
-        assert!(!is_bundle_main(&exe));
+        assert!(metadata(&exe).is_none());
     }
 
     #[test]
