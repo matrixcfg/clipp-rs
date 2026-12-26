@@ -16,6 +16,13 @@ fn valid_target(target: &str) -> bool {
     if target == AUTO_GAME || (cfg!(target_os = "linux") && target == "portal:window") {
         return true;
     }
+    if let Some(id) = target.strip_prefix("display:mac:") {
+        return cfg!(target_os = "macos")
+            && id.len() == 32
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    }
     if let Some(name) = target.strip_prefix("display:x11:") {
         return cfg!(target_os = "linux")
             && (1..=1024).contains(&name.len())
@@ -258,7 +265,8 @@ impl Settings {
             matches!(
                 self.encoder.as_str(),
                 "auto" | "nvenc" | "software" | "qsv" | "amf"
-            ) || (cfg!(target_os = "linux") && self.encoder == "vaapi"),
+            ) || (cfg!(target_os = "linux") && self.encoder == "vaapi")
+                || (cfg!(target_os = "macos") && self.encoder == "videotoolbox"),
             "Unknown encoder"
         );
         ensure!(
@@ -285,6 +293,22 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_displays_use_canonical_ids_and_native_encoders() {
+        let mut settings = Settings {
+            target: "display:mac:00112233445566778899aabbccddeeff".into(),
+            ..Default::default()
+        };
+        assert_eq!(settings.validate().is_ok(), cfg!(target_os = "macos"));
+        for id in ["", "abc", &"G".repeat(32), &"A".repeat(32), &"0".repeat(33)] {
+            settings.target = format!("display:mac:{id}");
+            assert!(settings.validate().is_err());
+        }
+        settings.target = "display:0".into();
+        settings.encoder = "videotoolbox".into();
+        assert_eq!(settings.validate().is_ok(), cfg!(target_os = "macos"));
+    }
 
     #[test]
     fn named_displays_are_bounded_linux_targets() {
