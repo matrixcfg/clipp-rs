@@ -1,0 +1,172 @@
+"""Run a packaged Mac build in a temporary home. No screen or mic input."""
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+
+def wait(check, reason, seconds=30):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if result := check():
+            return result
+        time.sleep(0.15)
+    raise RuntimeError(reason)
+
+
+def prepare(home, library, ffmpeg):
+    # A missing display, two interrupted saves sharing the same run and
+    # one unverified screenshot left by an interrupted one-shot job.
+    run = library / "spool/runs/1-2-3"
+    run.mkdir(parents=True)
+    (library / "media").mkdir()
+    (library / "media/Screenshot-1-2-6.capture").write_bytes(b"unfinished")
+    missing = "display:mac:" + "0" * 32
+    (library / "settings.json").write_text(json.dumps({
+        "replay_enabled": True, "target": missing, "microphone": "", "desktop_audio": "",
+    }))
+    sp.run([ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+            "testsrc2=size=480x270:rate=24:duration=4", "-f", "lavfi", "-i",
+            "sine=frequency=440:sample_rate=48000:duration=4", "-c:v", "libx264",
+            "-preset", "ultrafast", "-g", "24", "-sc_threshold", "0", "-bf", "0",
+            "-c:a", "aac", "-f", "hls", "-hls_time", "1", "-hls_list_size", "0",
+            "-hls_segment_filename", "p%09d.ts", "index.m3u8"],
+           cwd=run, timeout=30, check=True)
+    for name, start, end in [("Session-1-2-4", 0, None), ("Clip-1-2-5", 1, 3.0)]:
+        job = library / "spool/jobs" / name
+        job.mkdir(parents=True)
+        (job / "intent.json").write_text(json.dumps({
+            "run": run.name, "start": start, "end": end,
+            "game": "Synthetic Game", "timestamps_ms": [1000] if not start else [],
+        }))
+    exe = home / "Synthetic Game.app/Contents/MacOS/Fixture"
+    exe.parent.mkdir(parents=True)
+    exe.touch(mode=0o755)
+    return missing, str(exe)
+
+
+def exercise(bin_dir, home):
+    scope = "packaged-" + secrets.token_hex(8)
+    env = dict(os.environ, HOME=str(home), CLIPP_SCOPE=scope)
+    library = home / "Library/Application Support/clipp-rs-tests" / scope
+    runtime = Path(f"/tmp/clipp-rs-{os.getuid()}-{scope}")
+    runtime.mkdir(mode=0o700)
+    engine = bin_dir / "clipp-engine"
+    dashboard = bin_dir / "clipp-dashboard"
+    missing, game = prepare(home, library, bin_dir / "ffmpeg")
+
+    def command(op, **payload):
+        result = sp.run([engine, "--command", json.dumps(dict(op=op, **payload))],
+                        env=env, capture_output=True, text=True, timeout=65)
+        response = json.loads(result.stdout)
+        if "Err" in response:
+            raise RuntimeError(response["Err"])
+        return response["Ok"]
+
+    def ready():
+        if app.poll() is not None:
+            raise RuntimeError(f"Dashboard exited early ({app.returncode})")
+        if (runtime / "dashboard.sock").is_socket() and (runtime / "engine-v1.sock").is_socket():
+            return command("status")
+
+    def finished(token):
+        status = command("status")
+        assert status["pid"] == pid
+        render = status["render"]
+        assert render["token"] == token, render
+        state = render["state"]
+        if isinstance(state, dict) and "failed" in state:
+            raise RuntimeError(state["failed"])
+        return state if state == "exported" or "saved" in state else None
+
+    app = sp.Popen([dashboard, "--software-rendering"], env=env)
+    try:
+        status = wait(ready, "Dashboard or recorder did not start", 60)
+        pid = status["pid"]
+        assert Path(status["capture"]["library_folder"]).samefile(library)
+        assert not status["update"]["can_install"] and "start_at_login" not in status["capture"]
+        assert not status["capture"]["active"] and not status["settings"]["replay_enabled"]
+        assert status["settings"]["target"] == missing
+        assert not (library / "media/Screenshot-1-2-6.capture").exists()
+        for op, payload in [("screenshot", {}), ("start_session", {}),
+                            ("configure", {"settings": {"target": "window:987654321"}})]:
+            try:
+                command(op, **payload)
+            except RuntimeError as error:
+                assert "disconnected" in str(error) or "window list" in str(error), error
+            else:
+                raise AssertionError(f"{op} accepted a missing source")
+        assert not command("status")["capture"]["active"]
+        print("Missing sources stay paused, including after a saved Replay restart")
+
+        # A second launch activates the same dashboard and cannot create
+        # another recorder. The engine is also the only owner of the library.
+        sp.run([dashboard], env=env, timeout=15, check=True)
+        sp.run([engine, "--background"], env=env, timeout=15, check=True)
+        assert command("status")["pid"] == pid
+        command("register_game", path=game, name="Synthetic Game")
+        command("save_game_preset", preset=dict(executable=game, name="Synthetic Game",
+                                                mode="off", fps=24, encoder="videotoolbox"))
+        assert command("status")["game_presets"][0]["executable"] == game
+
+        def recovered():
+            clips = command("list", trashed=False, offset=0, limit=8)["clips"]
+            return {clip["kind"]: clip for clip in clips} if len(clips) == 2 else None
+
+        clips = wait(recovered, "Lost the requested replay or interrupted session")
+        assert set(clips) == {"clip", "session"}
+        session = command("detail", id=clips["session"]["id"])
+        assert session["bookmarks_ms"] == [1000], session
+        assert 1700 <= clips["clip"]["duration_ms"] <= 2300
+        assert session["duration_ms"] >= 3700
+        print("Recovered the bookmarked session and a separate replay from one run")
+
+        edit = dict(id=session["id"], start_us=500000, end_us=2500000, audio=0,
+                    quality="balanced", limit_mb=None, output={"library": {"title": "Short clip"}})
+        saved = command("render", edit=edit)
+        short = wait(lambda: finished(saved["token"]), "Library edit did not finish")
+        assert command("detail", id=short["saved"])["bookmarks_ms"] == [500]
+        export = home / "Synthetic export.mp4"
+        edit["output"] = {"export": {"path": str(export)}}
+        edit["audio"] = None
+        export_job = command("render", edit=edit)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as control:
+            control.sendto(b"quit", str(runtime / "dashboard.sock"))
+        assert app.wait(timeout=15) == 0
+        wait(lambda: finished(export_job["token"]), "Export failed after dashboard close")
+        info = json.loads(sp.check_output([bin_dir / "ffprobe", "-v", "error", "-of", "json",
+                                           "-show_streams", "-show_format", export], timeout=15))
+        assert [s["codec_name"] for s in info["streams"]] == ["h264"]
+        assert abs(float(info["format"]["duration"]) - 2) < 0.15
+        app = sp.Popen([dashboard, "--software-rendering"], env=env)
+        wait(ready, "Dashboard did not reconnect")
+        assert command("status")["pid"] == pid
+        command("quit")
+        assert app.wait(timeout=20) == 0
+        wait(lambda: not (runtime / "engine-v1.sock").exists(), "Engine socket still active")
+        print("Dashboard exit, edit, silent MP4 export, reconnection and orderly quit passed")
+    finally:
+        if (runtime / "engine-v1.sock").is_socket():
+            try:
+                command("quit")
+            except (RuntimeError, ValueError, sp.SubprocessError):
+                pass
+        if app.poll() is None:
+            app.terminate()
+            app.wait(timeout=10)
+        for name in ("engine-v1.lock", "dashboard.lock", "dashboard.sock"):
+            (runtime / name).unlink(missing_ok=True)
+        if not (runtime / "engine-v1.sock").exists():
+            runtime.rmdir()
+
+
+if __name__ == "__main__":
+    if sys.platform != "darwin" or not __debug__:
+        sys.exit("Run this test with python3 on a disposable Mac desktop")
+    with tempfile.TemporaryDirectory() as temp:
+        exercise(Path("target/macos/clipp-rs.app/Contents/MacOS").resolve(), Path(temp).resolve())
