@@ -37,7 +37,7 @@ pub(crate) fn restore_settings(root: &Path) -> Result<(Settings, Option<&'static
                     .restore(saved.capture_desktop, &mut saved.settings);
                 Ok((saved.settings, notice))
             }
-            #[cfg(windows)]
+            #[cfg(not(target_os = "linux"))]
             {
                 let settings: Settings =
                     serde_json::from_str(json).context("Invalid settings.json")?;

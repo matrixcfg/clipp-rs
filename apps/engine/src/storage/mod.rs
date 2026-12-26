@@ -24,6 +24,11 @@ pub(crate) fn data_root() -> anyhow::Result<PathBuf> {
     let scope = clipp_protocol::scope()?;
     #[cfg(windows)]
     let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Missing LocalAppData")?);
+    #[cfg(target_os = "macos")]
+    let base = std::env::home_dir()
+        .filter(|home| home.is_absolute())
+        .context("Missing home folder")?
+        .join("Library/Application Support");
     #[cfg(target_os = "linux")]
     let base = ["XDG_DATA_HOME", "HOME"]
         .into_iter()
