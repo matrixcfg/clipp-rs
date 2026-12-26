@@ -1,4 +1,7 @@
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        build_macos();
+    }
     if std::env::var("TARGET").unwrap().ends_with("windows-msvc") {
         println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg=/MANIFESTUAC:level='asInvoker' uiAccess='false'");
@@ -31,5 +34,49 @@ fn main() {
         embed_resource::compile("../../assets/clipp.rc", embed_resource::NONE)
             .manifest_optional()
             .expect("compile clipp-rs icon and version information");
+    }
+}
+
+fn build_macos() {
+    let manifest = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+        .join("../../packaging/macos/engine.plist");
+    println!("cargo:rerun-if-changed={}", manifest.display());
+    println!(
+        "cargo:rustc-link-arg-bin=clipp-engine=-Wl,-sectcreate,__TEXT,__info_plist,{}",
+        manifest.display()
+    );
+    let mut native = cc::Build::new();
+    native.flag("-fobjc-arc").flag("-fblocks");
+    for path in [
+        "src/tray/macos/desktop.m",
+        "src/capture/games/macos.m",
+        "src/capture/macos/target.m",
+        "src/capture/macos/capture.m",
+        "src/capture/macos/audio.m",
+        "src/capture/macos/encoding.m",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+        native.file(path);
+    }
+    println!("cargo:rerun-if-changed=src/capture/macos/capture.h");
+    native.compile("clipp_macos");
+    for framework in [
+        "Cocoa",
+        "Carbon",
+        "ApplicationServices",
+        "ServiceManagement",
+        "UserNotifications",
+        "CoreGraphics",
+        "CoreAudio",
+        "AudioToolbox",
+        "CoreMedia",
+        "CoreVideo",
+        "ImageIO",
+        "AVFoundation",
+        "AVFAudio",
+        "ScreenCaptureKit",
+        "VideoToolbox",
+    ] {
+        println!("cargo:rustc-link-lib=framework={framework}");
     }
 }

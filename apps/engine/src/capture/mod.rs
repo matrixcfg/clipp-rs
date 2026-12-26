@@ -3,6 +3,10 @@ pub(crate) mod games;
 mod linux;
 #[cfg(target_os = "linux")]
 use linux as platform;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos as platform;
 mod progress;
 mod recovery;
 mod spool;
@@ -49,7 +53,7 @@ struct Run {
     closed: u32,
     retain: u32,
     disk_check: Instant,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     audio_game_check: Option<Instant>,
     backend: &'static str,
     last_frame: u64,
@@ -227,7 +231,7 @@ impl Capture {
                         closed: 0,
                         retain: settings.replay_buffer_seconds(),
                         disk_check: Instant::now(),
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         audio_game_check: (settings.desktop_audio
                             == clipp_protocol::APPLICATION_AUDIO
                             && settings
@@ -419,7 +423,7 @@ impl Capture {
             return self.finish_run();
         }
         let exe = self.detector.sample(run.selector);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(next) = &mut run.audio_game_check
             && Instant::now() >= *next
         {
@@ -557,7 +561,7 @@ impl Capture {
 
     pub fn status_for_target(&mut self, target: &str, selected: Option<&Binding>) -> Value {
         let mut status = self.status();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let games = true;
         #[cfg(target_os = "linux")]
         let games = !crate::linux::wayland();
