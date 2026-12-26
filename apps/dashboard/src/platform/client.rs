@@ -15,6 +15,7 @@ pub enum Job {
     Preset(Command),
     SaveShortcuts(Shortcuts),
     Request(Command),
+    Capture(Command, String),
     Render(Box<clipp_protocol::ClipEdit>),
     Updater(Command),
     Sources,
@@ -190,17 +191,23 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
             Some(Job::Settings(edit)) => {
                 let (before, after) = *edit;
                 let result = configure(|settings| {
-                    crate::features::settings::apply_edit(settings, &before, after);
+                    crate::features::settings::apply_edit(settings, &before, after)
                 });
                 after_status = Some(Update::SettingsResult(result));
             }
             Some(Job::Microphone(id)) => {
-                if let Err(error) = configure(|settings| settings.microphone = id) {
+                if let Err(error) = configure(|settings| {
+                    settings.microphone = id;
+                    Ok(())
+                }) {
                     send(Update::Message(error));
                 }
             }
             Some(Job::SaveShortcuts(shortcuts)) => {
-                let result = configure(|settings| shortcuts.apply(settings));
+                let result = configure(|settings| {
+                    shortcuts.apply(settings);
+                    Ok(())
+                });
                 after_status = Some(Update::ShortcutsResult(result));
             }
             Some(Job::Render(edit)) => {
@@ -218,6 +225,20 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                 }
                 if let Err(e) = request(&command) {
                     send(Update::Message(e.to_string()));
+                }
+            }
+            Some(Job::Capture(command, target)) => {
+                // A recorder restart or another client can change the source
+                // after this action was queued.
+                let result = status().and_then(|current| {
+                    anyhow::ensure!(
+                        current.settings.target == target,
+                        "The capture source changed. Check the selected source and try again"
+                    );
+                    request(&command)
+                });
+                if let Err(error) = result {
+                    send(Update::Message(error.to_string()));
                 }
             }
             Some(Job::Favorite(id, enabled)) => {
@@ -320,9 +341,9 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
     }
 }
 
-fn configure(edit: impl FnOnce(&mut Settings)) -> Result<(), String> {
+fn configure(edit: impl FnOnce(&mut Settings) -> Result<()>) -> Result<(), String> {
     let mut settings = status().map_err(|e| e.to_string())?.settings;
-    edit(&mut settings);
+    edit(&mut settings).map_err(|e| e.to_string())?;
     request(&Command::Configure {
         settings: Box::new(settings),
     })

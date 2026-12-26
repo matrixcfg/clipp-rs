@@ -47,10 +47,27 @@ impl App {
 
     pub(super) fn toggle_buffer(&mut self, ui: &Dashboard) {
         if let Some(base) = self.submitted_settings.as_ref().or(self.settings.as_ref()) {
+            if !base.replay_enabled && self.capture_target(ui).is_none() {
+                return;
+            }
             let mut next = base.clone();
             next.replay_enabled = !base.replay_enabled;
             self.submit_settings(ui, next);
         }
+    }
+
+    pub(super) fn capture_target(&self, ui: &Dashboard) -> Option<&str> {
+        if self.pending_settings > 0 {
+            message(ui, "Wait for the recorder to save the capture settings");
+        } else if ui.get_connected()
+            && let Some(current) = &self.settings
+            && settings::confirmed_target(ui, &self.sources, &current.target)
+        {
+            return Some(&current.target);
+        } else {
+            message(ui, "Choose a capture source in Settings first");
+        }
+        None
     }
 
     pub(super) fn save_clip(&self, ui: &Dashboard) {
@@ -369,6 +386,100 @@ mod tests {
     use super::{storage_fraction, storage_size};
 
     #[test]
+    fn an_empty_window_picker_disarms_replay_until_a_window_is_confirmed() -> anyhow::Result<()> {
+        use super::{Job, settings};
+        use crate::{Store, app};
+        use clipp_protocol::{Choice, Command, Settings, Sources};
+        use slint::{ComponentHandle, Model};
+        use std::sync::mpsc;
+
+        let ui = crate::test_dashboard()?;
+        let (tx, jobs) = mpsc::sync_channel(8);
+        let state = app::bind_dashboard(&ui, None, tx, mpsc::channel().1);
+        let store = ui.global::<Store>();
+        ui.set_connected(true);
+        store.set_supports_games(true);
+        let desktop = Settings {
+            target: "display:0".into(),
+            replay_enabled: true,
+            ..Default::default()
+        };
+        {
+            let mut app = state.borrow_mut();
+            app.settings = Some(desktop.clone());
+            app.settings_choices = settings::populate(&ui, &desktop, &mut app.sources);
+        }
+        store.invoke_select_mode(1);
+        assert!(settings::confirmed_target(
+            &ui,
+            &state.borrow().sources,
+            clipp_protocol::AUTO_GAME
+        ));
+        store.invoke_select_mode(2);
+        assert!(ui.get_target_index() >= 0);
+        store.invoke_save_settings();
+        let Job::Settings(unbind) = jobs.try_recv()? else {
+            anyhow::bail!("Expected a disarmed window selection")
+        };
+        assert_eq!(unbind.1.target, "window:0");
+        assert!(!unbind.1.replay_enabled);
+        let blocked = || {
+            ui.invoke_toggle_buffer();
+            ui.invoke_toggle_session();
+            ui.invoke_take_screenshot();
+            assert!(jobs.try_recv().is_err());
+        };
+        blocked();
+        let available = Sources {
+            targets: vec![Choice {
+                id: "window:27".into(),
+                label: "Example".into(),
+            }],
+            ..Default::default()
+        };
+        // A permission response may arrive before the save result.
+        state.borrow_mut().update_sources(&ui, available);
+        assert_eq!(
+            store
+                .get_mode_targets()
+                .row_data(store.get_mode_index() as usize)
+                .unwrap(),
+            "Choose a window"
+        );
+        {
+            let mut app = state.borrow_mut();
+            app.settings = Some(unbind.1);
+            app.settings_result(&ui, Ok(()));
+        }
+        blocked();
+        store.set_mode_index(0);
+        ui.set_target_index(0);
+        store.invoke_save_settings();
+        let Job::Settings(bind) = jobs.try_recv()? else {
+            anyhow::bail!("Expected an explicit window selection")
+        };
+        assert_eq!(bind.1.target, "window:27");
+        blocked();
+        {
+            let mut app = state.borrow_mut();
+            app.settings = Some(bind.1);
+            app.settings_result(&ui, Ok(()));
+        }
+        ui.invoke_take_screenshot();
+        assert!(
+            matches!(jobs.try_recv()?, Job::Capture(Command::Screenshot, target) if target == "window:27")
+        );
+        ui.set_session_active(true);
+        store.invoke_select_mode(0);
+        ui.invoke_toggle_session();
+        assert!(matches!(
+            jobs.try_recv()?,
+            Job::Request(Command::StopSession)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn storage_readings_distinguish_missing_from_zero() {
         assert_eq!(storage_size(None, "used"), "");
         assert_eq!(storage_size(Some(0), "free"), "0 B free");
@@ -448,7 +559,7 @@ mod tests {
         assert_eq!(edit.0, base);
         let mut current = base.clone();
         current.replay_enabled = !base.replay_enabled;
-        settings::apply_edit(&mut current, &edit.0, edit.1);
+        settings::apply_edit(&mut current, &edit.0, edit.1)?;
         assert_ne!(current.replay_enabled, base.replay_enabled);
         assert_eq!(current.dashboard_hardware_acceleration, Some(true));
         app.borrow_mut()
@@ -519,7 +630,7 @@ mod tests {
             };
             let mut current = base.clone();
             current.playback_volume = Some(75);
-            settings::apply_edit(&mut current, &edit.0, edit.1);
+            settings::apply_edit(&mut current, &edit.0, edit.1)?;
             assert_eq!(current.theme, Some(expected));
             assert_eq!(current.playback_volume, Some(75));
         }
@@ -578,7 +689,7 @@ mod tests {
             };
             let mut current = base.clone();
             current.replay_enabled = true;
-            settings::apply_edit(&mut current, &edit.0, edit.1);
+            settings::apply_edit(&mut current, &edit.0, edit.1)?;
             assert!(current.replay_enabled);
             assert_eq!(current.trash_retention_days, Some(days));
         }

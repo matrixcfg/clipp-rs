@@ -24,6 +24,8 @@ const AUDIO_RATES: [AudioBitrate; 3] = [
 const RETENTION: [u32; 4] = [0, 7, 14, 30];
 const BUDGET: [u32; 8] = [0, 5, 10, 25, 50, 100, 250, 500];
 const TALK: [u16; 4] = [0, 0xA3, 0xA5, 4];
+const UNBOUND_WINDOW: &str = "window:0";
+
 pub(crate) fn encoder_label(value: &str) -> String {
     match value {
         "auto" => "Automatic",
@@ -359,6 +361,9 @@ pub(crate) fn read(
     settings.bitrate_kbps = choice(&BITRATE, ui.get_quality_index(), saved.bitrate_kbps);
     settings.encoder = choice(&ENCODERS, ui.get_encoder_index(), settings.encoder.as_str()).into();
     settings.target = picked(&sources.targets, ui.get_target_index(), &settings.target);
+    if settings.target == UNBOUND_WINDOW {
+        settings.replay_enabled = false;
+    }
     settings.desktop_audio = picked(
         &sources.desktop_audio,
         ui.get_system_index(),
@@ -374,7 +379,17 @@ pub(crate) fn read(
 
 // Apply just this edit to the current recorder settings. A queued shortcut or replay
 // toggle may already have changed another field since the form was displayed.
-pub(crate) fn apply_edit(current: &mut Settings, before: &Settings, after: Settings) {
+pub(crate) fn apply_edit(
+    current: &mut Settings,
+    before: &Settings,
+    after: Settings,
+) -> anyhow::Result<()> {
+    // Never rebase an edit onto the previous display if selecting a window
+    // failed. An explicit new source selection can still correct that failure.
+    anyhow::ensure!(
+        current.target == before.target || before.target != after.target,
+        "The capture source changed. Check the selected source and try again"
+    );
     macro_rules! copy_changes {
         ($current:ident, $before:ident, $after:ident; $($field:ident),+) => {
             $(if $before.$field != $after.$field { $current.$field = $after.$field; })+
@@ -400,6 +415,10 @@ pub(crate) fn apply_edit(current: &mut Settings, before: &Settings, after: Setti
     ) {
         copy_changes!(c, b, a; capture_cursor, system_volume, mic_volume, mono_mic, recording_sounds);
     }
+    if current.target == UNBOUND_WINDOW {
+        current.replay_enabled = false;
+    }
+    Ok(())
 }
 
 fn mode(c: &Choice) -> i32 {
@@ -410,6 +429,16 @@ fn mode(c: &Choice) -> i32 {
     } else {
         2
     }
+}
+
+pub(crate) fn confirmed_target(ui: &Dashboard, sources: &Sources, target: &str) -> bool {
+    target != UNBOUND_WINDOW
+        && sources
+            .targets
+            .get(ui.get_target_index() as usize)
+            .is_some_and(|choice| {
+                choice.id == target && mode(choice) == ui.global::<Store>().get_source_mode()
+            })
 }
 
 pub(crate) fn source_mode(ui: &Dashboard, sources: &Sources, selected: i32, current: Option<i32>) {
@@ -437,8 +466,29 @@ pub(crate) fn source_mode(ui: &Dashboard, sources: &Sources, selected: i32, curr
 }
 
 fn populate_sources(ui: &Dashboard, sources: &mut Sources, target: &str, desktop: &str, mic: &str) {
-    ui.global::<Store>()
-        .set_portal_capture(sources.targets.iter().any(|c| c.id == "portal:window"));
+    let portal = sources.targets.iter().any(|c| c.id == "portal:window");
+    ui.global::<Store>().set_portal_capture(portal);
+    // The recorder can advertise game detection before the initial list arrives.
+    if !portal
+        && ui.global::<Store>().get_supports_games()
+        && !sources.targets.iter().any(|c| c.id == AUTO_GAME)
+    {
+        sources.targets.push(Choice {
+            id: AUTO_GAME.into(),
+            label: "Automatically detect a game".into(),
+        });
+    }
+    // Before permission is granted (or with no eligible windows), Window
+    // still needs a saveable, disarmed selection. Keep it selected on refresh.
+    if !portal
+        && (target == UNBOUND_WINDOW || !sources.targets.iter().any(|c| mode(c) == 2))
+        && !sources.targets.iter().any(|c| c.id == UNBOUND_WINDOW)
+    {
+        sources.targets.push(Choice {
+            id: UNBOUND_WINDOW.into(),
+            label: "Choose a window".into(),
+        });
+    }
     let (index, options) = source_options(&mut sources.targets, target, "Current target");
     ui.set_target_options(options);
     ui.set_target_index(index);
@@ -493,7 +543,7 @@ fn capture_source(target: &str, sources: &[Choice]) -> String {
     if target == AUTO_GAME {
         return "Waiting for a game".into();
     }
-    if target == "window:0" {
+    if target == UNBOUND_WINDOW {
         return "Choose a window".into();
     }
     sources
@@ -570,6 +620,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_queued_replay_toggle_cannot_enable_the_previous_display() {
+        let before = Settings {
+            target: "window:27".into(),
+            replay_enabled: false,
+            ..Default::default()
+        };
+        let mut current = Settings {
+            target: "display:0".into(),
+            ..before.clone()
+        };
+        let mut edit = before.clone();
+        edit.replay_enabled = true;
+        assert!(apply_edit(&mut current, &before, edit).is_err());
+        assert_eq!(current.target, "display:0");
+        assert!(!current.replay_enabled);
+    }
+
+    #[test]
     fn queued_format_change_preserves_new_audio_preferences() {
         let before = Settings {
             encoding: Some(Default::default()),
@@ -580,7 +648,7 @@ mod tests {
         let mut current = before.clone();
         current.encoding.as_mut().unwrap().audio = AudioBitrate::Kbps320;
         current.encoding.as_mut().unwrap().suppress_mic_noise = true;
-        apply_edit(&mut current, &before, edit);
+        apply_edit(&mut current, &before, edit).unwrap();
         let encoding = current.encoding.unwrap();
         assert_eq!(encoding.format, VideoFormat::HevcHdr);
         assert_eq!(encoding.audio, AudioBitrate::Kbps320);
@@ -598,7 +666,7 @@ mod tests {
         current.discord_presence = Some(false);
         let mut edit = before.clone();
         edit.discord_game = Some(true);
-        apply_edit(&mut current, &before, edit);
+        apply_edit(&mut current, &before, edit).unwrap();
         assert_eq!(current.discord_presence, Some(false));
         assert_eq!(current.discord_game, Some(true));
     }
@@ -613,7 +681,7 @@ mod tests {
         current.replay_enabled = true;
         let mut edit = before.clone();
         edit.discord_presence = Some(false);
-        apply_edit(&mut current, &before, edit);
+        apply_edit(&mut current, &before, edit).unwrap();
         assert!(current.replay_enabled);
         assert_eq!(current.discord_presence, Some(false));
     }
@@ -630,7 +698,7 @@ mod tests {
         current.replay_enabled = !before.replay_enabled;
         current.session_hotkey = "F23".into();
         current.recording_options.as_mut().unwrap().mic_volume = 15;
-        apply_edit(&mut current, &before, edit);
+        apply_edit(&mut current, &before, edit).unwrap();
         let options = current.recording_options.unwrap();
         assert_eq!((options.system_volume, options.mic_volume), (35, 15));
         assert_eq!(current.session_hotkey, "F23");
