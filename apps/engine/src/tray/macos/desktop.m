@@ -222,14 +222,35 @@ static SMAppService *loginAgent(void) {
     return [SMAppService agentServiceWithPlistName:@"com.github.ohne-b.clipp-rs.plist"];
 }
 
+static bool packaged(void) {
+    NSBundle *bundle = NSBundle.mainBundle;
+    return [bundle.bundleURL.pathExtension isEqualToString:@"app"] && bundle.bundleIdentifier.length;
+}
+
+bool clipp_check_application(const char *path) {
+    @autoreleasepool {
+        NSBundle *bundle = NSBundle.mainBundle;
+        NSURL *expected = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:YES relativeToURL:nil];
+        if (!packaged() || ![bundle.bundleURL.URLByResolvingSymlinksInPath.path
+                                isEqualToString:expected.URLByResolvingSymlinksInPath.path]) return false;
+        for (NSString *key in @[@"NSScreenCaptureUsageDescription", @"NSAudioCaptureUsageDescription",
+                                @"NSMicrophoneUsageDescription"]) {
+            if (![[bundle objectForInfoDictionaryKey:key] length]) return false;
+        }
+        return true;
+    }
+}
+
 int clipp_login_state(void) {
     @autoreleasepool {
+        if (!packaged()) return -1;
         return loginAgent().status == SMAppServiceStatusEnabled;
     }
 }
 
 int clipp_login_set(bool enabled) {
     @autoreleasepool {
+        if (!packaged()) return -1;
         SMAppService *agent = loginAgent();
         if (enabled) {
             if (agent.status == SMAppServiceStatusEnabled) return 0;
@@ -247,7 +268,7 @@ int clipp_login_set(bool enabled) {
 void clipp_menu_notice(const char *text) {
     @autoreleasepool {
         // A standalone development executable has no notification identity.
-        if (!NSBundle.mainBundle.bundleIdentifier) return;
+        if (!packaged()) return;
         NSString *body = [NSString stringWithUTF8String:text];
         UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
         [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert

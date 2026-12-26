@@ -1,6 +1,7 @@
 //! AppKit lives on the process main thread. The recorder owns the event queue
 //! and never waits on the dashboard for menu actions or shortcuts.
 pub(crate) mod autostart;
+pub(crate) use autostart::check_application;
 
 use super::{Chord, Trigger, bindings};
 use crate::{capture::WindowOffers, runtime::Event};
