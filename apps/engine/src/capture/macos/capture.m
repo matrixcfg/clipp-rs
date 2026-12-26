@@ -58,16 +58,23 @@ static SCContentFilter *resolve(uint32_t source, pid_t owner, char *error) {
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample
         ofType:(SCStreamOutputType)type {
-    if (type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sample)) return;
+    if (type == SCStreamOutputTypeScreen) [self receiveScreen:sample];
+}
+
+- (void)receiveScreen:(CMSampleBufferRef)sample {
+    if (!CMSampleBufferIsValid(sample)) return;
     CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
     if (!attachments || !CFArrayGetCount(attachments)) return;
     NSDictionary *frame = (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
     NSNumber *status = frame[SCStreamFrameInfoStatus];
-    if (!status || status.integerValue != SCFrameStatusComplete) {
-        // Idle/dropped frames can reuse the last valid image. A stopped
-        // stream must never let that image masquerade as a live source.
-        if (status.integerValue == SCFrameStatusStopped) {
-            self.failure = @"Screen sharing stopped";
+    if (!status) return;
+    if (status.integerValue != SCFrameStatusComplete && status.integerValue != SCFrameStatusStarted) {
+        // A static surface may only have one start frame followed by idle
+        // notifications. Never treat blanked or suspended sharing as idle.
+        if (status.integerValue == SCFrameStatusStopped ||
+            status.integerValue == SCFrameStatusBlank ||
+            status.integerValue == SCFrameStatusSuspended) {
+            self.failure = @"Screen sharing stopped or the source became unavailable";
             dispatch_semaphore_signal(_ready);
         }
         return;
@@ -287,5 +294,39 @@ void *clipp_capture_fixture(const char *json) {
         }
         CVPixelBufferUnlockBaseAddress(image, 0);
         return (__bridge_retained void *)screen;
+    }
+}
+
+bool clipp_frame_status_fixture(void *context) {
+    @autoreleasepool {
+        CLScreen *screen = (__bridge CLScreen *)context;
+        id surface = screen.latest;
+        CVPixelBufferRef image = (__bridge CVPixelBufferRef)surface;
+        CMVideoFormatDescriptionRef description;
+        if (CMVideoFormatDescriptionCreateForImageBuffer(NULL, image, &description)) return false;
+        CMSampleTimingInfo timing = { CMTimeMake(1, 60), kCMTimeZero, kCMTimeInvalid };
+        CMSampleBufferRef sample;
+        OSStatus result = CMSampleBufferCreateReadyWithImageBuffer(
+            NULL, image, description, &timing, &sample);
+        CFRelease(description);
+        if (result) return false;
+        screen.latest = nil;
+        screen.ready = dispatch_semaphore_create(0);
+        NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, true);
+        NSMutableDictionary *frame = attachments.firstObject;
+        frame[SCStreamFrameInfoStatus] = @(SCFrameStatusStarted);
+        [screen receiveScreen:sample];
+        frame[SCStreamFrameInfoStatus] = @(SCFrameStatusIdle);
+        [screen receiveScreen:sample];
+        bool ok = screen.latest == surface && !screen.failure;
+        for (NSNumber *status in @[@(SCFrameStatusBlank), @(SCFrameStatusSuspended),
+                                   @(SCFrameStatusStopped)]) {
+            screen.failure = nil;
+            frame[SCStreamFrameInfoStatus] = status;
+            [screen receiveScreen:sample];
+            ok = ok && screen.failure != nil;
+        }
+        CFRelease(sample);
+        return ok;
     }
 }

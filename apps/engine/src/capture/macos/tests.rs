@@ -18,6 +18,19 @@ use std::{
 unsafe extern "C" {
     fn clipp_pcm_fixture(output: *mut f32, allowed: bool, late: bool) -> bool;
     fn clipp_png_fixture(fd: i32) -> bool;
+    fn clipp_frame_status_fixture(context: *mut std::ffi::c_void) -> bool;
+}
+
+#[test]
+fn a_static_desktop_keeps_the_first_frame_only_while_sharing() -> Result<()> {
+    let input = Input::fixture(&Settings {
+        width: 256,
+        height: 128,
+        ..Default::default()
+    })?;
+    // SAFETY: this test is the sole owner of the synthetic screen.
+    assert!(unsafe { clipp_frame_status_fixture(input.context()) });
+    Ok(())
 }
 
 #[test]
