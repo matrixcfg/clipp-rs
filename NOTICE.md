@@ -16,10 +16,10 @@ green play button replaces the letter R. [Original artwork](https://github.com/r
 The Windows package includes FFmpeg and its shared libraries. The build, upstream
 source and checksums are listed in [Media tools](docs/media-tools.md).
 
-The macOS package includes FFmpeg and ffprobe from OSXExperts or evermeet.cx.
-See [Mac media tools](docs/media-tools.md#mac-media-tools) and the
-[Mac notices](packaging/macos/FFmpeg.txt) for the corresponding versions,
-source archives and license files.
+The macOS package includes FFmpeg and ffprobe built with x264, x265 and
+libaom. See [Mac media tools](docs/media-tools.md#mac-media-tools) and the
+[Mac notices](packaging/macos/FFmpeg.txt) for versions, licenses and the
+offline build recipe shipped with the source archives.
 
 The README shows the clipp-rs sample library with these cropped and resized thumbnails.
 

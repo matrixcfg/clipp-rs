@@ -97,8 +97,9 @@ scripts/test-wayland.sh
 
 Use a native Apple silicon or Intel machine on macOS 15 or later with an
 Xcode toolchain and macOS 15 SDK or newer, Rust from `rust-toolchain.toml`,
-Python 3 and Node.js 24. The media script checks pinned downloads and uses
-the system developer tools. It does not install packages.
+Python 3, Node.js 24, CMake, pkg-config, make and Perl. The first media
+build compiles FFmpeg and its codecs locally from pinned sources. It
+does not install packages.
 
 ```sh
 export MACOSX_DEPLOYMENT_TARGET=15.0 CLIPP_SCOPE=source

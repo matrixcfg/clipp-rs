@@ -12,18 +12,23 @@ checks each SHA-256 digest, inspects Mach-O slices and linked libraries, and
 requires the encoders, bitstream and audio/video filters used by the recorder.
 The app launches only its packaged tools under `Contents/MacOS`.
 
-| CPU | FFmpeg and ffprobe | Upstream project |
-| --- | --- | --- |
-| Apple silicon | 9.0, arm64 | [OSXExperts](https://www.osxexperts.net/) |
-| Intel | 9.1, x86_64 | [evermeet.cx](https://evermeet.cx/ffmpeg/) |
+Both architectures build FFmpeg 9.1 with static x264, x265 and libaom
+libraries from verified source archives. The Intel build also builds NASM
+for SIMD assembly. The script disables automatic discovery of optional
+libraries and checks 10-bit HEVC and AV1 by encoding and decoding test
+frames. On subsequent runs it checks the recipe, architecture, toolchain
+and binary hashes before reusing local builds.
 
-The [versioned mirror](https://github.com/ponder-dev/ffmpeg-builds/releases/tag/macos-1)
-also hosts the upstream FFmpeg source archives. Packaging includes the
-matching archive, license texts, configuration output and
-[notices](../packaging/macos/FFmpeg.txt) in `Contents/Resources`. Inspect
-`ffmpeg -buildconf` for the additional libraries linked into each build.
-Check source availability and redistribution terms for those dependencies
-when reviewing a release.
+The app includes [notices](../packaging/macos/FFmpeg.txt) and configuration
+output in `Contents/Resources/FFmpeg.txt`. The unmodified sources, licenses
+and build recipe are in `Contents/Resources/MediaSources`. To rebuild without
+downloading dependencies, open Terminal in that directory on the same
+architecture. Use the [Mac developer prerequisites](CONTRIBUTING.md#macos)
+and a writable output directory outside the application.
+
+```sh
+bash fetch-media-macos.sh --rebuild "$HOME/clipp-media"
+```
 
 [ScreenCaptureKit](architecture.md#macos) provides video, system audio and
 microphone samples. VideoToolbox can encode H.264 and HEVC. The software

@@ -122,8 +122,11 @@ To enable Developer ID signing in full Validation on canonical `main`, follow th
 4. Verify the signing status and test the downloaded images on real Macs.
    If signing is enabled, a signing or notarization failure blocks release
    assembly. With signing off, disclose ad hoc signing in the release notes.
-   In both cases each update still needs its platform-specific Minisign
-   signature over the tested release payload.
+   Keep Developer ID signing enabled after the first signed release. The
+   installed app requires replacements to satisfy its designated code
+   requirement. An ad hoc installation can migrate to Developer ID.
+   Each update also needs its platform-specific Minisign signature over
+   the tested release payload.
 
 ### Local Windows signing
 
