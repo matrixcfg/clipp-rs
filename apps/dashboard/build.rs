@@ -1,7 +1,8 @@
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let mut bridge = cc::Build::new();
-        for file in ["desktop", "microphone"] {
+        println!("cargo:rerun-if-changed=src/platform/macos/player.h");
+        for file in ["desktop", "microphone", "player"] {
             let path = format!("src/platform/macos/{file}.m");
             println!("cargo:rerun-if-changed={path}");
             bridge.file(path);
@@ -15,7 +16,8 @@ fn main() {
             "AVFoundation",
             "CoreMedia",
             "CoreVideo",
-            "Accelerate",
+            "CoreImage",
+            "CoreGraphics",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }

@@ -14,7 +14,7 @@ pub(crate) use linux::{ENCODERS, FORMATS, configure, microphone, player};
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{ENCODERS, FORMATS, configure, microphone};
+pub(crate) use macos::{ENCODERS, FORMATS, configure, microphone, player};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

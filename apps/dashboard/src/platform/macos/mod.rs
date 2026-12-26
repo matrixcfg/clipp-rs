@@ -1,4 +1,5 @@
 pub(crate) mod microphone;
+pub(crate) mod player;
 
 use anyhow::{Result, ensure};
 use clipp_protocol::VideoFormat;
