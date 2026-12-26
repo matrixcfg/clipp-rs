@@ -14,7 +14,7 @@
 @property (nonatomic) BOOL presented;
 @property (atomic) NSUInteger seekID;
 @property (atomic) NSUInteger completed;
-@property (atomic) BOOL ended;
+@property (atomic) BOOL itemEnded;
 @property (atomic, copy) NSString *failure;
 @property (nonatomic, assign) CMTimebaseRef clock;
 @property (nonatomic) double duration;
@@ -46,7 +46,7 @@
 }
 
 - (void)finished:(NSNotification *)notice {
-    if (notice.object == self.player.currentItem && self.seekID == self.completed) self.ended = YES;
+    if (notice.object == self.player.currentItem && self.seekID == self.completed) self.itemEnded = YES;
 }
 
 - (void)playbackFailed:(NSNotification *)notice {
@@ -112,8 +112,8 @@ void clipp_player_close(void *handle) {
 }
 
 // An Intel Mac, for example, can decode the AAC in an AV1 clip even if
-// AVPlayer rejects the combined file. Keep its audio tracks and clock, with
-// FFmpeg supplying just the unsupported video. Never transcode a whole session.
+// AVPlayer rejects the combined file. Keep its audio tracks, with FFmpeg
+// supplying just the unsupported video. Never transcode a whole session.
 void clipp_player_use_audio(void *handle, double duration, uint32_t tracks) {
     ClipPlayer *clip = (__bridge ClipPlayer *)handle;
     float volume = clip.player.volume;
@@ -123,22 +123,24 @@ void clipp_player_use_audio(void *handle, double duration, uint32_t tracks) {
     clip.presented = YES;
     clip.player.muted = clip.muted;
     clip.player.volume = volume;
+    clip.player.actionAtItemEnd = AVPlayerActionAtItemEndPause;
     clip.player.appliesMediaSelectionCriteriaAutomatically = NO;
     clip.failure = nil;
-    clip.ended = NO;
+    clip.itemEnded = NO;
     clip.completed = ++clip.seekID;
     clip.duration = duration;
-    if (!tracks) {
-        CMTimebaseRef clock = NULL;
-        if (CMTimebaseCreateWithSourceClock(kCFAllocatorDefault, CMClockGetHostTimeClock(),
-                                            &clock) != noErr) {
-            clip.failure = @"Could not start the video playback clock";
-            return;
-        }
-        clip.clock = clock;
-        CMTimebaseSetTime(clock, kCMTimeZero);
+    // An audio-only composition can discard trailing silence. The movie
+    // needs its own timeline even when AVFoundation has audio to play.
+    CMTimebaseRef clock = NULL;
+    if (CMTimebaseCreateWithSourceClock(kCFAllocatorDefault, CMClockGetHostTimeClock(),
+                                        &clock) != noErr) {
+        clip.failure = @"Could not start the video playback clock";
         return;
     }
+    clip.clock = clock;
+    CMTimebaseSetRate(clock, 0);
+    CMTimebaseSetTime(clock, kCMTimeZero);
+    if (!tracks) return;
     // A failed player item may already have cancelled its asset's loading.
     // Give the independent audio reader its own lifetime until the mix is ready.
     clip.audioAsset = [AVURLAsset URLAssetWithURL:clip.file options:nil];
@@ -150,7 +152,6 @@ void clipp_player_use_audio(void *handle, double duration, uint32_t tracks) {
         if (!failure && audio.count != tracks) {
             failure = @"AVFoundation could not read all the audio tracks";
         }
-        CMTime end = kCMTimeZero;
         for (AVAssetTrack *source in audio) {
             if (failure) break;
             AVMutableCompositionTrack *out = [mix addMutableTrackWithMediaType:AVMediaTypeAudio
@@ -161,13 +162,6 @@ void clipp_player_use_audio(void *handle, double duration, uint32_t tracks) {
                 failure = reason.localizedDescription ?: @"AVFoundation could not open the audio track";
                 break;
             }
-            end = CMTimeMaximum(end, CMTimeRangeGetEnd(range));
-        }
-        // The microphone or application can stop before the video ends.
-        // Preserve the tail of the movie on the audio-only clock.
-        CMTime movie = CMTimeMakeWithSeconds(duration, 1000000);
-        if (!failure && CMTimeCompare(end, movie) < 0) {
-            [mix insertEmptyTimeRange:CMTimeRangeMake(end, CMTimeSubtract(movie, end))];
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             ClipPlayer *clip = weak;
@@ -194,18 +188,39 @@ size_t clipp_player_error(void *handle, char *message, size_t capacity) {
     }
 }
 
+static int softwareTime(ClipPlayer *clip, PlayerTime *time) {
+    BOOL seeking = clip.seekID != clip.completed;
+    double position = CMTimeGetSeconds(CMTimebaseGetTime(clip.clock));
+    if (clip.player.currentItem && !clip.itemEnded && !seeking) {
+        // Follow the audio device while it is active. Correct the host
+        // clock if buffering or drift puts it more than one frame away.
+        // It continues at the same rate after the last audio sample.
+        CMTime audio = clip.player.currentTime;
+        if (CMTIME_IS_NUMERIC(audio)) {
+            double seconds = CMTimeGetSeconds(audio);
+            if (fabs(seconds - position) > 1.0 / 60) CMTimebaseSetTime(clip.clock, audio);
+            if (CMTimeCompare(audio, clip.player.currentItem.duration) >= 0) clip.itemEnded = YES;
+            position = seconds;
+        }
+    }
+    BOOL ended = position >= clip.duration;
+    if (ended && CMTimebaseGetRate(clip.clock) != 0) {
+        CMTimebaseSetRate(clip.clock, 0);
+        CMTimebaseSetTime(clip.clock, CMTimeMakeWithSeconds(clip.duration, 1000000));
+        clip.itemEnded = YES;
+        [clip.player pause];
+    }
+    *time = (PlayerTime){fmax(0, fmin(position, clip.duration)), clip.duration,
+                        (uint32_t)clip.audio.count, seeking, ended};
+    return 1;
+}
+
 int clipp_player_time(void *handle, PlayerTime *time) {
     @autoreleasepool {
         ClipPlayer *clip = (__bridge ClipPlayer *)handle;
         if (clip.failure) return -1;
-        if (clip.clock) {
-            double position = CMTimeGetSeconds(CMTimebaseGetTime(clip.clock));
-            *time = (PlayerTime){fmin(position, clip.duration), clip.duration, 0,
-                                false, position >= clip.duration};
-            return 1;
-        }
         AVPlayerItem *item = clip.player.currentItem;
-        if (!item) return 0;
+        if (!item) return clip.clock && !clip.audioAsset ? softwareTime(clip, time) : 0;
         if (item.status == AVPlayerItemStatusFailed ||
             clip.player.status == AVPlayerStatusFailed) return -1;
         if (item.status != AVPlayerItemStatusReadyToPlay) return 0;
@@ -223,10 +238,11 @@ int clipp_player_time(void *handle, PlayerTime *time) {
         }
         double duration = CMTimeGetSeconds(item.duration);
         if (!(isfinite(duration) && duration > 0)) return 0;
+        if (clip.clock) return softwareTime(clip, time);
         double position = CMTimeGetSeconds(clip.player.currentTime);
         *time = (PlayerTime){
             isfinite(position) ? fmax(0, position) : 0, duration,
-            (uint32_t)clip.audio.count, clip.seekID != clip.completed, clip.ended
+            (uint32_t)clip.audio.count, clip.seekID != clip.completed, clip.itemEnded
         };
         return 1;
     }
@@ -263,15 +279,24 @@ int clipp_player_frame(void *handle, void *context, uint32_t width, uint32_t hei
 
 void clipp_player_seek(void *handle, double seconds) {
     ClipPlayer *clip = (__bridge ClipPlayer *)handle;
+    CMTime target = CMTimeMakeWithSeconds(seconds, 1000000);
+    NSUInteger seek = ++clip.seekID;
     if (clip.clock) {
-        CMTimebaseSetTime(clip.clock, CMTimeMakeWithSeconds(seconds, 1000000));
-        return;
+        CMTimebaseSetTime(clip.clock, target);
+        AVPlayerItem *item = clip.player.currentItem;
+        if (!item || CMTimeCompare(target, item.duration) >= 0) {
+            // Seeking AVPlayer here would clamp to audio EOF and lose the
+            // requested movie position. Cancel any older seek into the mix.
+            [clip.player pause];
+            [item cancelPendingSeeks];
+            clip.itemEnded = YES;
+            clip.completed = seek;
+            return;
+        }
     }
-    NSUInteger seek = clip.seekID + 1;
-    clip.seekID = seek;
-    clip.ended = NO;
+    clip.itemEnded = NO;
     __weak ClipPlayer *weak = clip;
-    [clip.player seekToTime:CMTimeMakeWithSeconds(seconds, 1000000)
+    [clip.player seekToTime:target
             toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero
             completionHandler:^(BOOL finished) {
         (void)finished;
@@ -282,8 +307,11 @@ void clipp_player_seek(void *handle, double seconds) {
 
 void clipp_player_rate(void *handle, float rate) {
     ClipPlayer *clip = (__bridge ClipPlayer *)handle;
-    if (clip.clock) CMTimebaseSetRate(clip.clock, rate);
-    else clip.player.rate = rate;
+    if (clip.clock) {
+        CMTimebaseSetRate(clip.clock, rate);
+        if (clip.itemEnded || !clip.player.currentItem) return;
+    }
+    clip.player.rate = rate;
 }
 
 void clipp_player_muted(void *handle, bool muted) {

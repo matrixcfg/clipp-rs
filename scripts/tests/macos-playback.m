@@ -55,41 +55,59 @@ static PlayerTime readFrame(void *player, void *renderer, uint32_t width, int ch
     exit(1);
 }
 
-static void checkAudioClock(const char *file, uint32_t tracks) {
-    fprintf(stderr, "Checking fallback with %u audio tracks\n", tracks);
-    void *player = clipp_player_open(file, true, 0);
-    assert(player);
-    // Exercise a clip where video continues after the final audio sample.
-    clipp_player_use_audio(player, 4.0, tracks);
+static PlayerTime waitForPosition(void *player, double minimum) {
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10];
-    bool started = false;
     PlayerTime time = {0};
     int status = 0;
     while (deadline.timeIntervalSinceNow > 0) {
         [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
         status = readTime(player, &time);
-        if (!status || time.seeking) continue;
-        if (!started) {
-            fprintf(stderr, "Loaded %u audio tracks, duration %.3fs\n", time.audio, time.duration);
-            assert(time.audio == tracks);
-            assert(fabs(time.duration - 4.0) < 0.05);
-            if (tracks) assert(clipp_player_audio(player, tracks - 1));
-            clipp_player_seek(player, 1);
-            clipp_player_rate(player, 1);
-            started = true;
-        } else if (time.seconds > 1.05) {
-            clipp_player_close(player);
-            return;
-        }
+        if (status && !time.seeking && time.seconds >= minimum) return time;
     }
-    fprintf(stderr, "Timed out waiting for fallback audio, status %d, seeking %d, position %.3fs\n",
-            status, time.seeking, time.seconds);
+    fprintf(stderr, "Timed out waiting for %.3fs, status %d, seeking %d, position %.3fs\n",
+            minimum, status, time.seeking, time.seconds);
     exit(1);
+}
+
+static void checkAudioClock(const char *file, uint32_t tracks) {
+    fprintf(stderr, "Checking fallback with %u audio tracks\n", tracks);
+    void *player = clipp_player_open(file, true, 0);
+    assert(player);
+    clipp_player_use_audio(player, 4.0, tracks);
+    PlayerTime time = waitForPosition(player, 0);
+    fprintf(stderr, "Loaded %u audio tracks, duration %.3fs\n", time.audio, time.duration);
+    assert(time.audio == tracks);
+    assert(fabs(time.duration - 4.0) < 0.05);
+    if (tracks) assert(clipp_player_audio(player, tracks - 1));
+
+    clipp_player_seek(player, 2.8);
+    time = waitForPosition(player, 2.75);
+    assert(time.seconds < 2.85 && !time.ended);
+    clipp_player_rate(player, 1);
+    time = waitForPosition(player, 3.15);
+    assert(!time.ended && time.audio == tracks);
+
+    clipp_player_rate(player, 0);
+    clipp_player_seek(player, 3.5);
+    time = waitForPosition(player, 3.49);
+    assert(!time.ended && fabs(time.seconds - 3.5) < 0.01);
+    [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    assert(fabs(waitForPosition(player, 3.49).seconds - 3.5) < 0.01);
+    clipp_player_rate(player, 2);
+    assert(waitForPosition(player, 4).ended);
+
+    // Re-enter the actual audio range after a seek through the silent tail.
+    clipp_player_seek(player, 1);
+    time = waitForPosition(player, 0.95);
+    assert(time.seconds < 1.05 && !time.ended);
+    clipp_player_rate(player, 1);
+    assert(!waitForPosition(player, 1.1).ended);
+    clipp_player_close(player);
 }
 
 int main(int argc, const char **argv) {
     @autoreleasepool {
-        assert(argc == 3);
+        assert(argc == 4);
         void *renderer = clipp_context_create();
         void *player = clipp_player_open(argv[1], true, 0);
         assert(player && renderer);
@@ -111,6 +129,6 @@ int main(int argc, const char **argv) {
         clipp_player_close(player);
         clipp_context_release(renderer);
         checkAudioClock(argv[2], 2);
-        checkAudioClock(argv[2], 0);
+        checkAudioClock(argv[3], 0);
     }
 }
