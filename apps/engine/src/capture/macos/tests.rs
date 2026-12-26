@@ -16,6 +16,7 @@ use std::{
 
 unsafe extern "C" {
     fn clipp_pcm_fixture(output: *mut f32, allowed: bool, late: bool, resample: bool) -> bool;
+    fn clipp_talk_fixture() -> bool;
     fn clipp_png_fixture(fd: i32) -> bool;
     fn clipp_frame_status_fixture(context: *mut std::ffi::c_void) -> bool;
 }
@@ -30,6 +31,12 @@ fn a_static_desktop_keeps_the_first_frame_only_while_sharing() -> Result<()> {
     // SAFETY: this test is the sole owner of the synthetic screen.
     assert!(unsafe { clipp_frame_status_fixture(input.context()) });
     Ok(())
+}
+
+#[test]
+fn push_to_talk_rejects_bursts_before_each_press_and_untrusted_times() {
+    // SAFETY: this fixture uses synthetic CoreMedia times and no desktop input.
+    assert!(unsafe { clipp_talk_fixture() });
 }
 
 #[test]

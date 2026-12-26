@@ -84,13 +84,13 @@ int64_t clipp_audio_clock(void) {
 }
 
 - (void)receive:(CMSampleBufferRef)sample allowed:(BOOL)allowed {
-    if (!CMSampleBufferDataIsReady(sample) || !CMSampleBufferGetNumSamples(sample)) return;
     if (!allowed) {
         // Gate before conversion and clear the resampler's delayed samples.
         [_converter reset];
         _next = 0;
         return;
     }
+    if (!CMSampleBufferDataIsReady(sample) || !CMSampleBufferGetNumSamples(sample)) return;
     int64_t now = clipp_audio_clock();
     if (![self convert:sample]) {
         self.failure = @"Could not convert captured audio to stereo";
@@ -220,6 +220,22 @@ static AVCaptureDevice *microphone(NSString *name, char *error) {
     return device;
 }
 
+// A burst can contain several packets from before the first observed press.
+// Check the original capture time before the mixer can rebase it to arrival.
+static BOOL allowTalkPacket(CMTime *pressed, BOOL down, CMTime now, CMTime start) {
+    if (!down || !CMTIME_IS_NUMERIC(now)) {
+        *pressed = kCMTimeInvalid;
+        return NO;
+    }
+    if (!CMTIME_IS_NUMERIC(*pressed) || pressed->epoch != now.epoch ||
+        CMTimeCompare(*pressed, now) > 0) {
+        *pressed = now;
+        return NO;
+    }
+    return CMTIME_IS_NUMERIC(start) && start.epoch == now.epoch &&
+           CMTimeCompare(start, *pressed) >= 0 && CMTimeCompare(start, now) <= 0;
+}
+
 @interface CLCaptureAudio ()
 @property(atomic, copy) NSDictionary<NSString *, CLAppStream *> *taps;
 @property(atomic, copy) NSString *streamError;
@@ -234,7 +250,8 @@ static AVCaptureDevice *microphone(NSString *name, char *error) {
     NSString *_game;
     dispatch_queue_t _discovery;
     dispatch_source_t _timer;
-    BOOL _allAudio, _held;
+    BOOL _allAudio;
+    CMTime _pressed;
     int64_t _pendingSince;
     uint16_t _talkKey;
 }
@@ -300,11 +317,13 @@ static AVCaptureDevice *microphone(NSString *name, char *error) {
             _mic.failure = @"The selected microphone disconnected";
             return;
         }
-        // The first packet after key-down can contain speech from before
-        // the press. Admit only complete packets between two held samples.
-        BOOL down = !_talkKey || clipp_record_talk_pressed(_talkKey);
-        [_mic receive:sample allowed:!_talkKey || (_held && down)];
-        _held = down;
+        BOOL allowed = YES;
+        if (_talkKey) {
+            BOOL down = clipp_record_talk_pressed(_talkKey);
+            allowed = allowTalkPacket(&_pressed, down, CMClockGetTime(CMClockGetHostTimeClock()),
+                                      CMSampleBufferGetPresentationTimeStamp(sample));
+        }
+        [_mic receive:sample allowed:allowed];
     }
     if (type == SCStreamOutputTypeAudio) [_system receive:sample allowed:YES];
 }
@@ -478,6 +497,27 @@ char *clipp_audio_choices(void) {
         NSData *bytes = [NSJSONSerialization dataWithJSONObject:@[devices, apps] options:0 error:NULL];
         return bytes ? strndup(bytes.bytes, bytes.length) : NULL;
     }
+}
+
+bool clipp_talk_fixture(void) {
+    CMTime pressed = kCMTimeInvalid;
+    CMTime now = CMTimeMake(1, 1);
+    // All three queued packets arrive together. Even the one that straddles
+    // the press by a single sample must be silent.
+    for (int i = 2; i >= 0; --i) {
+        if (allowTalkPacket(&pressed, YES, now, CMTimeMake(Rate - 1 - i * 480, Rate))) return false;
+    }
+    CMTime next = CMTimeMake(1020, 1000);
+    if (allowTalkPacket(&pressed, YES, next, kCMTimeInvalid) ||
+        allowTalkPacket(&pressed, YES, next, kCMTimeIndefinite) ||
+        allowTalkPacket(&pressed, YES, next, CMTimeMake(2, 1)) ||
+        allowTalkPacket(&pressed, YES, next, CMTimeMakeWithEpoch(Rate, Rate, 1))) return false;
+    if (!allowTalkPacket(&pressed, YES, next, CMTimeMake(Rate, Rate))) return false;
+    if (allowTalkPacket(&pressed, NO, next, now)) return false;
+    CMTime later = CMTimeMake(1050, 1000);
+    return !allowTalkPacket(&pressed, YES, later, next) &&
+           !allowTalkPacket(&pressed, YES, later, next) &&
+           allowTalkPacket(&pressed, YES, CMTimeMake(1060, 1000), later);
 }
 
 // Use a real CoreMedia packet and converter, without touching any device.
