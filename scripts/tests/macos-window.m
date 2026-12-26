@@ -38,6 +38,27 @@ static int luma(CLScreen *screen) {
     return result;
 }
 
+static void checkScreenshot(SCContentFilter *filter) {
+    FILE *file = tmpfile();
+    if (!file) failWindow(@"Cannot create temporary PNG");
+    int fd = fileno(file);
+    char error[512] = {0};
+    if (!clipp_filter_png(filter, fd, error)) failWindow([NSString stringWithUTF8String:error]);
+    NSFileHandle *handle = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:NO];
+    [handle seekToFileOffset:0];
+    NSData *png = [handle readDataToEndOfFile];
+    fclose(file);
+    NSBitmapImageRep *image = [NSBitmapImageRep imageRepWithData:png];
+    NSInteger width = image.pixelsWide, height = image.pixelsHigh;
+    if (width != ceil(320 * filter.pointPixelScale) || height != ceil(180 * filter.pointPixelScale))
+        failWindow(@"Screenshot size does not match the source backing scale");
+    NSColor *pixel = [[image colorAtX:width / 2 y:height / 2]
+        colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    if (!pixel || pixel.redComponent < 0.8 || pixel.greenComponent > 0.2 || pixel.blueComponent > 0.2)
+        failWindow(@"Screenshot did not preserve the red window behind the cover");
+    printf("SCScreenshotManager isolated a %ld x %ld PNG\n", (long)width, (long)height);
+}
+
 static void checkWindow(SCContentFilter *filter, NSWindow *source, NSWindow *cover) {
     @autoreleasepool {
         CLScreen *screen = [CLScreen new];
@@ -60,6 +81,7 @@ static void checkWindow(SCContentFilter *filter, NSWindow *source, NSWindow *cov
             if (red > 35 && red < 130) break;
         }
         if (red <= 35 || red >= 130) failWindow([NSString stringWithFormat:@"Expected red, Y=%d", red]);
+        checkScreenshot(filter);
         [screen stop];
         dispatch_async(dispatch_get_main_queue(), ^{
             [source close];

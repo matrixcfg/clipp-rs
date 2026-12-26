@@ -30,6 +30,8 @@ static inline int clipp_write_all(int fd, const uint8_t *data, size_t length) {
     return 0;
 }
 
+bool clipp_filter_png(SCContentFilter *filter, int fd, char *error);
+
 @interface CLVideoWriter : NSObject
 - (instancetype)initWithSettings:(NSDictionary *)settings hardware:(BOOL)hardware
                            error:(char *)error;

@@ -208,7 +208,12 @@ static bool write_png(CGImageRef frame, int fd) {
 bool clipp_capture_png(uint32_t source, pid_t owner, int fd, char *error) {
     @autoreleasepool {
         SCContentFilter *filter = resolve(source, owner, error);
-        if (!filter) return false;
+        return filter && clipp_filter_png(filter, fd, error);
+    }
+}
+
+bool clipp_filter_png(SCContentFilter *filter, int fd, char *error) {
+    @autoreleasepool {
         SCStreamConfiguration *config = [SCStreamConfiguration new];
         config.showsCursor = NO;
         config.ignoreShadowsSingleWindow = YES;
