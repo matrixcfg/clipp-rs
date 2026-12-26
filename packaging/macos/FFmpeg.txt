@@ -1,7 +1,10 @@
 This application includes independent copies of FFmpeg and ffprobe from the
 FFmpeg project and its contributors. The Apple silicon tools come from
 OSXExperts (9.0, GPLv2 or later) and the Intel tools from evermeet.cx (9.1,
-GPLv3 or later). See LICENSE.md for the GNU General Public License, version 3.
+GPLv3 or later). The app's Contents/Resources directory includes the applicable
+GPL texts, FFmpeg-LICENSE.md and the matching upstream ffmpeg-*.tar.xz source
+archive. The configuration below identifies the other libraries compiled into
+these tools. These libraries have their own licenses and upstream projects.
 
 The original executables and corresponding FFmpeg source archives are at
 https://github.com/ponder-dev/ffmpeg-builds/releases/tag/macos-1

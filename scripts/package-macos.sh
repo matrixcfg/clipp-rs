@@ -19,7 +19,6 @@ if [[ $identity == - && -n $profile ]]; then
 fi
 
 umask 022
-bash scripts/fetch-media-macos.sh
 cargo build --release --workspace --locked
 mkdir -p target/macos "$output"
 work=$(mktemp -d target/macos/.build.XXXXXXXX)
@@ -51,9 +50,7 @@ done
 iconutil -c icns -o "$resources/clipp.icns" "$icons"
 
 install -m644 LICENSE.md NOTICE.md assets/fonts/OFL.txt assets/logo-notice.txt "$resources/"
-install -m644 packaging/macos/FFmpeg.txt "$resources/"
-echo >> "$resources/FFmpeg.txt"
-target/media/ffmpeg -hide_banner -L >> "$resources/FFmpeg.txt"
+bash scripts/fetch-media-macos.sh --resources "$resources"
 for tool in clipp-engine clipp-dashboard; do
     install -m755 "${CARGO_TARGET_DIR:-target}/release/$tool" "$bin/$tool"
 done
