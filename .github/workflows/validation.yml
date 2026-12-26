@@ -156,7 +156,7 @@ jobs:
 
   macos:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    strategy:
+    strategy: &mac-matrix
       fail-fast: false
       matrix:
         include:
@@ -167,6 +167,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
+      SIGN_MACOS: ${{ github.repository == 'ohne-b/clipp-rs' && github.ref == 'refs/heads/main' && !inputs.macos_only && vars.CLIPP_SIGN_MACOS == 'true' }}
       CLIPP_UPDATE_PUBLIC_KEY: ${{ vars.CLIPP_UPDATE_PUBLIC_KEY }}
       CLIPP_SCOPE: validation-${{ github.run_id }}
       MACOSX_DEPLOYMENT_TARGET: '15.0'
@@ -223,27 +224,90 @@ jobs:
             ~/.cargo/registry
             target/debug
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
-      - name: Build, sign and verify the native application and disk image
+      - name: Build the native application
         if: github.event_name != 'pull_request'
-        run: bash scripts/package-macos.sh
-      - name: Check independent launch, recovery, editing and update rollback
-        if: github.event_name != 'pull_request'
+        run: bash scripts/package-macos.sh --prepare
+      - name: Preserve bundle modes for the isolated signing job
+        if: env.SIGN_MACOS == 'true'
+        run: ditto -c -k --keepParent target/macos/prepared.app target/macos/prepared.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: env.SIGN_MACOS == 'true'
+        with:
+          name: prepared-${{ matrix.arch }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/macos/prepared.zip
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+      - name: Ad hoc sign and create a disk image
+        id: package
+        if: github.event_name != 'pull_request' && env.SIGN_MACOS != 'true'
+        run: bash scripts/package-macos.sh --sign
+      - &mac-verify
+        name: Check signatures, independent launch, recovery, editing and update rollback
+        if: steps.package.outcome == 'success'
         run: |
+          bash scripts/package-macos.sh --verify
           python3 scripts/qa/macos.py
           images=(dist/macos/*.dmg)
           test "${#images[@]}" = 1
           CLIPP_TEST_MACOS_DMG="${images[0]}" cargo test --locked -p clipp-engine install_packaged_disk_image -- --ignored
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: github.repository == 'ohne-b/clipp-rs' && github.event_name != 'pull_request'
+      - &mac-upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.repository == 'ohne-b/clipp-rs' && steps.package.outcome == 'success'
         with:
           name: macos-${{ matrix.arch }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist/macos/*.dmg
           if-no-files-found: error
           compression-level: 0
 
+  sign-macos:
+    needs: macos
+    if: >-
+      github.repository == 'ohne-b/clipp-rs' && github.ref == 'refs/heads/main' &&
+      github.event_name != 'pull_request' && !inputs.macos_only && vars.CLIPP_SIGN_MACOS == 'true'
+    environment:
+      name: macos-signing
+      deployment: false
+    strategy: *mac-matrix
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      CLIPP_UPDATE_PUBLIC_KEY: ${{ vars.CLIPP_UPDATE_PUBLIC_KEY }}
+      CLIPP_SCOPE: validation-${{ github.run_id }}
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: prepared-${{ matrix.arch }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/macos
+      - name: Restore the tested application
+        run: ditto -x -k target/macos/prepared.zip target/macos
+      - name: Sign and notarize the application and disk image
+        id: package
+        env:
+          BASH_ENV: ''
+          CLIPP_MACOS_P12_BASE64: ${{ secrets.CLIPP_MACOS_P12_BASE64 }}
+          CLIPP_MACOS_P12_PASSWORD: ${{ secrets.CLIPP_MACOS_P12_PASSWORD }}
+          CLIPP_MACOS_API_KEY_BASE64: ${{ secrets.CLIPP_MACOS_API_KEY_BASE64 }}
+          CLIPP_MACOS_API_KEY_ID: ${{ vars.CLIPP_MACOS_API_KEY_ID }}
+          CLIPP_MACOS_API_ISSUER_ID: ${{ vars.CLIPP_MACOS_API_ISSUER_ID }}
+          CLIPP_MACOS_TEAM_ID: ${{ vars.CLIPP_MACOS_TEAM_ID }}
+        run: /bin/bash scripts/sign-macos-ci.sh
+      - *mac-verify
+      - *mac-upload
+
   desktop:
-    needs: [windows, linux, macos]
-    if: github.repository == 'ohne-b/clipp-rs' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [windows, linux, macos, sign-macos]
+    if: >-
+      !cancelled() && github.repository == 'ohne-b/clipp-rs' && github.ref == 'refs/heads/main' &&
+      github.event_name != 'pull_request' && !inputs.macos_only &&
+      needs.windows.result == 'success' && needs.linux.result == 'success' && needs.macos.result == 'success' &&
+      (vars.CLIPP_SIGN_MACOS != 'true' || needs.sign-macos.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
