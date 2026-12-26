@@ -48,7 +48,8 @@ static PlayerTime readFrame(void *player, void *renderer, uint32_t width, int ch
 static void checkAudioClock(const char *file, uint32_t tracks) {
     void *player = clipp_player_open(file, true, 0);
     assert(player);
-    clipp_player_use_audio(player, 3.0, tracks);
+    // Exercise a clip where video continues after the final audio sample.
+    clipp_player_use_audio(player, 4.0, tracks);
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10];
     bool started = false;
     while (deadline.timeIntervalSinceNow > 0) {
@@ -58,6 +59,7 @@ static void checkAudioClock(const char *file, uint32_t tracks) {
         assert(status >= 0);
         if (!status || time.seeking) continue;
         assert(time.audio == tracks);
+        assert(fabs(time.duration - 4.0) < 0.05);
         if (!started) {
             if (tracks) assert(clipp_player_audio(player, tracks - 1));
             clipp_player_seek(player, 1);

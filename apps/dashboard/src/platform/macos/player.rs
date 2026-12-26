@@ -79,7 +79,7 @@ pub(crate) struct Player {
     time: Cell<PlayerTime>,
     playing: Cell<bool>,
     rate: Cell<f32>,
-    start_progress: Option<f32>,
+    start_progress: f32,
     first_frame: Option<Instant>,
     silent_edit: bool,
 }
@@ -94,7 +94,7 @@ impl Player {
         volume: u8,
     ) -> Result<Self> {
         let mut player = Self::load(Some(ui), path, media, muted, volume)?;
-        player.start_progress = Some(start_progress.unwrap_or_default());
+        player.start_progress = start_progress.unwrap_or_default();
         Ok(player)
     }
 
@@ -136,7 +136,7 @@ impl Player {
             time: Cell::default(),
             playing: Cell::new(true),
             rate: Cell::new(1.),
-            start_progress: Some(0.),
+            start_progress: 0.,
             first_frame: Some(Instant::now()),
             silent_edit: false,
         })
@@ -179,9 +179,12 @@ impl Player {
                 "Could not load the audio tracks"
             );
             unsafe { clipp_player_rate(self.handle.as_ptr(), 0.) };
+            // Until the first picture, retry at the requested hover position.
+            // A later failure resumes from the last displayed position.
             if self.first_frame.is_none() && self.duration() > 0. {
-                self.start_progress = Some((self.position() / self.duration()) as f32);
+                self.start_progress = (self.position() / self.duration()) as f32;
             }
+            self.time.set(PlayerTime::default());
             self.first_frame = None;
             self.buffering.set(Some(Instant::now()));
             let decoder = software::Decoder::start(&self.path, self.bounds())?;
@@ -191,10 +194,11 @@ impl Player {
         if status == 0 {
             return Ok(None);
         }
+        let starting = self.duration() == 0.;
         self.time.set(time);
-        if let Some(progress) = self.start_progress.take() {
-            if progress > 0. {
-                self.seek(progress)?;
+        if starting {
+            if self.start_progress > 0. {
+                self.seek(self.start_progress)?;
             }
             if self.playing() {
                 self.resume();

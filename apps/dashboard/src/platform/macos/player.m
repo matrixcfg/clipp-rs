@@ -6,6 +6,9 @@
 @property (strong) AVPlayer *player;
 @property (strong) AVPlayerItemVideoOutput *output;
 @property (copy) NSArray<AVPlayerItemTrack *> *audio;
+@property (nonatomic) NSUInteger selectedAudio;
+@property (nonatomic) BOOL muted;
+@property (nonatomic) BOOL presented;
 @property (atomic) NSUInteger seekID;
 @property (atomic) NSUInteger completed;
 @property (atomic) BOOL ended;
@@ -38,11 +41,11 @@
 }
 
 - (void)finished:(NSNotification *)notice {
-    if (self.seekID == self.completed) self.ended = YES;
+    if (notice.object == self.player.currentItem && self.seekID == self.completed) self.ended = YES;
 }
 
 - (void)playbackFailed:(NSNotification *)notice {
-    self.failed = YES;
+    if (notice.object == self.player.currentItem) self.failed = YES;
 }
 
 - (BOOL)selectTrack:(NSUInteger)index {
@@ -51,7 +54,9 @@
     for (AVPlayerItemTrack *track in self.audio) {
         track.enabled = i++ == index;
     }
-    return self.audio[index].enabled;
+    if (!self.audio[index].enabled) return NO;
+    self.selectedAudio = index;
+    return YES;
 }
 @end
 
@@ -79,7 +84,10 @@ void *clipp_player_open(const char *file, bool muted, uint8_t volume) {
         [item addOutput:clip.output];
         clip.player = [AVPlayer playerWithPlayerItem:item];
         if (!clip.player) return NULL;
-        clip.player.muted = muted;
+        // AVPlayer can advance audio even when it cannot decode the video.
+        // Don't play those first seconds twice during a software handoff.
+        clip.muted = muted;
+        clip.player.muted = YES;
         clip.player.volume = volume / 100.f;
         clip.player.actionAtItemEnd = AVPlayerActionAtItemEndPause;
         clip.player.appliesMediaSelectionCriteriaAutomatically = NO;
@@ -101,11 +109,12 @@ void clipp_player_close(void *handle) {
 void clipp_player_use_audio(void *handle, double duration, uint32_t tracks) {
     ClipPlayer *clip = (__bridge ClipPlayer *)handle;
     AVAsset *asset = clip.player.currentItem.asset;
-    BOOL muted = clip.player.muted;
     float volume = clip.player.volume;
     [clip disconnect];
     clip.player = [AVPlayer new];
-    clip.player.muted = muted;
+    // Rust holds this clock paused until the first software frame is ready.
+    clip.presented = YES;
+    clip.player.muted = clip.muted;
     clip.player.volume = volume;
     clip.player.appliesMediaSelectionCriteriaAutomatically = NO;
     clip.failed = NO;
@@ -128,6 +137,7 @@ void clipp_player_use_audio(void *handle, double duration, uint32_t tracks) {
         completionHandler:^(NSArray<AVAssetTrack *> *audio, NSError *error) {
         AVMutableComposition *mix = [AVMutableComposition composition];
         BOOL valid = !error && audio.count == tracks;
+        CMTime end = kCMTimeZero;
         for (AVAssetTrack *source in audio) {
             AVMutableCompositionTrack *out = [mix addMutableTrackWithMediaType:AVMediaTypeAudio
                                                   preferredTrackID:kCMPersistentTrackID_Invalid];
@@ -136,6 +146,13 @@ void clipp_player_use_audio(void *handle, double duration, uint32_t tracks) {
                 valid = NO;
                 break;
             }
+            end = CMTimeMaximum(end, CMTimeRangeGetEnd(range));
+        }
+        // The microphone or application can stop before the video ends.
+        // Preserve the tail of the movie on the audio-only clock.
+        CMTime movie = CMTimeMakeWithSeconds(duration, 1000000);
+        if (valid && CMTimeCompare(end, movie) < 0) {
+            [mix insertEmptyTimeRange:CMTimeRangeMake(end, CMTimeSubtract(movie, end))];
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             ClipPlayer *clip = weak;
@@ -176,7 +193,7 @@ int clipp_player_time(void *handle, PlayerTime *time) {
             }
             if (!video && clip.output) return -1;
             clip.audio = audio;
-            if (audio.count > 1) [clip selectTrack:0];
+            if (audio.count > 1 && ![clip selectTrack:clip.selectedAudio]) return -1;
         }
         double duration = CMTimeGetSeconds(item.duration);
         if (!(isfinite(duration) && duration > 0)) return 0;
@@ -210,6 +227,10 @@ int clipp_player_frame(void *handle, void *context, uint32_t width, uint32_t hei
         CIContext *renderer = (__bridge CIContext *)context;
         [renderer render:image toBitmap:rgba rowBytes:4 * w bounds:CGRectMake(0, 0, w, h)
                   format:kCIFormatRGBA8 colorSpace:NULL];
+        if (!clip.presented) {
+            clip.presented = YES;
+            clip.player.muted = clip.muted;
+        }
         return 1;
     }
 }
@@ -240,7 +261,9 @@ void clipp_player_rate(void *handle, float rate) {
 }
 
 void clipp_player_muted(void *handle, bool muted) {
-    ((__bridge ClipPlayer *)handle).player.muted = muted;
+    ClipPlayer *clip = (__bridge ClipPlayer *)handle;
+    clip.muted = muted;
+    clip.player.muted = muted || !clip.presented;
 }
 
 void clipp_player_volume(void *handle, uint8_t volume) {
