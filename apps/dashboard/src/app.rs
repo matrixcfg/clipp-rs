@@ -74,16 +74,10 @@ pub(crate) fn run() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
     #[cfg(target_os = "macos")]
     if args.next_if(|arg| arg == "--login").is_some() {
-        use std::os::unix::process::CommandExt;
         ensure!(args.next().is_none(), "Unexpected login arguments");
-        // SMAppService stops its job when the user unregisters it. Keep the
-        // recorder out of that job's process group so recording can continue.
         if clipp_protocol::scope()? == "app" && !clipp_protocol::installation_in_progress() {
             clipp_protocol::installed_directory()?;
-            let _recorder = clipp_protocol::installation::engine_command()?
-                .arg("--background")
-                .process_group(0)
-                .spawn()?;
+            let _recorder = client::start_recorder()?;
         }
         return Ok(());
     }
@@ -122,16 +116,24 @@ pub(crate) fn run() -> Result<()> {
     launch_dashboard(
         accelerated,
         &ready,
-        || run_window(marker, clip, client, accelerated, ready.clone()),
+        || run_window(marker, clip.clone(), client, accelerated, ready.clone()),
         || {
             drop(instance);
-            std::process::Command::new(std::env::current_exe()?)
-                .arg("--software-rendering")
-                .args(std::env::args_os().skip(1))
-                .spawn()?;
+            software_retry(clip.as_deref())?.spawn()?;
             Ok(())
         },
     )
+}
+
+// The updater handoff already finished. Forward only the clip request,
+// never a second --after-update behind the renderer flag.
+fn software_retry(clip: Option<&str>) -> Result<std::process::Command> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.arg("--software-rendering");
+    if let Some(id) = clip {
+        command.arg("--play").arg(id);
+    }
+    Ok(command)
 }
 
 fn launch_dashboard(
@@ -332,6 +334,21 @@ impl App {
 
 fn message(ui: &Dashboard, text: impl Into<SharedString>) {
     ui.set_message(text.into());
+}
+
+#[test]
+fn renderer_retry_forwards_only_the_validated_clip() -> Result<()> {
+    assert!(
+        software_retry(None)?
+            .get_args()
+            .eq(["--software-rendering"])
+    );
+    assert!(software_retry(Some("game #2"))?.get_args().eq([
+        "--software-rendering",
+        "--play",
+        "game #2"
+    ]));
+    Ok(())
 }
 
 #[test]

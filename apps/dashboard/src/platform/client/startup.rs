@@ -12,6 +12,21 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(windows)]
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub(crate) fn start_recorder() -> Result<std::process::Child> {
+    let mut command = clipp_protocol::installation::engine_command()?;
+    #[cfg(target_os = "macos")]
+    {
+        // The dashboard can exit at any time. In particular SMAppService can
+        // stop its entire process group when login startup is unregistered.
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+        .arg("--background")
+        .spawn()
+        .context("Start the recorder")
+}
+
 pub(super) fn connect(closing: &Receiver<()>) -> Result<Status> {
     if let Ok(status) = super::status() {
         return Ok(status);
@@ -20,10 +35,7 @@ pub(super) fn connect(closing: &Receiver<()>) -> Result<Status> {
         !clipp_protocol::installation_in_progress(),
         "clipp-rs is installing an update"
     );
-    let mut child = clipp_protocol::installation::engine_command()?
-        .arg("--background")
-        .spawn()
-        .context("Start the recorder")?;
+    let mut child = start_recorder()?;
     wait_for_recorder(closing, STARTUP_TIMEOUT, || {
         if let Ok(status) = super::status() {
             return Ok(Some(status));
