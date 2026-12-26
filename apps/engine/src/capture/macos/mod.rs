@@ -48,9 +48,27 @@ pub(super) fn prepare(_tools: &Path, selector: Selector, settings: &Settings) ->
         !settings.encoding.unwrap_or_default().format.hdr() || cfg!(target_arch = "aarch64"),
         "ScreenCaptureKit HDR capture requires Apple silicon"
     );
+    #[cfg(test)]
+    if selector == Selector::Fixture {
+        return Ok(Prepared {
+            video: Arc::new(Input::fixture(settings)?),
+        });
+    }
     Ok(Prepared {
         video: Arc::new(Input::open(selector, settings)?),
     })
+}
+
+// This entry point exists only in the Rust test executable. The packaged
+// engine cannot resolve the fixture's missing display UUID.
+#[test]
+#[ignore = "started with an isolated home and stopped by scripts/qa/macos.py"]
+fn record_generated_frames() -> Result<()> {
+    ensure!(
+        clipp_protocol::scope()?.starts_with("recording-test-"),
+        "Missing isolated recorder scope"
+    );
+    crate::runtime::run()
 }
 
 pub(super) fn backend(_selector: Selector) -> &'static str {

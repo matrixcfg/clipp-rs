@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
 import subprocess as sp
 import sys
@@ -50,8 +51,23 @@ def prepare(home, library, ffmpeg):
     return missing, str(exe)
 
 
+def test_recorder(bin_dir, home):
+    # Find the native Rust test executable through Cargo. Give it the exact
+    # packaged media binaries even on a fresh signing runner.
+    output = sp.check_output(["cargo", "test", "--locked", "-p", "clipp-engine",
+                              "--no-run", "--message-format=json"], text=True)
+    records = (json.loads(line) for line in output.splitlines())
+    binary, = [r["executable"] for r in records if r["reason"] == "compiler-artifact"
+               and r["target"]["name"] == "clipp-engine" and r["profile"]["test"]
+               and r.get("executable")]
+    target = home / "target"
+    target.mkdir()
+    (target / "media").symlink_to(bin_dir, target_is_directory=True)
+    return shutil.copy(binary, target / "fixture-engine")
+
+
 def exercise(bin_dir, home):
-    scope = "packaged-" + secrets.token_hex(8)
+    scope = "recording-test-" + secrets.token_hex(8)
     env = dict(os.environ, HOME=str(home), CLIPP_SCOPE=scope)
     library = home / "Library/Application Support/clipp-rs-tests" / scope
     runtime = Path(f"/tmp/clipp-rs-{os.getuid()}-{scope}")
@@ -84,6 +100,7 @@ def exercise(bin_dir, home):
             raise RuntimeError(state["failed"])
         return state if state == "exported" or "saved" in state else None
 
+    recorder = None
     app = sp.Popen([dashboard, "--software-rendering"], env=env)
     try:
         status = wait(ready, "Dashboard or recorder did not start", 60)
@@ -199,6 +216,63 @@ def exercise(bin_dir, home):
         command("quit")
         assert app.wait(timeout=20) == 0
         print("Recorder restart kept the paused window target, game preset and both bookmark lists")
+
+        # Only the Rust test executable recognizes this entry point. Check
+        # its PID before starting capture so a production recorder can never
+        # interpret this test as a request to record an actual display.
+        binary = test_recorder(bin_dir, home)
+        recorder = sp.Popen([binary, "--ignored", "--exact",
+                             "capture::macos::record_generated_frames"], env=env)
+        wait(lambda: (runtime / "engine-v1.sock").is_socket(), "Test engine did not start")
+        assert command("status")["pid"] == recorder.pid
+        (runtime / "dashboard.sock").unlink(missing_ok=True)
+        app = sp.Popen([dashboard, "--software-rendering"], env=env)
+        assert wait(ready, "Dashboard did not join the test recorder")["pid"] == recorder.pid
+        # The all-zero UUID was rejected by the packaged engine above.
+        # Only the test binary maps it to a generated two-tone surface.
+        source = missing
+        settings = dict(target=source, width=640, height=360, fps=24, encoder="software",
+                        replay_enabled=True, desktop_audio="", microphone="")
+        command("configure", expected_target="window:0", settings=settings)
+
+        def buffered():
+            current = command("status")
+            assert current["pid"] == recorder.pid
+            assert current["capture"]["active"], current["last_event"]
+            return current["capture"]["buffered_seconds"]
+
+        wait(lambda: buffered() >= 2, "Replay never became ready")
+        command("save", seconds=2)
+        command("start_session", expected_target=source)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as control:
+            control.sendto(b"quit", str(runtime / "dashboard.sock"))
+        assert app.wait(timeout=15) == 0
+        baseline = buffered()
+        wait(lambda: buffered() > baseline, "No new frames after closing the dashboard")
+        assert command("status")["capture"]["recording"]
+        command("bookmark")
+        wait(lambda: buffered() >= baseline + 3, "Recording did not continue after a bookmark")
+        command("stop_session")
+        settings["replay_enabled"] = False
+        command("configure", expected_target=source, settings=settings)
+        command("quit")
+        assert recorder.wait(timeout=30) == 0
+        print("Replay advanced after the dashboard exited and the independent recorder drained")
+
+        app = sp.Popen([engine, "--background"], env=env)
+        wait(lambda: (runtime / "engine-v1.sock").is_socket(), "Library did not reopen")
+        saved_ids = {session["id"], short["saved"], clips["clip"]["id"]}
+        rows = command("list", trashed=False, offset=0, limit=8)["clips"]
+        created = {row["kind"]: row for row in rows if row["id"] not in saved_ids}
+        assert set(created) == {"clip", "session"}, created
+        assert created["clip"]["duration_ms"] >= 1000
+        recorded = command("detail", id=created["session"]["id"])
+        assert recorded["duration_ms"] >= 2500
+        mark, = recorded["bookmarks_ms"]
+        assert 0 < mark < recorded["duration_ms"]
+        command("quit")
+        assert app.wait(timeout=20) == 0
+        print("Packaged engine reopened the generated replay and bookmarked recording")
     finally:
         if (runtime / "engine-v1.sock").is_socket():
             try:
@@ -208,6 +282,9 @@ def exercise(bin_dir, home):
         if app.poll() is None:
             app.terminate()
             app.wait(timeout=10)
+        if recorder and recorder.poll() is None:
+            recorder.terminate()
+            recorder.wait(timeout=10)
         for name in ("engine-v1.lock", "dashboard.lock", "dashboard.sock"):
             (runtime / name).unlink(missing_ok=True)
         if not (runtime / "engine-v1.sock").exists():

@@ -110,6 +110,8 @@ fn windows(display: u32) -> Result<Vec<Candidate>> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Selector {
+    #[cfg(test)]
+    Fixture,
     Display(Display),
     Window(Window),
 }
@@ -145,6 +147,12 @@ impl Selector {
     }
 
     pub(in crate::capture) fn resolve(target: &str, selected: Option<&Binding>) -> Result<Self> {
+        #[cfg(test)]
+        if target == "display:mac:00000000000000000000000000000000"
+            && clipp_protocol::scope()?.starts_with("recording-test-")
+        {
+            return Ok(Self::Fixture);
+        }
         if target.starts_with("display:") {
             return Ok(Self::Display(Display::find(target, &displays())?));
         }
@@ -160,6 +168,8 @@ impl Selector {
 
     pub(super) fn native(self) -> (u32, i32) {
         match self {
+            #[cfg(test)]
+            Self::Fixture => (0, 0),
             Self::Display(d) => (d.id, 0),
             Self::Window(w) => (w.id, w.pid),
         }
@@ -167,6 +177,8 @@ impl Selector {
 
     pub(crate) fn check(self) -> Result<()> {
         match self {
+            #[cfg(test)]
+            Self::Fixture => {}
             Self::Window(w) => ensure!(
                 unsafe { clipp_window_matches(w.id, w.pid, w.launch) },
                 "The selected window closed or sharing stopped. Choose a window again"
@@ -181,6 +193,8 @@ impl Selector {
 
     pub(crate) fn executable(self) -> Option<PathBuf> {
         match self {
+            #[cfg(test)]
+            Self::Fixture => None,
             Self::Display(d) => windows(d.id).ok()?.into_iter().next().map(|w| w.path),
             Self::Window(w) => {
                 let mut path = [0; 4096];
