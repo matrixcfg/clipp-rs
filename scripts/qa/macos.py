@@ -92,6 +92,14 @@ def exercise(bin_dir, home):
         assert not status["update"]["can_install"] and "start_at_login" not in status["capture"]
         assert not status["capture"]["active"] and not status["settings"]["replay_enabled"]
         assert status["settings"]["target"] == missing
+        # A passive refresh must list public choices without raising a
+        # consent prompt. Never log the host's window or device names.
+        choices = command("sources")
+        targets = {entry["id"] for entry in choices["targets"]}
+        assert "game:auto" in targets
+        assert any(t.startswith("display:mac:") and len(t) == 44 for t in targets)
+        assert {"", "default"} <= {entry["id"] for entry in choices["microphones"]}
+        assert {"", "default", "clipp:apps"} == {entry["id"] for entry in choices["desktop_audio"]}
         # Simulate another client changing the target between the dashboard
         # reading Status and the recorder receiving a queued action.
         for op in ("screenshot", "start_session", "configure"):
@@ -107,20 +115,25 @@ def exercise(bin_dir, home):
         for op, payload in [("screenshot", {}), ("start_session", {}),
                             ("configure", {"settings": {"target": "window:987654321"}})]:
             try:
-                command(op, **payload)
+                command(op, expected_target=missing, **payload)
             except RuntimeError as error:
                 assert "disconnected" in str(error) or "window list" in str(error), error
             else:
                 raise AssertionError(f"{op} accepted a missing source")
         assert not command("status")["capture"]["active"]
         assert command("status")["settings"]["target"] == "window:0"
+        persisted = json.loads((library / "settings.json").read_text())
+        assert persisted["target"] == "window:0" and not persisted["replay_enabled"]
         for op in ("start_session", "screenshot"):
             try:
-                command(op)
+                command(op, expected_target="window:0")
             except RuntimeError as error:
                 assert "selected window" in str(error), error
             else:
                 raise AssertionError(f"{op} reopened a previous source after a failed switch")
+        command("configure", expected_target="window:0",
+                settings={"target": "window:0", "microphone": "", "desktop_audio": ""})
+        assert not command("status")["settings"]["replay_enabled"]
         print("Missing sources stay paused, including after a saved Replay restart")
 
         # A second launch activates the same dashboard and cannot create
@@ -172,6 +185,20 @@ def exercise(bin_dir, home):
         assert app.wait(timeout=20) == 0
         wait(lambda: not (runtime / "engine-v1.sock").exists(), "Engine socket still active")
         print("Dashboard exit, edit, silent MP4 export, reconnection and orderly quit passed")
+
+        # A fresh recorder must not reacquire the retired source from disk.
+        app = sp.Popen([engine, "--background"], env=env)
+        wait(lambda: (runtime / "engine-v1.sock").is_socket(), "Recorder did not restart")
+        restarted = command("status")
+        assert restarted["pid"] == app.pid and app.pid != pid
+        assert restarted["settings"]["target"] == "window:0"
+        assert not restarted["settings"]["replay_enabled"] and not restarted["capture"]["active"]
+        assert restarted["game_presets"][0]["executable"] == game
+        assert command("detail", id=session["id"])["bookmarks_ms"] == [1000]
+        assert command("detail", id=short["saved"])["bookmarks_ms"] == [500]
+        command("quit")
+        assert app.wait(timeout=20) == 0
+        print("Recorder restart kept the paused window target, game preset and both bookmark lists")
     finally:
         if (runtime / "engine-v1.sock").is_socket():
             try:
