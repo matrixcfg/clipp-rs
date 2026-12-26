@@ -1,6 +1,6 @@
 # Installation on Windows
 
-For the AppImage and Debian package, see [Linux](linux.md).
+For other systems, see [Linux](linux.md) or [macOS](macos.md).
 
 Use Windows 11 x64 and a local drive with room for recordings.
 Windows 10 22H2 x64 (build 19045) has experimental support after Alpha 4.

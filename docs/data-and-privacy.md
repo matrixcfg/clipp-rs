@@ -1,9 +1,11 @@
 # Data and privacy
 
-Recordings, screenshots, imported videos, thumbnails and settings stay on your PC.
+Recordings, screenshots, imported videos, thumbnails and settings stay on your computer.
 On Windows, the installer and portable ZIP default to `%LOCALAPPDATA%\clipp-rs`.
 On [Linux](linux.md), the default is `$XDG_DATA_HOME/clipp-rs` or
-`~/.local/share/clipp-rs`. Linux uses forward slashes in the paths below.
+`~/.local/share/clipp-rs`. On [macOS](macos.md), the default is
+`~/Library/Application Support/clipp-rs`. Use forward slashes for the paths
+below on Linux and macOS.
 
 | Path | Contents |
 | --- | --- |
@@ -28,6 +30,14 @@ windows. **Choose again next time** deletes this local token. A screenshot
 already waiting for approval can still finish, but it cannot restore the
 forgotten display. Your desktop manages permissions. Linux sign-in startup uses
 `$XDG_CONFIG_HOME/autostart/clipp-rs.desktop` (usually under `~/.config`).
+
+On macOS, clipp-rs saves a display identifier so reconnecting monitors in
+a different order cannot switch Replay to another display. Window selections
+expire with the recorder. Window titles appear in the picker. Recognized
+games, presets and selected audio apps can store local executable paths.
+Control screen recording and microphone access separately in **System Settings
+→ Privacy & Security**. **System audio** can record other apps even during
+window capture. Use **Selected applications** to limit the sound.
 
 ## Back up and restore
 
@@ -75,7 +85,9 @@ window titles and footage stay private.
   Only **Download** fetches an installer.
 - **Free Download** in Discord opens the [project site](https://ohne-b.github.io/clipp-rs/).
   [Join Discord](images/join-discord.png) and the GitHub button open your browser.
-- Windows and X11 register your configured shortcuts. Wayland asks the
+- Windows, macOS and X11 register your configured shortcuts. On macOS,
+  push to talk checks the chosen key or mouse button during microphone capture.
+  Wayland asks the
   desktop to grant global shortcuts. Linux capture needs no access to raw
   input devices.
 - Window capture targets the chosen window. Display capture includes everything

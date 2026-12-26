@@ -4,6 +4,8 @@
 
 See [Linux recording options](linux.md#make-your-first-clip) for desktop permissions,
 shortcuts and differences between Wayland and X11.
+See the [Mac guide](macos.md) for screen and audio access, Option+F7,
+the menu bar and supported encoders.
 
 ## Save the last few seconds
 
@@ -32,6 +34,7 @@ You can switch microphones there or open **Recorder settings**.
 In [Keyboard shortcuts](images/shortcuts.png), select an action and press the
 new combination. Release the key to apply it or press Esc to cancel. Use a
 letter, digit or F1–F24 except F12, with optional Ctrl, Alt, Shift or Win.
+On Mac use F1–F20 except F12, with Option and Command in place of Alt and Win.
 The trash button clears a binding. **Shortcut help → Restore defaults** resets them.
 
 Only replay and bookmark can share a key. For two clip lengths, add a second

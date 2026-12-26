@@ -4,7 +4,7 @@
 
 <h1 align="center">clipp-rs</h1>
 
-<p align="center">A local screen recorder and clip library for Windows and Linux.</p>
+<p align="center">A local screen recorder and clip library for Windows, Linux and macOS.</p>
 
 <p align="center">
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-GPLv3-30A46C?style=flat-square" alt="License: GPLv3"></a>
@@ -13,15 +13,16 @@
 
 ![The clipp-rs library with Forza Horizon 2 clips and Veloren screenshots](.github/assets/library.png)
 
-Press **F8** to save recent footage, **Alt+F7** to record a session or **F7**
+Press **F8** to save recent footage, **Alt+F7** (**Option+F7** on Mac) to record a session or **F7**
 to take a screenshot. Browse by game and hover over clips to preview them.
-Closing the dashboard keeps the recorder running. Your library stays on your PC.
+Closing the dashboard keeps the recorder running. Your library stays on your computer.
 
 ## Get started
 
 Windows 11 or Windows 10 22H2 (experimental), x64. See [Releases](https://github.com/ohne-b/clipp-rs/releases)
 and the [installation guide](docs/installation.md).
 The [Linux preview](docs/linux.md) supports Wayland and X11 on x86-64.
+The [Mac preview](docs/macos.md) runs on macOS 15+ on Apple silicon and Intel.
 
 [Documentation](docs/README.md) covers recording, shortcuts, playback and backups.
 
