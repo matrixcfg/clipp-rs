@@ -160,7 +160,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-26
             arch: arm64
           - runner: macos-15-intel
             arch: x86_64
@@ -181,19 +181,51 @@ jobs:
           test "$(uname -m)" = "${{ matrix.arch }}"
           xcrun --show-sdk-version
           rustc -vV
+      # Only branch dispatches reuse build products. Build each release
+      # from a clean checkout of the exact main revision.
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        with:
+          path: |
+            ~/.cargo/registry
+            target/debug
+          key: mac-${{ matrix.runner }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-tests
       - name: Check native recorder interfaces against the installed SDK
         run: |
           xcrun clang -fobjc-arc -fblocks -fsyntax-only -Werror=unguarded-availability-new \
-            apps/engine/src/capture/{macos,games}/*.m apps/engine/src/tray/macos/*.m
+            apps/engine/src/capture/{macos,games}/*.m apps/engine/src/tray/macos/*.m \
+            apps/dashboard/src/platform/macos/*.m
       - name: Verify the native FFmpeg tools and required codecs
+        id: media
         run: bash scripts/fetch-media-macos.sh
-      - name: Test native capture, private IPC, game detection and updates
+      - name: Test AVFoundation playback with synthetic media
+        run: bash scripts/test-macos-playback.sh
+      - name: Check native capture, private IPC, game detection and updates
+        if: "!cancelled() && steps.media.outcome == 'success'"
         run: |
           cargo test --locked -p clipp-protocol -p clipp-engine
-          cargo clippy --locked -p clipp-protocol -p clipp-engine --all-targets -- -D warnings
+          cargo test --locked -p clipp-dashboard
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Build, sign and verify the native application and disk image
+        if: github.event_name != 'pull_request'
+        run: bash scripts/package-macos.sh
+      - name: Check independent launch, recovery, editing and update rollback
+        if: github.event_name != 'pull_request'
+        run: |
+          python3 scripts/qa/macos.py
+          images=(dist/macos/*.dmg)
+          test "${#images[@]}" = 1
+          CLIPP_TEST_MACOS_DMG="${images[0]}" cargo test --locked -p clipp-engine install_packaged_disk_image -- --ignored
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.repository == 'ohne-b/clipp-rs' && github.event_name != 'pull_request'
+        with:
+          name: macos-${{ matrix.arch }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/macos/*.dmg
+          if-no-files-found: error
+          compression-level: 0
 
   desktop:
-    needs: [windows, linux]
+    needs: [windows, linux, macos]
     if: github.repository == 'ohne-b/clipp-rs' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -211,8 +243,16 @@ jobs:
         with:
           name: linux-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/linux
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: macos-arm64-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/macos
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: macos-x86_64-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/macos
       - name: Bind all packages to the same validation attempt
-        run: node scripts/release.mjs combine target/validated target/linux "${{ github.sha }}"
+        run: node scripts/release.mjs combine target/validated target/linux "${{ github.sha }}" target/macos
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: desktop-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
