@@ -136,6 +136,9 @@ pub enum Command {
     Quit,
     #[cfg(target_os = "linux")]
     ForgetDisplay,
+    /// Only sent from the source picker. Connecting and listing never prompt.
+    #[cfg(target_os = "macos")]
+    RequestCaptureAccess,
     #[cfg(unix)]
     SetStartAtLogin {
         enabled: bool,

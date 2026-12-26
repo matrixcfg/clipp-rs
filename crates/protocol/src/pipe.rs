@@ -32,6 +32,8 @@ pub fn scope() -> Result<String> {
 }
 fn deadline(cmd: &Command) -> Duration {
     match cmd {
+        #[cfg(target_os = "macos")]
+        Command::RequestCaptureAccess => Duration::from_secs(60),
         Command::Configure { .. } | Command::StartSession | Command::StopSession => {
             Duration::from_secs(60)
         }
