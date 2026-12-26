@@ -156,11 +156,17 @@ impl CaptureState {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 async fn connect() -> Result<tokio::net::UnixStream> {
-    let base = clipp_protocol::runtime_dir()?;
-    let root = base.parent().unwrap();
-    for dir in [root.to_owned(), root.join("app/com.discordapp.Discord")] {
+    #[cfg(target_os = "linux")]
+    let directories = {
+        let base = clipp_protocol::runtime_dir()?;
+        let root = base.parent().unwrap();
+        [root.to_owned(), root.join("app/com.discordapp.Discord")]
+    };
+    #[cfg(target_os = "macos")]
+    let directories = [std::env::temp_dir(), "/tmp".into()];
+    for dir in directories {
         for index in 0..10 {
             if let Ok(stream) =
                 tokio::net::UnixStream::connect(dir.join(format!("discord-ipc-{index}"))).await

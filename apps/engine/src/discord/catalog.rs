@@ -88,7 +88,9 @@ fn entries(bytes: &[u8]) -> Result<Vec<Entry>> {
                 && sku.id.len() <= 128
         });
         entry.executables.retain(|exe| {
-            (exe.os == "win32" || (cfg!(target_os = "linux") && exe.os == "linux"))
+            ((cfg!(target_os = "macos") && exe.os == "darwin")
+                || (cfg!(target_os = "linux") && exe.os == "linux")
+                || (!cfg!(target_os = "macos") && exe.os == "win32"))
                 && !exe.is_launcher
                 && exe.name.len() <= 512
         });
@@ -256,7 +258,9 @@ mod tests {
                 {"distributor":"epic","id":"9773AA1AA54F4F7B80E44BEF04986CEA"}],
             "executables":[{"os":"win32","name":"Binaries/Win64/RocketLeague.exe"},
                 {"os":"win32","name":"start.exe","is_launcher":true},
-                {"os":"darwin","name":"other.exe"}]
+                {"os":"darwin","name":"RocketLeague.app/Contents/MacOS/RocketLeague"},
+                {"os":"darwin","name":"start.exe","is_launcher":true},
+                {"os":"unsupported","name":"other.exe"}]
         })
     }
 
@@ -276,7 +280,16 @@ mod tests {
         let game = catalog.lookup(&steam).unwrap();
         assert_eq!(game.name, "Rocket League");
         assert_eq!(Some(game), catalog.lookup(&epic));
-        assert_eq!(Some(game), catalog.lookup(&key(None, "rocketleague.exe")));
+        let executable = if cfg!(target_os = "macos") {
+            "rocketleague"
+        } else {
+            "rocketleague.exe"
+        };
+        assert_eq!(Some(game), catalog.lookup(&key(None, executable)));
+        assert_eq!(
+            catalog.lookup(&key(None, "rocketleague.exe")).is_some(),
+            !cfg!(target_os = "macos")
+        );
         assert!(
             game.image
                 .as_ref()
