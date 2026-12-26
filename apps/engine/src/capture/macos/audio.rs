@@ -15,7 +15,7 @@ use std::{
         atomic::{AtomicI64, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 unsafe extern "C" {
@@ -118,7 +118,7 @@ fn send_packet(out: &mut impl Write, pending: &mut VecDeque<u8>, bytes: &[u8]) -
         }
         pending.drain(..count);
     }
-    let written = if pending.is_empty() {
+    let written = if pending.is_empty() && !bytes.is_empty() {
         send(out, bytes)?
     } else {
         0
@@ -237,12 +237,17 @@ pub(super) fn configure(
                 )?;
                 offset += count as i64;
             }
-            // Restore the bounded blocking write for a normal encoder drain.
-            if !pending.is_empty() && input.clock.end.load(Ordering::Acquire) != 0 {
-                writer.set_nonblocking(false)?;
-                let (front, back) = pending.as_slices();
-                writer.write_all(front)?;
-                writer.write_all(back)?;
+            // Bound the entire drain. A succession of partial writes would
+            // otherwise reset a socket timeout each time a few bytes fit.
+            if input.clock.end.load(Ordering::Acquire) != 0 {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !pending.is_empty() {
+                    ensure!(Instant::now() < deadline, "FFmpeg did not drain audio");
+                    send_packet(&mut writer, &mut pending, &[])?;
+                    if !pending.is_empty() {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
             }
             Ok(())
         })
@@ -281,10 +286,14 @@ mod tests {
         send_packet(&mut sink, &mut pending, b"abcd")?;
         send_packet(&mut sink, &mut pending, b"efgh")?;
         assert_eq!(sink.data, b"abc");
-        sink.space = 9;
+        sink.space = 2;
+        send_packet(&mut sink, &mut pending, &[])?;
+        assert_eq!(sink.data, b"abcde");
+        sink.space = 7;
         send_packet(&mut sink, &mut pending, b"ijkl")?;
         assert_eq!(sink.data, b"abcdefghijkl");
         assert!(pending.is_empty());
+        send_packet(&mut sink, &mut pending, &[])?;
         let second = vec![0; RATE as usize * size_of::<[f32; 2]>()];
         send_packet(&mut sink, &mut pending, &second)?;
         send_packet(&mut sink, &mut pending, &second)?;

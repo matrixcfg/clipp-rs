@@ -141,6 +141,7 @@ int64_t clipp_audio_clock(void) {
 @property(nonatomic, strong) CLPCM *pcm;
 @property(nonatomic, copy) NSSet<NSNumber *> *pids;
 @property(atomic) float gain;
+@property(atomic) BOOL started;
 - (void)start:(SCContentFilter *)filter;
 - (void)stop;
 @end
@@ -164,10 +165,18 @@ int64_t clipp_audio_clock(void) {
         _pcm.failure = failure.localizedDescription ?: @"Could not attach application audio";
         return;
     }
-    CLPCM *pcm = _pcm;
+    __weak CLAppStream *weakSelf = self;
     [_stream startCaptureWithCompletionHandler:^(NSError *reason) {
-        if (reason) pcm.failure = reason.localizedDescription;
+        CLAppStream *tap = weakSelf;
+        if (reason) tap.pcm.failure = reason.localizedDescription;
+        else tap.started = YES;
     }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), queue, ^{
+        CLAppStream *tap = weakSelf;
+        if (tap && !tap.started && !tap.pcm.failure) {
+            tap.pcm.failure = @"The selected audio stream did not start";
+        }
+    });
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
@@ -225,7 +234,8 @@ static AVCaptureDevice *microphone(NSString *name, char *error) {
     NSString *_game;
     dispatch_queue_t _discovery;
     dispatch_source_t _timer;
-    BOOL _allAudio, _pending, _held;
+    BOOL _allAudio, _held;
+    int64_t _pendingSince;
     uint16_t _talkKey;
 }
 
@@ -286,6 +296,10 @@ static AVCaptureDevice *microphone(NSString *name, char *error) {
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample
         ofType:(SCStreamOutputType)type {
     if (type == SCStreamOutputTypeMicrophone) {
+        if (!_device.connected) {
+            _mic.failure = @"The selected microphone disconnected";
+            return;
+        }
         // The first packet after key-down can contain speech from before
         // the press. Admit only complete packets between two held samples.
         BOOL down = !_talkKey || clipp_record_talk_pressed(_talkKey);
@@ -347,15 +361,20 @@ static AVCaptureDevice *microphone(NSString *name, char *error) {
     }
     // Even when a new snapshot is in flight, remove any old game that
     // is no longer in the selected mix before waiting for that snapshot.
-    if (_pending) return;
-    _pending = YES;
+    if (_pendingSince) {
+        if (clipp_audio_clock() - _pendingSince >= 5 * Rate) {
+            self.streamError = @"ScreenCaptureKit did not return the selected audio sources";
+        }
+        return;
+    }
+    _pendingSince = clipp_audio_clock();
     __weak CLCaptureAudio *weakSelf = self;
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:NO
         completionHandler:^(SCShareableContent *content, NSError *reason) {
             CLCaptureAudio *owner = weakSelf;
             if (!owner) return;
             dispatch_async(owner->_discovery, ^{
-                owner->_pending = NO;
+                owner->_pendingSince = 0;
                 if (owner.stopped) return;
                 if (!content.displays.count) {
                     owner.streamError = reason.localizedDescription ?: @"Cannot open shared audio";
