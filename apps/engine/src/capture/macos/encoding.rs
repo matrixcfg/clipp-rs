@@ -16,9 +16,12 @@ pub(in crate::capture) fn candidates(s: &Settings) -> Vec<&str> {
 }
 
 fn compressed_input(cmd: &mut Command, format: VideoFormat, fps: u32) {
+    // Annex B has no timestamps. FFmpeg schedules the demuxers before the
+    // output bitstream filter runs. Give it a live video clock here or it
+    // will stop reading PCM while it waits for a video DTS until EOF.
     cmd.args([
-        "-fflags",
-        "+genpts",
+        "-use_wallclock_as_timestamps",
+        "1",
         "-probesize",
         "32",
         "-fpsprobesize",
