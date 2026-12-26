@@ -11,6 +11,8 @@ mod manifest;
 mod network;
 #[cfg(all(test, windows))]
 mod tests;
+#[cfg(unix)]
+mod unix;
 
 use crate::runtime::Event;
 use anyhow::{Context, Result, bail, ensure};
@@ -132,7 +134,7 @@ async fn stage(
         .tempdir_in(cache)?;
     #[cfg(windows)]
     let path = dir.path().join("setup.exe");
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let path = dir.path().join("package");
     let mut file = File::create_new(&path)?;
     network::write_setup(

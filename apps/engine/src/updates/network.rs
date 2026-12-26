@@ -1,6 +1,6 @@
 #[cfg(windows)]
 const FEED: &str = "latest.json";
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const FEED: &str = "latest-v2.json";
 use super::manifest::{self, MANIFEST_LIMIT, RELEASES, asset, version};
 use anyhow::{Context, Result, ensure};
