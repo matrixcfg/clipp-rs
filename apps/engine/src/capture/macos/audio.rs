@@ -1,7 +1,10 @@
 //! Clock microphone and application tracks from the same host time. Fill
 //! silent periods explicitly so a quiet app cannot stall the FFmpeg muxer.
 use super::{Encoder, Input};
-use crate::capture::unix::audio::{self, Track};
+use crate::capture::unix::{
+    EncoderFailure,
+    audio::{self, Track},
+};
 use anyhow::{Result, ensure};
 use clipp_protocol::{Choice, Settings};
 use std::{
@@ -125,11 +128,23 @@ fn send_packet(out: &mut impl Write, pending: &mut VecDeque<u8>, bytes: &[u8]) -
     };
     let remaining = &bytes[written..];
     const LIMIT: usize = 2 * RATE as usize * size_of::<[f32; 2]>();
-    ensure!(
-        pending.len() + remaining.len() <= LIMIT,
-        "FFmpeg stopped accepting audio"
-    );
+    if pending.len() + remaining.len() > LIMIT {
+        return Err(anyhow::anyhow!("FFmpeg stopped accepting audio").context(EncoderFailure));
+    }
     pending.extend(remaining);
+    Ok(())
+}
+
+// Bound the entire drain. A succession of partial writes would otherwise
+// reset a socket timeout each time a few bytes fit.
+fn drain(out: &mut impl Write, pending: &mut VecDeque<u8>, deadline: Instant) -> Result<()> {
+    while !pending.is_empty() {
+        ensure!(Instant::now() < deadline, "FFmpeg did not drain audio");
+        send_packet(out, pending, &[])?;
+        if !pending.is_empty() {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
     Ok(())
 }
 
@@ -237,17 +252,12 @@ pub(super) fn configure(
                 )?;
                 offset += count as i64;
             }
-            // Bound the entire drain. A succession of partial writes would
-            // otherwise reset a socket timeout each time a few bytes fit.
             if input.clock.end.load(Ordering::Acquire) != 0 {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while !pending.is_empty() {
-                    ensure!(Instant::now() < deadline, "FFmpeg did not drain audio");
-                    send_packet(&mut writer, &mut pending, &[])?;
-                    if !pending.is_empty() {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                }
+                drain(
+                    &mut writer,
+                    &mut pending,
+                    Instant::now() + Duration::from_secs(2),
+                )?;
             }
             Ok(())
         })
@@ -297,7 +307,17 @@ mod tests {
         let second = vec![0; RATE as usize * size_of::<[f32; 2]>()];
         send_packet(&mut sink, &mut pending, &second)?;
         send_packet(&mut sink, &mut pending, &second)?;
-        assert!(send_packet(&mut sink, &mut pending, &[0]).is_err());
+        let error = send_packet(&mut sink, &mut pending, &[0]).unwrap_err();
+        assert!(error.is::<EncoderFailure>());
+        assert!(drain(&mut sink, &mut pending, Instant::now()).is_err());
+        assert_eq!(pending.len(), 2 * second.len());
+        sink.space = pending.len();
+        drain(
+            &mut sink,
+            &mut pending,
+            Instant::now() + Duration::from_secs(1),
+        )?;
+        assert!(pending.is_empty());
         Ok(())
     }
 

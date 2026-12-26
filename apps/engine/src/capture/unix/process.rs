@@ -176,10 +176,18 @@ impl Encoder {
         #[cfg(target_os = "macos")]
         self.input.finish_audio();
         let _ = self.stop.send(());
+        // A successful muxer exit alone does not guarantee delivery of the
+        // final samples. Let the bounded Mac audio queues flush before EOF.
+        #[cfg(target_os = "macos")]
+        let drained = self.audio.iter_mut().try_for_each(audio::Track::finish);
         self.audio.clear();
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
             if let Some(status) = self.child.try_wait()? {
+                #[cfg(target_os = "macos")]
+                if let Err(error) = drained {
+                    bail!("Audio drain failed: {error:#}. {}", self.message());
+                }
                 ensure!(status.success(), "FFmpeg stopped. {}", self.message());
                 return Ok(());
             }

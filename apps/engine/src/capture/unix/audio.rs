@@ -77,14 +77,21 @@ impl Track {
             _ => Some(anyhow::anyhow!("Audio input worker stopped")),
         }
     }
+
+    pub(super) fn finish(&mut self) -> Result<()> {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("Audio input worker stopped"))??;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Track {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        let _ = self.finish();
     }
 }
 
