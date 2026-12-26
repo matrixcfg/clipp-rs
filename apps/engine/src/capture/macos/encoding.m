@@ -86,6 +86,8 @@ static int raw_planes(CVPixelBufferRef image, size_t width, size_t height,
     CVPixelBufferRef _converted;
     int32_t _width, _height, _fps;
     int64_t _index;
+    CMTime _origin;
+    id _repeat;
     BOOL _hdr, _hevc, _flush;
 }
 
@@ -186,6 +188,8 @@ static int raw_planes(CVPixelBufferRef image, size_t width, size_t height,
 }
 
 - (int)writeFrame:(CVPixelBufferRef)image to:(int)fd error:(char *)error {
+    if (_session && !_index) _origin = CMClockGetTime(CMClockGetHostTimeClock());
+    if (_repeat) image = (__bridge CVPixelBufferRef)_repeat;
     if (CVPixelBufferGetWidth(image) != (size_t)_width ||
         CVPixelBufferGetHeight(image) != (size_t)_height) {
         return clipp_failure(error, @"Capture dimensions changed");
@@ -212,7 +216,14 @@ static int raw_planes(CVPixelBufferRef image, size_t width, size_t height,
                                  kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)) {
         return clipp_failure(error, @"ScreenCaptureKit returned an unexpected pixel format");
     }
-    return _session ? [self encode:image to:fd error:error] :
-                      raw_planes(image, _width, _height, _hdr, fd, error);
+    if (!_session) return raw_planes(image, _width, _height, _hdr, fd, error);
+    int status = [self encode:image to:fd error:error];
+    // During a temporary encoder or muxer stall, fill the missed slots with
+    // the preceding frame. A newly captured scene must not be backdated into
+    // an earlier replay. Retain no extra surface at normal cadence.
+    CMTime elapsed = CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), _origin);
+    int64_t due = CMTimeConvertScale(elapsed, _fps, kCMTimeRoundingMethod_RoundTowardZero).value;
+    _repeat = due > _index ? (__bridge id)image : nil;
+    return status;
 }
 @end
