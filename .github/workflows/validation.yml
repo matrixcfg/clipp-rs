@@ -183,7 +183,8 @@ jobs:
           rustc -vV
       # Only branch dispatches reuse build products. Build each release
       # from a clean checkout of the exact main revision.
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        id: rust-cache
         if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
         with:
           path: |
@@ -211,6 +212,17 @@ jobs:
         run: |
           cargo test --locked -p clipp-dashboard
           cargo clippy --locked --workspace --all-targets -- -D warnings
+      # Retain compiled dependencies even when a native assertion fails.
+      # Never restore branch builds on main or in a pull request.
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: >-
+          (!cancelled()) && steps.rust-cache.outcome == 'success' &&
+          steps.rust-cache.outputs.cache-hit != 'true' && steps.media.outcome == 'success'
+        with:
+          path: |
+            ~/.cargo/registry
+            target/debug
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
       - name: Build, sign and verify the native application and disk image
         if: github.event_name != 'pull_request'
         run: bash scripts/package-macos.sh
