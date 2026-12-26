@@ -21,6 +21,7 @@ struct Layout {
     height: u32,
     fps: u32,
     duration: f64,
+    last_frame: f64,
     tracks: u32,
 }
 
@@ -33,7 +34,7 @@ fn inspect(
     let mut cmd = media_command(&media.join("ffprobe"));
     cmd.args([
         "-v", "error", "-of", "json", "-show_entries",
-        "format=duration:stream=codec_type,width,height,avg_frame_rate:stream_disposition=attached_pic",
+        "format=duration:stream=codec_type,width,height,avg_frame_rate,duration:stream_disposition=attached_pic",
     ]);
     let bytes = run_media(
         file_input(&mut cmd, path, "mov"),
@@ -72,17 +73,25 @@ fn layout(info: &serde_json::Value, bounds: (u32, u32)) -> Result<Layout> {
         .min(f64::from(bounds.1) / height)
         .min(1.);
     let max_fps = if bounds.0 <= 640 { 24 } else { 60 };
-    let fps = video["avg_frame_rate"]
+    let rate = video["avg_frame_rate"]
         .as_str()
         .and_then(|v| v.split_once('/'))
         .and_then(|(n, d)| Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?))
         .filter(|v| v.is_finite() && *v > 0.)
-        .map_or(max_fps, |v| (v.ceil() as u32).clamp(1, max_fps));
+        .unwrap_or(f64::from(max_fps));
+    let video_end = video["duration"]
+        .as_str()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.)
+        .unwrap_or(duration);
     Ok(Layout {
         width: (width * scale).round().max(1.) as u32,
         height: (height * scale).round().max(1.) as u32,
-        fps,
+        fps: (rate.ceil() as u32).clamp(1, max_fps),
         duration,
+        // Audio can outlast the video. Start just before the last picture
+        // so an accurate FFmpeg seek cannot discard it on timestamp rounding.
+        last_frame: (video_end - rate.recip() - 0.001).max(0.),
         tracks: streams
             .iter()
             .filter(|s| s["codec_type"] == "audio")
@@ -115,7 +124,7 @@ fn decode(
         "-threads",
         "2",
         "-ss",
-        &format!("{seconds:.6}"),
+        &format!("{:.6}", seconds.min(layout.last_frame)),
     ]);
     let Layout {
         width, height, fps, ..
@@ -137,9 +146,11 @@ fn decode(
                     Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
                     result => result?,
                 }
-                // Skip presentation of late frames when playback is faster
-                // than the UI refresh cadence. Never queue a movie in RAM.
-                if index < requested.load(Ordering::Relaxed) {
+                // Skip late frames, but still present progress if the decoder
+                // stays behind the clock (e.g. high-resolution AV1 at 2x).
+                if index < requested.load(Ordering::Relaxed)
+                    && !index.is_multiple_of((fps / 8).max(1).into())
+                {
                     continue;
                 }
                 if tx.send(Update::Frame(index, pixels)).is_err() {
@@ -348,6 +359,9 @@ mod tests {
         decoder.seek(1.5)?;
         let sought = wait(|| decoder.frame(1.5))?;
         assert!(sought.as_bytes()[1] > 170);
+        decoder.seek(duration - 0.000_001)?;
+        let last = wait(|| decoder.frame(duration))?;
+        assert!(last.as_bytes()[1] > 170);
         Ok(())
     }
 }
