@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { checkBuildRecord, compareVersions, notesFor, packageVersion, prepare, publicationFlags, repo, resourceFor,
+import { checkBuildRecord, compareVersions, macBuildVersion, notesFor, packageVersion, prepare, publicationFlags, repo, resourceFor,
   validatePublication, validateRun, verifyAssets, workspaceVersion } from '../release.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -22,9 +22,10 @@ const pwsh = join(process.env.SystemRoot ?? '', 'System32/WindowsPowerShell/v1.0
 delete process.env.PSModulePath;
 const ps = (script, ...args) => ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', join(root, 'scripts', script), ...args];
 
-test('Windows revisions increase in the same order as supported release tags', () => {
+test('Windows revisions and Mac bundle builds increase in the same order as supported release tags', () => {
   const versions = ['0.1.0-alpha.0', '0.1.0-alpha.19999', '0.1.0-beta.0', '0.1.0-beta.19999', '0.1.0-rc.0', '0.1.0-rc.19999', '0.1.0', '0.1.1-alpha.0'];
   assert.deepEqual(versions.slice(0, -1).map(v => packageVersion(v).split('.').pop()), ['0', '19999', '20000', '39999', '40000', '59999', '65535']);
+  assert.deepEqual(versions.map(macBuildVersion), ['0.1.0', '0.1.19999', '0.1.20000', '0.1.39999', '0.1.40000', '0.1.59999', '0.1.65535', '0.1.65536']);
   for (const [i, version] of versions.entries()) {
     if (i) assert.ok(compareVersions(version, versions[i - 1]) > 0);
     const preview = version.includes('-');

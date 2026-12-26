@@ -9,6 +9,7 @@ case $(uname -m) in
     *) echo "Unsupported macOS architecture" >&2; exit 1 ;;
 esac
 version=$(node scripts/release.mjs version)
+build=$(node scripts/release.mjs mac-build-version "$version")
 output=${1:-dist/macos}
 identity=${CLIPP_MACOS_SIGN_IDENTITY:--}
 profile=${CLIPP_MACOS_NOTARY_PROFILE:-}
@@ -35,7 +36,7 @@ install -m644 packaging/macos/Info.plist "$plist"
 id=$(plutil -extract CFBundleIdentifier raw -o - "$plist")
 install -m644 "packaging/macos/$id.plist" "$agents/"
 plutil -insert CFBundleShortVersionString -string "${version%%-*}" "$plist"
-plutil -insert CFBundleVersion -string "${version%%-*}" "$plist"
+plutil -insert CFBundleVersion -string "$build" "$plist"
 plutil -insert ClippVersion -string "$version" "$plist"
 for key in NSMicrophoneUsageDescription NSAudioCaptureUsageDescription NSScreenCaptureUsageDescription; do
     usage=$(plutil -extract "$key" raw -o - packaging/macos/engine.plist)

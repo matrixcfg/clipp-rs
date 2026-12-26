@@ -24,6 +24,13 @@ export function packageVersion(version) {
   return [...match.slice(1, 4), revision].join('.');
 }
 
+// macOS compares at most three numeric components. Preserve the patch and
+// the prerelease ordering in CFBundleVersion's last component.
+export function macBuildVersion(version) {
+  const [major, minor, patch, revision] = packageVersion(version).split('.').map(Number);
+  return [major, minor, patch * 65536 + revision].join('.');
+}
+
 export function compareVersions(left, right) {
   const a = packageVersion(left).split('.').map(Number);
   const b = packageVersion(right).split('.').map(Number);
@@ -505,6 +512,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const [a, b, c] = args;
     switch (command) {
       case 'package-version': console.log(packageVersion(a)); break;
+      case 'mac-build-version': console.log(macBuildVersion(a)); break;
       case 'public-key': console.log(publicKey()); break;
       case 'version': console.log(workspaceVersion()); break;
       case 'bump': prepare(a); break;
