@@ -25,3 +25,4 @@ void clipp_player_rate(void *player, float rate);
 void clipp_player_muted(void *player, bool muted);
 void clipp_player_volume(void *player, uint8_t volume);
 bool clipp_player_audio(void *player, uint32_t track);
+void clipp_player_use_audio(void *player, double duration, uint32_t tracks);

@@ -10,9 +10,33 @@
 @property (atomic) NSUInteger completed;
 @property (atomic) BOOL ended;
 @property (atomic) BOOL failed;
+@property (nonatomic, assign) CMTimebaseRef clock;
+@property (nonatomic) double duration;
 @end
 
 @implementation ClipPlayer
+- (void)dealloc {
+    if (_clock) CFRelease(_clock);
+}
+
+- (void)observe:(AVPlayerItem *)item {
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserver:self selector:@selector(finished:)
+                name:AVPlayerItemDidPlayToEndTimeNotification object:item];
+    [center addObserver:self selector:@selector(playbackFailed:)
+                name:AVPlayerItemFailedToPlayToEndTimeNotification object:item];
+}
+
+- (void)disconnect {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    [self.player pause];
+    [self.player.currentItem cancelPendingSeeks];
+    if (self.output) [self.player.currentItem removeOutput:self.output];
+    [self.player replaceCurrentItemWithPlayerItem:nil];
+    self.output = nil;
+    self.audio = nil;
+}
+
 - (void)finished:(NSNotification *)notice {
     if (self.seekID == self.completed) self.ended = YES;
 }
@@ -59,11 +83,7 @@ void *clipp_player_open(const char *file, bool muted, uint8_t volume) {
         clip.player.volume = volume / 100.f;
         clip.player.actionAtItemEnd = AVPlayerActionAtItemEndPause;
         clip.player.appliesMediaSelectionCriteriaAutomatically = NO;
-        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
-        [center addObserver:clip selector:@selector(finished:)
-                    name:AVPlayerItemDidPlayToEndTimeNotification object:item];
-        [center addObserver:clip selector:@selector(playbackFailed:)
-                    name:AVPlayerItemFailedToPlayToEndTimeNotification object:item];
+        [clip observe:item];
         return (__bridge_retained void *)clip;
     }
 }
@@ -71,19 +91,79 @@ void *clipp_player_open(const char *file, bool muted, uint8_t volume) {
 void clipp_player_close(void *handle) {
     @autoreleasepool {
         ClipPlayer *clip = (__bridge_transfer ClipPlayer *)handle;
-        [NSNotificationCenter.defaultCenter removeObserver:clip];
-        [clip.player pause];
-        [clip.player.currentItem cancelPendingSeeks];
-        [clip.player.currentItem removeOutput:clip.output];
-        [clip.player replaceCurrentItemWithPlayerItem:nil];
+        [clip disconnect];
     }
+}
+
+// An Intel Mac, for example, can decode the AAC in an AV1 clip even if
+// AVPlayer rejects the combined file. Keep its audio tracks and clock, with
+// FFmpeg supplying just the unsupported video. Never transcode a whole session.
+void clipp_player_use_audio(void *handle, double duration, uint32_t tracks) {
+    ClipPlayer *clip = (__bridge ClipPlayer *)handle;
+    AVAsset *asset = clip.player.currentItem.asset;
+    BOOL muted = clip.player.muted;
+    float volume = clip.player.volume;
+    [clip disconnect];
+    clip.player = [AVPlayer new];
+    clip.player.muted = muted;
+    clip.player.volume = volume;
+    clip.player.appliesMediaSelectionCriteriaAutomatically = NO;
+    clip.failed = NO;
+    clip.ended = NO;
+    clip.completed = ++clip.seekID;
+    clip.duration = duration;
+    if (!tracks) {
+        CMTimebaseRef clock = NULL;
+        if (CMTimebaseCreateWithSourceClock(kCFAllocatorDefault, CMClockGetHostTimeClock(),
+                                            &clock) != noErr) {
+            clip.failed = YES;
+            return;
+        }
+        clip.clock = clock;
+        CMTimebaseSetTime(clock, kCMTimeZero);
+        return;
+    }
+    __weak ClipPlayer *weak = clip;
+    [asset loadTracksWithMediaType:AVMediaTypeAudio
+        completionHandler:^(NSArray<AVAssetTrack *> *audio, NSError *error) {
+        AVMutableComposition *mix = [AVMutableComposition composition];
+        BOOL valid = !error && audio.count == tracks;
+        for (AVAssetTrack *source in audio) {
+            AVMutableCompositionTrack *out = [mix addMutableTrackWithMediaType:AVMediaTypeAudio
+                                                  preferredTrackID:kCMPersistentTrackID_Invalid];
+            CMTimeRange range = source.timeRange;
+            if (![out insertTimeRange:range ofTrack:source atTime:range.start error:nil]) {
+                valid = NO;
+                break;
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ClipPlayer *clip = weak;
+            if (!clip) return;
+            if (!valid) {
+                clip.failed = YES;
+                return;
+            }
+            AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:mix];
+            [clip observe:item];
+            [clip.player replaceCurrentItemWithPlayerItem:item];
+        });
+    }];
 }
 
 int clipp_player_time(void *handle, PlayerTime *time) {
     @autoreleasepool {
         ClipPlayer *clip = (__bridge ClipPlayer *)handle;
+        if (clip.failed) return -1;
+        if (clip.clock) {
+            double position = CMTimeGetSeconds(CMTimebaseGetTime(clip.clock));
+            *time = (PlayerTime){fmin(position, clip.duration), clip.duration, 0,
+                                false, position >= clip.duration};
+            return 1;
+        }
         AVPlayerItem *item = clip.player.currentItem;
-        if (clip.failed || item.status == AVPlayerItemStatusFailed ||
+        if (!item) return 0;
+        if (item.status == AVPlayerItemStatusFailed ||
             clip.player.status == AVPlayerStatusFailed) return -1;
         if (item.status != AVPlayerItemStatusReadyToPlay) return 0;
         if (!clip.audio) {
@@ -94,7 +174,7 @@ int clipp_player_time(void *handle, PlayerTime *time) {
                 if ([type isEqualToString:AVMediaTypeAudio]) [audio addObject:track];
                 if ([type isEqualToString:AVMediaTypeVideo] && track.enabled) video = YES;
             }
-            if (!video) return -1;
+            if (!video && clip.output) return -1;
             clip.audio = audio;
             if (audio.count > 1) [clip selectTrack:0];
         }
@@ -136,6 +216,10 @@ int clipp_player_frame(void *handle, void *context, uint32_t width, uint32_t hei
 
 void clipp_player_seek(void *handle, double seconds) {
     ClipPlayer *clip = (__bridge ClipPlayer *)handle;
+    if (clip.clock) {
+        CMTimebaseSetTime(clip.clock, CMTimeMakeWithSeconds(seconds, 1000000));
+        return;
+    }
     NSUInteger seek = clip.seekID + 1;
     clip.seekID = seek;
     clip.ended = NO;
@@ -143,13 +227,16 @@ void clipp_player_seek(void *handle, double seconds) {
     [clip.player seekToTime:CMTimeMakeWithSeconds(seconds, 1000000)
             toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero
             completionHandler:^(BOOL finished) {
+        (void)finished;
         ClipPlayer *current = weak;
         if (current.seekID == seek) current.completed = seek;
     }];
 }
 
 void clipp_player_rate(void *handle, float rate) {
-    ((__bridge ClipPlayer *)handle).player.rate = rate;
+    ClipPlayer *clip = (__bridge ClipPlayer *)handle;
+    if (clip.clock) CMTimebaseSetRate(clip.clock, rate);
+    else clip.player.rate = rate;
 }
 
 void clipp_player_muted(void *handle, bool muted) {

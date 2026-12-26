@@ -1,0 +1,353 @@
+//! Decode only the video when AVFoundation has no decoder for the clip.
+//! Keep at most one frame in the queue. Closing or seeking cancels both the
+//! probe and the reader, even if the child is blocked writing a large frame.
+use super::Pixels;
+use anyhow::{Context, Result, bail, ensure};
+use clipp_protocol::media::{file_input, media_command, media_dir, read_limited, run_media};
+use std::{
+    io::{ErrorKind, Read},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, Receiver, SyncSender, TryRecvError},
+    },
+    time::Duration,
+};
+
+#[derive(Clone, Copy)]
+struct Layout {
+    width: u32,
+    height: u32,
+    fps: u32,
+    duration: f64,
+    tracks: u32,
+}
+
+fn inspect(
+    media: &Path,
+    path: &Path,
+    bounds: (u32, u32),
+    stopped: impl Fn() -> bool,
+) -> Result<Layout> {
+    let mut cmd = media_command(&media.join("ffprobe"));
+    cmd.args([
+        "-v", "error", "-of", "json", "-show_entries",
+        "format=duration:stream=codec_type,width,height,avg_frame_rate:stream_disposition=attached_pic",
+    ]);
+    let bytes = run_media(
+        file_input(&mut cmd, path, "mov"),
+        "Read playback format",
+        Duration::from_secs(8),
+        stopped,
+        |out| read_limited(out, 64 * 1024),
+    )
+    .map_err(anyhow::Error::msg)?;
+    let info: serde_json::Value = serde_json::from_slice(&bytes)?;
+    layout(&info, bounds)
+}
+
+fn layout(info: &serde_json::Value, bounds: (u32, u32)) -> Result<Layout> {
+    let streams = info["streams"].as_array().context("Missing clip streams")?;
+    let video = streams
+        .iter()
+        .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1)
+        .context("No video track")?;
+    let duration = info["format"]["duration"]
+        .as_str()
+        .context("Missing clip duration")?
+        .parse::<f64>()?;
+    ensure!(
+        duration.is_finite() && duration > 0.,
+        "Invalid clip duration"
+    );
+    let dimension = |field: &str| {
+        video[field]
+            .as_f64()
+            .filter(|v| (1.0..=32768.).contains(v))
+            .context("Invalid source dimensions")
+    };
+    let (width, height) = (dimension("width")?, dimension("height")?);
+    let scale = (f64::from(bounds.0) / width)
+        .min(f64::from(bounds.1) / height)
+        .min(1.);
+    let max_fps = if bounds.0 <= 640 { 24 } else { 60 };
+    let fps = video["avg_frame_rate"]
+        .as_str()
+        .and_then(|v| v.split_once('/'))
+        .and_then(|(n, d)| Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?))
+        .filter(|v| v.is_finite() && *v > 0.)
+        .map_or(max_fps, |v| (v.ceil() as u32).clamp(1, max_fps));
+    Ok(Layout {
+        width: (width * scale).round().max(1.) as u32,
+        height: (height * scale).round().max(1.) as u32,
+        fps,
+        duration,
+        tracks: streams
+            .iter()
+            .filter(|s| s["codec_type"] == "audio")
+            .count() as u32,
+    })
+}
+
+enum Update {
+    Ready(Layout),
+    Frame(u64, Pixels),
+    Error(String),
+}
+
+fn decode(
+    media: &Path,
+    path: &Path,
+    layout: Layout,
+    seconds: f64,
+    tx: &SyncSender<Update>,
+    requested: &AtomicU64,
+    stopped: impl Fn() -> bool,
+) -> Result<()> {
+    let mut cmd = media_command(&media.join("ffmpeg"));
+    cmd.args([
+        "-nostdin",
+        "-v",
+        "error",
+        "-filter_threads",
+        "1",
+        "-threads",
+        "2",
+        "-ss",
+        &format!("{seconds:.6}"),
+    ]);
+    let Layout {
+        width, height, fps, ..
+    } = layout;
+    let filter = format!("fps={fps}:start_time=0:eof_action=pass,scale={width}:{height}");
+    file_input(&mut cmd, path, "mov").args([
+        "-map", "0:V:0", "-an", "-vf", &filter, "-threads", "1", "-pix_fmt", "rgba", "-f",
+        "rawvideo", "pipe:1",
+    ]);
+    run_media(
+        &mut cmd,
+        "Software playback",
+        Duration::from_secs(24 * 3600),
+        stopped,
+        |mut out| {
+            for index in 0.. {
+                let mut pixels = Pixels::new(width, height);
+                match out.read_exact(pixels.make_mut_bytes()) {
+                    Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+                    result => result?,
+                }
+                // Skip presentation of late frames when playback is faster
+                // than the UI refresh cadence. Never queue a movie in RAM.
+                if index < requested.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if tx.send(Update::Frame(index, pixels)).is_err() {
+                    break;
+                }
+            }
+            Ok(Vec::new())
+        },
+    )
+    .map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
+pub(super) struct Decoder {
+    path: PathBuf,
+    bounds: (u32, u32),
+    layout: Option<Layout>,
+    updates: Receiver<Update>,
+    stop: Arc<AtomicBool>,
+    start: f64,
+    requested: Arc<AtomicU64>,
+    next: u64,
+    received: bool,
+}
+
+impl Decoder {
+    pub fn start(path: &Path, bounds: (u32, u32)) -> Result<Self> {
+        Self::spawn(path.to_owned(), bounds, None, 0.)
+    }
+
+    fn spawn(
+        path: PathBuf,
+        bounds: (u32, u32),
+        layout: Option<Layout>,
+        seconds: f64,
+    ) -> Result<Self> {
+        let media = media_dir()?;
+        let (tx, updates) = mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = stop.clone();
+        let requested = Arc::new(AtomicU64::default());
+        let clock = requested.clone();
+        let source = path.clone();
+        std::thread::Builder::new()
+            .name("video-decoder".into())
+            .spawn(move || {
+                // A seek must not leave the previous decoder consuming resources.
+                static OWNER: Mutex<()> = Mutex::new(());
+                let _guard = OWNER.lock().unwrap_or_else(|e| e.into_inner());
+                let stopped = || cancelled.load(Ordering::Acquire);
+                let run = || -> Result<()> {
+                    if stopped() {
+                        return Ok(());
+                    }
+                    let format = match layout {
+                        Some(layout) => layout,
+                        None => {
+                            let info = inspect(&media, &source, bounds, stopped)?;
+                            if tx.send(Update::Ready(info)).is_err() {
+                                return Ok(());
+                            }
+                            info
+                        }
+                    };
+                    if stopped() {
+                        return Ok(());
+                    }
+                    decode(&media, &source, format, seconds, &tx, &clock, stopped)
+                };
+                if let Err(error) = run() {
+                    let _ = tx.send(Update::Error(error.to_string()));
+                }
+            })?;
+        Ok(Self {
+            path,
+            bounds,
+            layout,
+            updates,
+            stop,
+            start: seconds,
+            requested,
+            next: 0,
+            received: false,
+        })
+    }
+
+    pub fn preparing(&self) -> bool {
+        self.layout.is_none()
+    }
+
+    pub fn prepare(&mut self) -> Result<Option<(f64, u32)>> {
+        match self.updates.try_recv() {
+            Ok(Update::Ready(info)) => {
+                self.layout = Some(info);
+                Ok(Some((info.duration, info.tracks)))
+            }
+            Ok(Update::Error(error)) => bail!(error),
+            Err(TryRecvError::Empty) => Ok(None),
+            _ => bail!("Could not read the playback format"),
+        }
+    }
+
+    pub fn seek(&mut self, seconds: f64) -> Result<()> {
+        *self = Self::spawn(self.path.clone(), self.bounds, self.layout, seconds)?;
+        Ok(())
+    }
+
+    pub fn frame(&mut self, position: f64) -> Result<Option<Pixels>> {
+        let layout = self.layout.context("Video format is not ready")?;
+        let index = ((position - self.start) * f64::from(layout.fps)) as u64;
+        self.requested.store(index, Ordering::Relaxed);
+        let mut newest = None;
+        // Never block the UI waiting for the next presentation time.
+        while !self.received || self.next <= index {
+            match self.updates.try_recv() {
+                Ok(Update::Frame(index, pixels)) => {
+                    newest = Some(pixels);
+                    self.next = index + 1;
+                    self.received = true;
+                }
+                Ok(Update::Error(error)) => bail!(error),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) if self.received => break,
+                _ => bail!("No decoded video frames"),
+            }
+        }
+        Ok(newest)
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{process::Command, time::Instant};
+
+    #[test]
+    fn preview_caps_and_invalid_metadata() -> Result<()> {
+        let mut info = serde_json::json!({
+            "streams": [
+                {"codec_type":"video", "disposition":{"attached_pic":1}},
+                {"codec_type":"video", "width":3840, "height":2160, "avg_frame_rate":"120/1"},
+                {"codec_type":"audio"}, {"codec_type":"audio"}
+            ],
+            "format":{"duration":"30.125"}
+        });
+        let preview = layout(&info, (640, 480))?;
+        assert_eq!((preview.width, preview.height, preview.fps), (640, 360, 24));
+        let full = layout(&info, (1440, 900))?;
+        assert_eq!((full.width, full.height, full.fps), (1440, 810, 60));
+        assert_eq!((full.duration, full.tracks), (30.125, 2));
+        info["format"]["duration"] = "NaN".into();
+        assert!(layout(&info, (640, 480)).is_err());
+        Ok(())
+    }
+
+    fn wait<T>(mut step: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(value) = step()? {
+                return Ok(value);
+            }
+            ensure!(Instant::now() < deadline, "Timed out waiting for AV1");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn decodes_av1_and_replaces_a_blocked_reader_on_seek() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("game #2.mp4");
+        let ok = Command::new(media_dir()?.join("ffmpeg"))
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:s=160x90:r=24:d=3,drawbox=color=lime:t=fill:enable='gte(t,1)'",
+                "-c:v",
+                "libaom-av1",
+                "-usage",
+                "realtime",
+                "-cpu-used",
+                "8",
+                "-lag-in-frames",
+                "0",
+                "-threads",
+                "2",
+            ])
+            .arg(&path)
+            .status()?;
+        ensure!(ok.success(), "Create AV1 fixture");
+        let mut decoder = Decoder::start(&path, (640, 480))?;
+        let (duration, tracks) = wait(|| decoder.prepare())?;
+        assert!((duration - 3.).abs() < 0.05 && tracks == 0);
+        let first = wait(|| decoder.frame(0.))?;
+        assert!(first.as_bytes()[0] > 170);
+        assert!(decoder.frame(0.)?.is_none());
+        decoder.seek(1.5)?;
+        let sought = wait(|| decoder.frame(1.5))?;
+        assert!(sought.as_bytes()[1] > 170);
+        Ok(())
+    }
+}

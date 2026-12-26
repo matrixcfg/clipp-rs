@@ -1,13 +1,14 @@
 //! AVFoundation supplies playback timing and audio. Slint pulls only the
 //! latest frame and owns its RGBA buffer. Hover previews use their own timer.
+mod software;
 use crate::{Dashboard, platform::filmstrip::Info};
 use anyhow::{Context, Result, ensure};
 use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::{CString, c_char, c_void},
     os::unix::ffi::OsStrExt,
-    path::Path,
+    path::{Path, PathBuf},
     ptr::NonNull,
     rc::Rc,
     time::{Duration, Instant},
@@ -42,6 +43,7 @@ unsafe extern "C" {
     fn clipp_player_muted(player: *mut c_void, muted: bool);
     fn clipp_player_volume(player: *mut c_void, volume: u8);
     fn clipp_player_audio(player: *mut c_void, track: u32) -> bool;
+    fn clipp_player_use_audio(player: *mut c_void, duration: f64, tracks: u32);
 }
 
 type Pixels = SharedPixelBuffer<Rgba8Pixel>;
@@ -68,6 +70,9 @@ impl Drop for ContextRef {
 
 pub(crate) struct Player {
     handle: NonNull<c_void>,
+    path: PathBuf,
+    software: RefCell<Option<software::Decoder>>,
+    buffering: Cell<Option<Instant>>,
     context: Rc<ContextRef>,
     window: Option<slint::Weak<Dashboard>>,
     repaint: Timer,
@@ -100,7 +105,7 @@ impl Player {
         muted: bool,
         volume: u8,
     ) -> Result<Self> {
-        let path = CString::new(path.as_os_str().as_bytes())?;
+        let filename = CString::new(path.as_os_str().as_bytes())?;
         let runtime = match media {
             Some(runtime) => runtime,
             None => {
@@ -109,7 +114,7 @@ impl Player {
                 media.insert(PlaybackRuntime(Rc::new(ContextRef(context))))
             }
         };
-        let handle = NonNull::new(unsafe { clipp_player_open(path.as_ptr(), muted, volume) })
+        let handle = NonNull::new(unsafe { clipp_player_open(filename.as_ptr(), muted, volume) })
             .context("Could not open this clip in AVFoundation")?;
         let repaint = Timer::default();
         if let Some(ui) = ui {
@@ -122,6 +127,9 @@ impl Player {
         }
         Ok(Self {
             handle,
+            path: path.to_owned(),
+            software: RefCell::default(),
+            buffering: Cell::default(),
             context: runtime.0.clone(),
             window: ui.map(ComponentHandle::as_weak),
             repaint,
@@ -145,14 +153,41 @@ impl Player {
     }
 
     pub(in crate::platform) fn frame(&mut self) -> Result<Option<Image>> {
+        ensure!(
+            self.buffering
+                .get()
+                .is_none_or(|t| t.elapsed() < Duration::from_secs(12)),
+            "Timed out waiting for software video playback"
+        );
+        if let Some(decoder) = self.software.get_mut()
+            && decoder.preparing()
+        {
+            if let Some((duration, tracks)) = decoder.prepare()? {
+                unsafe { clipp_player_use_audio(self.handle.as_ptr(), duration, tracks) };
+            }
+            return Ok(None);
+        }
         let mut time = PlayerTime::default();
         let status = unsafe { clipp_player_time(self.handle.as_ptr(), &mut time) };
-        ensure!(status >= 0, "AVFoundation could not decode this video");
-        ensure!(
-            self.first_frame
-                .is_none_or(|t| t.elapsed() < Duration::from_secs(8)),
-            "Timed out waiting for a video frame"
-        );
+        if status < 0
+            || self
+                .first_frame
+                .is_some_and(|t| time.ended || t.elapsed() > Duration::from_secs(5))
+        {
+            ensure!(
+                self.software.get_mut().is_none(),
+                "Could not load the audio tracks"
+            );
+            unsafe { clipp_player_rate(self.handle.as_ptr(), 0.) };
+            if self.first_frame.is_none() && self.duration() > 0. {
+                self.start_progress = Some((self.position() / self.duration()) as f32);
+            }
+            self.first_frame = None;
+            self.buffering.set(Some(Instant::now()));
+            let decoder = software::Decoder::start(&self.path, self.bounds())?;
+            *self.software.get_mut() = Some(decoder);
+            return Ok(None);
+        }
         if status == 0 {
             return Ok(None);
         }
@@ -161,14 +196,23 @@ impl Player {
             if progress > 0. {
                 self.seek(progress)?;
             }
-            self.resume();
+            if self.playing() {
+                self.resume();
+            }
         }
-        if self.seeking() {
+        if self.time.get().seeking {
             return Ok(None);
         }
         if time.ended {
             self.playing.set(false);
             self.repaint.stop();
+        }
+        if let Some(decoder) = self.software.get_mut() {
+            let frame = decoder.frame(time.seconds)?;
+            if frame.is_some() && self.buffering.take().is_some() && self.playing() {
+                self.resume();
+            }
+            return Ok(frame.map(Image::from_rgba8));
         }
         let (width, height) = self.bounds();
         let mut frame: Option<Pixels> = None;
@@ -202,7 +246,7 @@ impl Player {
     }
 
     pub fn seeking(&self) -> bool {
-        self.time.get().seeking
+        self.time.get().seeking || self.buffering.get().is_some()
     }
 
     pub fn toggle(&self) -> Result<()> {
@@ -226,7 +270,9 @@ impl Player {
     fn resume(&self) {
         self.playing.set(true);
         self.repaint.restart();
-        unsafe { clipp_player_rate(self.handle.as_ptr(), self.rate.get()) };
+        if self.buffering.get().is_none() {
+            unsafe { clipp_player_rate(self.handle.as_ptr(), self.rate.get()) };
+        }
     }
 
     pub fn play_from(&self, seconds: f64) -> Result<()> {
@@ -242,6 +288,11 @@ impl Player {
     pub fn seek_seconds(&self, seconds: f64) -> Result<()> {
         ensure!(seconds.is_finite(), "Invalid seek position");
         let seconds = seconds.clamp(0., (self.duration() - 0.000_001).max(0.));
+        if let Some(decoder) = self.software.borrow_mut().as_mut() {
+            unsafe { clipp_player_rate(self.handle.as_ptr(), 0.) };
+            decoder.seek(seconds)?;
+            self.buffering.set(Some(Instant::now()));
+        }
         self.time.set(PlayerTime {
             seconds,
             seeking: true,
@@ -262,7 +313,7 @@ impl Player {
             _ => 1.0,
         };
         self.rate.set(rate);
-        if self.playing() {
+        if self.playing() && self.buffering.get().is_none() {
             unsafe { clipp_player_rate(self.handle.as_ptr(), rate) };
         }
         Ok(rate)

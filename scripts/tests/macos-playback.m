@@ -45,9 +45,36 @@ static PlayerTime readFrame(void *player, void *renderer, uint32_t width, int ch
     exit(1);
 }
 
+static void checkAudioClock(const char *file, uint32_t tracks) {
+    void *player = clipp_player_open(file, true, 0);
+    assert(player);
+    clipp_player_use_audio(player, 3.0, tracks);
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10];
+    bool started = false;
+    while (deadline.timeIntervalSinceNow > 0) {
+        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+        PlayerTime time = {0};
+        int status = clipp_player_time(player, &time);
+        assert(status >= 0);
+        if (!status || time.seeking) continue;
+        assert(time.audio == tracks);
+        if (!started) {
+            if (tracks) assert(clipp_player_audio(player, tracks - 1));
+            clipp_player_seek(player, 1);
+            clipp_player_rate(player, 1);
+            started = true;
+        } else if (time.seconds > 1.05) {
+            clipp_player_close(player);
+            return;
+        }
+    }
+    fprintf(stderr, "Timed out waiting for fallback audio with %u tracks\n", tracks);
+    exit(1);
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
-        assert(argc == 2);
+        assert(argc == 3);
         void *renderer = clipp_context_create();
         void *player = clipp_player_open(argv[1], true, 0);
         assert(player && renderer);
@@ -68,5 +95,7 @@ int main(int argc, const char **argv) {
         assert(resumed.seconds > seek.seconds);
         clipp_player_close(player);
         clipp_context_release(renderer);
+        checkAudioClock(argv[2], 2);
+        checkAudioClock(argv[2], 0);
     }
 }

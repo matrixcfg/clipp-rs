@@ -16,4 +16,7 @@ target/media/ffmpeg -nostdin -v error \
     -f lavfi -i "sine=frequency=880:duration=3" \
     -map 0:v:0 -map 1:a:0 -map 2:a:0 -c:a aac -c:v libx264 -preset ultrafast \
     -pix_fmt yuv420p -movflags +faststart "$clip"
-"$work/playback" "$clip"
+target/media/ffmpeg -nostdin -v error -i "$clip" -map 0:v:0 -map 0:a -c:a copy \
+    -vf scale=160:90 -c:v libaom-av1 -usage realtime -cpu-used 8 -lag-in-frames 0 \
+    -threads 2 "$work/av1.mp4"
+"$work/playback" "$clip" "$work/av1.mp4"
