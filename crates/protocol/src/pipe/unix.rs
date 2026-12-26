@@ -22,13 +22,29 @@ fn check_private(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-pub fn runtime_dir() -> Result<PathBuf> {
+#[cfg(target_os = "linux")]
+fn socket_dir() -> Result<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .context("Missing XDG_RUNTIME_DIR")?;
     check_private(&base)?;
-    let dir = base.join(format!("clipp-rs-{}", scope()?));
+    Ok(base.join(format!("clipp-rs-{}", scope()?)))
+}
+
+// Darwin sockaddr_un has a 104-byte path. The per-user temporary
+// directory can already consume most of it before adding a scope.
+#[cfg(target_os = "macos")]
+fn socket_dir() -> Result<PathBuf> {
+    Ok(PathBuf::from(format!(
+        "/tmp/clipp-rs-{}-{}",
+        geteuid().as_raw(),
+        scope()?
+    )))
+}
+
+pub fn runtime_dir() -> Result<PathBuf> {
+    let dir = socket_dir()?;
     if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir)
         && e.kind() != std::io::ErrorKind::AlreadyExists
     {

@@ -16,7 +16,7 @@ pub use model::{
     Choice, Clip, ClipEdit, Command, EditOutput, GAME_PAGE_SIZE, GameSummary, Page, Quality,
     RenderState, RenderStatus, Sources, Status, TrashAction, UpdatePhase, UpdateStatus,
 };
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub use pipe::runtime_dir;
 #[cfg(windows)]
 pub use pipe::{current_user_sid, verify_pipe_server};
@@ -33,4 +33,5 @@ pub const APPLICATION_AUDIO: &str = "clipp:apps";
 pub const VERSION: u16 = 1;
 #[cfg_attr(windows, path = "installation/windows.rs")]
 #[cfg_attr(target_os = "linux", path = "installation/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "installation/macos.rs")]
 pub mod installation;

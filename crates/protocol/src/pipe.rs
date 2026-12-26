@@ -7,10 +7,10 @@ mod windows;
 use windows as transport;
 #[cfg(windows)]
 pub use windows::{current_user_sid, verify_pipe_server};
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-use linux as transport;
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix as transport;
 
 use crate::Command;
 use anyhow::{Context, Result, bail, ensure};
@@ -112,5 +112,5 @@ pub fn serve(
     })
 }
 
-#[cfg(target_os = "linux")]
-pub use linux::runtime_dir;
+#[cfg(unix)]
+pub use unix::runtime_dir;

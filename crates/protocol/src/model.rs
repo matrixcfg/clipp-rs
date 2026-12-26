@@ -132,11 +132,11 @@ pub enum TrashAction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     Quit,
     #[cfg(target_os = "linux")]
     ForgetDisplay,
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     SetStartAtLogin {
         enabled: bool,
     },

@@ -15,6 +15,11 @@ pub fn media_dir() -> anyhow::Result<std::path::PathBuf> {
         .ok_or_else(|| anyhow::anyhow!("Install FFmpeg and ffprobe to use the recorder"))
 }
 
+#[cfg(target_os = "macos")]
+pub fn media_dir() -> anyhow::Result<std::path::PathBuf> {
+    crate::installation::media_dir(&std::env::current_exe()?)
+}
+
 pub fn media_command(program: &Path) -> Command {
     let command = Command::new(program);
     #[cfg(windows)]
