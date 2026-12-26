@@ -32,9 +32,11 @@ impl Track {
         writer.set_write_timeout(Some(Duration::from_secs(2)))?;
         let fd = reader.as_raw_fd();
         ensure!(fd > 2, "Audio pipe would replace a standard stream");
+        // The bundled macOS FFmpeg treats thread_queue_size as a muxer
+        // option. Its input backlog is already bounded by the PCM writer.
+        #[cfg(target_os = "linux")]
+        cmd.args(["-thread_queue_size", "64"]);
         cmd.args([
-            "-thread_queue_size",
-            "64",
             "-probesize",
             "32",
             "-f",
