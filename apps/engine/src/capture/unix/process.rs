@@ -31,20 +31,22 @@ fn input_failure(
     // Losing one source can make FFmpeg close every other input. Report
     // the original failure even if we observed a broken pipe first.
     let error = errors.min_by_key(|e| (pipe_closed(e), e.is::<EncoderFailure>()))?;
-    if error.is::<EncoderFailure>() {
-        return Some(format!("{error:#}"));
-    }
-    if !pipe_closed(&error) {
-        return Some(format!("Capture input: {error:#}"));
-    }
-    // An encoder can also close its inputs during initialization. Preserve
-    // its diagnostics and allow the next encoder to try.
+    let mut reason = if error.is::<EncoderFailure>() {
+        format!("{error:#}")
+    } else if pipe_closed(&error) {
+        // An encoder can close the pipes during initialization. Allow a retry.
+        format!("FFmpeg closed an input pipe. {error:#}")
+    } else {
+        format!("Capture input: {error:#}")
+    };
+    // Keep the worker's failure alongside FFmpeg's diagnostics. A stalled
+    // demuxer can exhaust an audio queue while the encoder is still running.
     let details = progress.lock().unwrap().message();
-    Some(
-        format!("FFmpeg closed an input pipe. {details}")
-            .trim_end()
-            .into(),
-    )
+    if !details.is_empty() {
+        reason.push_str("\nFFmpeg: ");
+        reason.push_str(&details);
+    }
+    Some(reason)
 }
 
 pub(in crate::capture) struct Encoder {
@@ -214,6 +216,7 @@ mod tests {
         };
         let progress = Mutex::new(Progress::default());
         let message = input_failure([closed()].into_iter(), &progress).unwrap();
+        assert!(message.contains("PulseAudio system input stopped"));
         assert!(!super::super::source_failure(&message));
 
         let lost = anyhow::anyhow!("Microphone disconnected");
