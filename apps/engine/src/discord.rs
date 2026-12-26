@@ -333,7 +333,12 @@ mod tests {
     fn game_key() -> GameKey {
         GameKey {
             store: None,
-            executable: "pilot.exe".into(),
+            executable: if cfg!(target_os = "macos") {
+                "pilot-client"
+            } else {
+                "pilot.exe"
+            }
+            .into(),
         }
     }
 
@@ -383,7 +388,8 @@ mod tests {
             root.path().join("discord-games-v1.json"),
             br#"[{
             "id":"123","name":"Sky Pilot","icon_hash":"0123456789abcdef0123456789abcdef",
-            "executables":[{"os":"win32","name":"Pilot.exe"}]
+            "executables":[{"os":"win32","name":"Pilot.exe"},
+                {"os":"darwin","name":"Flight.app/Contents/MacOS/Pilot-Client"}]
         }]"#,
         )
         .unwrap();
@@ -421,7 +427,7 @@ mod tests {
                 "https://cdn.discordapp.com/app-icons/123/0123456789abcdef0123456789abcdef.png?size=512"
             );
             assert_eq!(info["assets"]["small_image"], "clipp_rs");
-            assert!(!body.to_string().contains("pilot.exe"));
+            assert!(!body.to_string().contains(&key.executable));
             send(
                 &mut discord,
                 1,
