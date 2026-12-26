@@ -5,9 +5,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Linux may need a screen sharing grant, a first frame and encoder startup
+// Unix recorders may need a sharing grant, a first frame and encoder startup
 // before the recorder opens its command socket. Allow the same time as Configure.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(windows)]
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);

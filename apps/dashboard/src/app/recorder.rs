@@ -229,7 +229,9 @@ impl App {
     }
 
     pub(super) fn refresh_sources(&mut self, ui: &Dashboard, force: bool) {
+        // The silent startup list may exclude windows until the first visit.
         if (force
+            || cfg!(target_os = "macos")
             || self
                 .sources_checked
                 .is_none_or(|t| t.elapsed().as_secs() >= 10))

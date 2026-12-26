@@ -248,10 +248,18 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                 let result = request(&command).map(|_| ()).map_err(|e| e.to_string());
                 after_status = Some(Update::UpdaterResult(result));
             }
-            Some(Job::Sources) => match sources() {
-                Ok(value) => send(Update::Sources(value)),
-                Err(error) => send(Update::Message(error.to_string())),
-            },
+            Some(Job::Sources) => {
+                // A request from the picker may ask for permission. The initial
+                // library connection below must remain silent.
+                #[cfg(target_os = "macos")]
+                if let Err(error) = request(&Command::RequestCaptureAccess) {
+                    send(Update::Message(error.to_string()));
+                }
+                match sources() {
+                    Ok(value) => send(Update::Sources(value)),
+                    Err(error) => send(Update::Message(error.to_string())),
+                }
+            }
             Some(Job::Browse(next)) => {
                 browse = latest_browse(next, &jobs, &mut pending);
                 revision = None;
