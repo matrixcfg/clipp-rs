@@ -41,6 +41,7 @@ pub(super) fn detail(error: &[c_char; 512]) -> String {
 pub(in crate::capture) struct Input {
     context: NonNull<c_void>,
     writer: Mutex<()>,
+    pub(super) clock: super::audio::Clock,
     compressed: AtomicBool,
 }
 
@@ -82,6 +83,7 @@ impl Input {
         Ok(Self {
             context: NonNull::new(context).with_context(|| detail(error))?,
             writer: Mutex::new(()),
+            clock: Default::default(),
             compressed: AtomicBool::new(false),
         })
     }
@@ -122,6 +124,7 @@ impl Input {
             detail(&error)
         );
         self.compressed.store(hardware, Ordering::Relaxed);
+        self.clock.reset();
         Ok(())
     }
 
@@ -129,13 +132,12 @@ impl Input {
         self.compressed.load(Ordering::Relaxed)
     }
 
-    pub(in crate::capture) fn write_frame(
-        &self,
-        pipe: &mut ChildStdin,
-        _first: bool,
-    ) -> Result<()> {
+    pub(in crate::capture) fn write_frame(&self, pipe: &mut ChildStdin, first: bool) -> Result<()> {
         let _writer = self.writer.lock().unwrap();
         let mut error = [0; 512];
+        if first {
+            self.clock.start();
+        }
         // SAFETY: the descriptor is exclusively borrowed for this synchronous write.
         match unsafe { clipp_capture_write(self.context(), pipe.as_raw_fd(), error.as_mut_ptr()) } {
             0 => Ok(()),

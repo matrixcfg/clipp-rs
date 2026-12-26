@@ -171,6 +171,8 @@ impl Encoder {
     }
 
     pub fn finish(&mut self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        self.input.finish_audio();
         let _ = self.stop.send(());
         self.audio.clear();
         let deadline = Instant::now() + Duration::from_secs(4);

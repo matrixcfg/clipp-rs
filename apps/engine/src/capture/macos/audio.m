@@ -61,6 +61,7 @@ int64_t clipp_audio_clock(void) {
     AVAudioConverterOutputStatus status = [_converter convertToBuffer:_output error:NULL
         withInputFromBlock:^AVAudioBuffer *(AVAudioPacketCount requested,
                                            AVAudioConverterInputStatus *result) {
+            (void)requested;
             AVAudioPCMBuffer *buffer = pending;
             pending = nil;
             *result = buffer ? AVAudioConverterInputStatus_HaveData
@@ -175,6 +176,7 @@ static AVCaptureDevice *microphone(NSString *name, char *error) {
         AVAuthorizationStatusNotDetermined) {
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+            (void)granted;
             dispatch_semaphore_signal(done);
         }];
         clipp_wait(done, 10);
@@ -299,7 +301,7 @@ static AVCaptureDevice *microphone(NSString *name, char *error) {
 }
 
 - (void)refresh {
-    if (self.stopped || _pending || (_allAudio && self.taps.count)) return;
+    if (self.stopped || (_allAudio && self.taps.count)) return;
     NSDictionary *levels = [self levels];
     NSMutableDictionary<NSString *, NSMutableSet *> *running = [NSMutableDictionary dictionary];
     if (!_allAudio) {
@@ -322,6 +324,9 @@ static AVCaptureDevice *microphone(NSString *name, char *error) {
         self.taps = retained;
         if (retained.count == running.count) return;
     }
+    // Even when a new snapshot is in flight, remove any old game that
+    // is no longer in the selected mix before waiting for that snapshot.
+    if (_pending) return;
     _pending = YES;
     __weak CLCaptureAudio *weakSelf = self;
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:NO
