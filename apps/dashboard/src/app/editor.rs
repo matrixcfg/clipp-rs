@@ -426,7 +426,7 @@ impl App {
             let _ = player.select_audio(info, info.audio.len(), true);
             message(
                 ui,
-                "Windows can’t preview this track. The export will use your selection.",
+                "The player can’t preview this track. The export will use your selection.",
             );
         }
     }

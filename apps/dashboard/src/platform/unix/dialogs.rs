@@ -15,15 +15,17 @@ pub fn game_executable(ui: &Dashboard) -> Result<Option<PathBuf>> {
 }
 
 pub fn pick_path(ui: &Dashboard, folder: bool) -> Result<Option<PathBuf>> {
-    Ok(if folder {
-        dialog(ui)
+    if folder {
+        return Ok(dialog(ui)
             .set_title("Choose a recording location")
-            .pick_folder()
-    } else {
-        dialog(ui)
-            .set_title("Choose an application executable")
-            .pick_file()
-    })
+            .pick_folder());
+    }
+    let path = dialog(ui)
+        .set_title("Choose an application executable")
+        .pick_file();
+    #[cfg(target_os = "macos")]
+    let path = path.map(crate::platform::macos::executable).transpose()?;
+    Ok(path)
 }
 
 pub fn export_destination(
@@ -87,6 +89,9 @@ pub fn confirm_trash(ui: &Dashboard, all: bool, count: usize) -> Result<bool> {
 }
 
 pub fn confirm_update(ui: &Dashboard) -> Result<bool> {
+    #[cfg(target_os = "macos")]
+    let action = "replace the installed application and restart";
+    #[cfg(target_os = "linux")]
     let action = match clipp_protocol::installation::Package::running()? {
         clipp_protocol::installation::Package::Debian => {
             "quit and open the system package installer"

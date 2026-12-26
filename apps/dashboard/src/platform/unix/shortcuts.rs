@@ -1,4 +1,6 @@
 use crate::{Dashboard, Store};
+#[cfg(target_os = "macos")]
+use slint::winit_030::winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use slint::{
     ComponentHandle,
     winit_030::winit::{
@@ -17,6 +19,9 @@ pub(super) fn attach(ui: &Dashboard) {
     });
 }
 
+const MAC: bool = cfg!(target_os = "macos");
+const LAST_FUNCTION: u8 = if MAC { 20 } else { 24 };
+
 fn chord(key: &Key, modifiers: ModifiersState) -> Option<String> {
     let trigger = match key {
         Key::Character(s) if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() => {
@@ -25,7 +30,7 @@ fn chord(key: &Key, modifiers: ModifiersState) -> Option<String> {
         Key::Named(key) => {
             let name = format!("{key:?}");
             let n = name.strip_prefix('F')?.parse::<u8>().ok()?;
-            if !(1..=24).contains(&n) || n == 12 {
+            if !(1..=LAST_FUNCTION).contains(&n) || n == 12 {
                 return None;
             }
             name
@@ -37,13 +42,13 @@ fn chord(key: &Key, modifiers: ModifiersState) -> Option<String> {
         keys.push("Ctrl")
     }
     if modifiers.alt_key() {
-        keys.push("Alt")
+        keys.push(if MAC { "Option" } else { "Alt" })
     }
     if modifiers.shift_key() {
         keys.push("Shift")
     }
     if modifiers.super_key() {
-        keys.push("Super")
+        keys.push(if MAC { "Cmd" } else { "Super" })
     }
     keys.push(&trigger);
     Some(keys.join("+"))
@@ -70,8 +75,17 @@ pub(super) fn handle(ui: &Dashboard, event: &WindowEvent, modifiers: &mut Modifi
                 ) => return true,
                 _ => {}
             }
-            let Some(chord) = chord(&event.logical_key, *modifiers) else {
-                ui.set_message("Use a letter, digit or F1–F24 except F12. Escape cancels.".into());
+            #[cfg(target_os = "macos")]
+            let key = &event.key_without_modifiers();
+            #[cfg(target_os = "linux")]
+            let key = &event.logical_key;
+            let Some(chord) = chord(key, *modifiers) else {
+                ui.set_message(
+                    format!(
+                        "Use a letter, digit or F1–F{LAST_FUNCTION} except F12. Escape cancels."
+                    )
+                    .into(),
+                );
                 return true;
             };
             let mut draft = ui.get_shortcut_draft();

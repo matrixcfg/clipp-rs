@@ -3,6 +3,8 @@ mod system;
 #[cfg(target_os = "linux")]
 #[path = "diagnostics/linux.rs"]
 mod system;
+#[cfg(target_os = "macos")]
+use crate::platform::macos as system;
 
 use crate::{Dashboard, Store};
 use clipp_protocol::{AUTO_GAME, Settings, Status};
@@ -103,7 +105,9 @@ fn recorder(settings: &Settings, capture: &Value) -> String {
         }
     }
     if active {
-        if let Some(name @ ("nvenc" | "software" | "amf" | "qsv")) = capture["encoder"].as_str() {
+        if let Some(name @ ("nvenc" | "software" | "amf" | "qsv" | "videotoolbox" | "vaapi")) =
+            capture["encoder"].as_str()
+        {
             let _ = writeln!(report, "Active encoder: {name}");
         }
         if capture["source_stalled"] == true {

@@ -34,7 +34,12 @@ pub struct InstanceWindow {
 }
 
 fn open(ui: &slint::Weak<Dashboard>, url: &str) {
-    match Command::new("xdg-open").arg(url).spawn() {
+    let opener = if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else {
+        "xdg-open"
+    };
+    match Command::new(opener).arg(url).spawn() {
         Ok(mut child) => {
             std::thread::spawn(move || {
                 let _ = child.wait();

@@ -32,6 +32,7 @@ pub(crate) fn encoder_label(value: &str) -> String {
         "qsv" => "Intel Quick Sync",
         "amf" => "AMD AMF",
         "vaapi" => "VA-API",
+        "videotoolbox" => "Apple VideoToolbox",
         other => other,
     }
     .into()

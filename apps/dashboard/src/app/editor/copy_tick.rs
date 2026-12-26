@@ -22,6 +22,8 @@ pub(super) fn play(ui: &Dashboard) {
     let editor = ui.global::<Editor>();
     #[cfg(windows)]
     editor.set_reduced_motion(reduced_motion());
+    #[cfg(target_os = "macos")]
+    editor.set_reduced_motion(crate::platform::macos::reduced_motion());
     editor.set_copy_sequence(editor.get_copy_sequence().wrapping_add(1));
 }
 

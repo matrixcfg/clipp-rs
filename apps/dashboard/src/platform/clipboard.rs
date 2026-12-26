@@ -1,4 +1,6 @@
 use arboard::Clipboard;
+#[cfg(target_os = "macos")]
+use arboard::SetExtApple;
 #[cfg(target_os = "linux")]
 use arboard::SetExtLinux;
 #[cfg(windows)]
@@ -6,6 +8,10 @@ use arboard::SetExtWindows;
 use std::path::Path;
 
 pub fn sequence() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(super::macos::clipboard_sequence())
+    }
     #[cfg(windows)]
     {
         Some(unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() })

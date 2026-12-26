@@ -210,7 +210,7 @@ export component Settings inherits Rectangle {
             }
             if root.quality && Store.has-encoding && Store.format-index > 0: Text {
                 text: Store.format-index >= 3
-                    ? "Use HDR with an HDR source and Windows HDR enabled. Playback requires a compatible decoder and display."
+                    ? Store.hdr-help
                     : "Playback requires a compatible " + Store.decoder-name + " decoder. Choose H.264 for wider compatibility.";
                 color: Theme.muted; font-size: 12px; wrap: word-wrap;
             }

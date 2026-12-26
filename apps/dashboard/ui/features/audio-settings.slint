@@ -91,7 +91,7 @@ export component AudioSettings inherits VerticalLayout {
             label: "Push to talk";
             SettingChoice {
                 accessible-label: "Push to talk";
-                model: ["Open microphone", "Hold right Ctrl", "Hold right Alt", "Hold middle mouse"];
+                model: ["Open microphone", "Hold right Ctrl", "Hold " + Store.right-alt-name, "Hold middle mouse"];
                 current-index <=> Store.talk-index;
             }
         }

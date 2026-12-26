@@ -11,6 +11,10 @@ pub(crate) use unix::{dialogs, frame, preview};
 mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{ENCODERS, FORMATS, configure, microphone, player};
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{ENCODERS, FORMATS, configure, microphone};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

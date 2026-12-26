@@ -137,7 +137,7 @@ fn setup_path(canonical: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(format!("{}:", char::from(drive))).join(components.as_path()))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(super) fn for_dashboard(
     mut status: UpdateStatus,
     _executable: Option<&Path>,
@@ -173,7 +173,7 @@ pub(super) fn update_view(status: &UpdateStatus) -> UpdateView {
         Phase::Checking | Phase::Downloading | Phase::Installing
     );
     let version = status.version.as_deref();
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     let package_installer = false;
     #[cfg(target_os = "linux")]
     let package_installer = status.install_dir.as_deref() == Some(Path::new("/usr/lib/clipp-rs"));
