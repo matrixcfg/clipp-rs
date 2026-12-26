@@ -146,6 +146,9 @@ def exercise(bin_dir, home):
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as control:
             control.sendto(b"quit", str(runtime / "dashboard.sock"))
         assert app.wait(timeout=15) == 0
+        # A closed datagram socket leaves its path behind. Only accept the
+        # new dashboard's own bind as evidence it has started listening.
+        (runtime / "dashboard.sock").unlink(missing_ok=True)
         wait(lambda: finished(export_job["token"]), "Export failed after dashboard close")
         info = json.loads(sp.check_output([bin_dir / "ffprobe", "-v", "error", "-of", "json",
                                            "-show_streams", "-show_format", export], timeout=15))

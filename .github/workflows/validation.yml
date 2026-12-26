@@ -200,10 +200,15 @@ jobs:
         run: bash scripts/fetch-media-macos.sh
       - name: Test AVFoundation playback with synthetic media
         run: bash scripts/test-macos-playback.sh
+      - name: Test ScreenCaptureKit isolation with two overlapping fixture windows
+        if: "!cancelled() && steps.media.outcome == 'success'"
+        run: bash scripts/test-macos-window.sh
       - name: Check native capture, private IPC, game detection and updates
         if: "!cancelled() && steps.media.outcome == 'success'"
+        run: cargo test --locked -p clipp-protocol -p clipp-engine -- --show-output
+      - name: Check the dashboard and workspace lints
+        if: "!cancelled() && steps.media.outcome == 'success'"
         run: |
-          cargo test --locked -p clipp-protocol -p clipp-engine
           cargo test --locked -p clipp-dashboard
           cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Build, sign and verify the native application and disk image
