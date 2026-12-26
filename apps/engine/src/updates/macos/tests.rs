@@ -1,0 +1,86 @@
+use super::*;
+use std::os::unix::fs::symlink;
+
+fn prepare_test(root: &Path) -> Result<Prepared> {
+    let staging = tempfile::tempdir_in(root)?;
+    let next = staging.path().join(BUNDLE);
+    fs::create_dir(&next)?;
+    fs::write(next.join("version"), "new")?;
+    let installed = root.join("My renamed app.app");
+    fs::create_dir(&installed)?;
+    fs::write(installed.join("version"), "old")?;
+    Ok(Prepared {
+        installed,
+        staging,
+        digest: bundle_digest(&next)?,
+    })
+}
+
+#[test]
+fn failed_relaunch_restores_the_original_bundle() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let job = prepare_test(root.path())?;
+    let installed = job.installed.clone();
+    let mut attempted = false;
+    let result = job.replace(|path| {
+        attempted = true;
+        assert_eq!(fs::read(path.join("version"))?, b"new");
+        bail!("Launch failed")
+    });
+    assert!(attempted && result.is_err());
+    assert_eq!(fs::read(installed.join("version"))?, b"old");
+    Ok(())
+}
+
+#[test]
+fn changed_or_redirected_staging_never_replaces_the_app() -> Result<()> {
+    for link in [false, true] {
+        let root = tempfile::tempdir()?;
+        let job = prepare_test(root.path())?;
+        let installed = job.installed.clone();
+        let file = job.staging.path().join(BUNDLE).join("version");
+        if link {
+            let outside = root.path().join("outside");
+            fs::rename(&file, &outside)?;
+            symlink(outside, file)?;
+        } else {
+            fs::write(file, "bad")?;
+        }
+        assert!(job.replace(|_| panic!("Unverified launch")).is_err());
+        assert_eq!(fs::read(installed.join("version"))?, b"old");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a disk image from scripts/package-macos.sh"]
+fn install_packaged_disk_image() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let installed = root.path().join("My renamed app.app");
+    fs::create_dir(&installed)?;
+    fs::write(installed.join("version"), "old")?;
+    let version = manifest::version(manifest::CURRENT)?;
+    let image = root.path().join("package");
+    fs::copy(std::env::var("CLIPP_TEST_MACOS_DMG")?, &image)?;
+    let prepare = || unpack(&image, &version, installed.clone());
+
+    let tampered = prepare()?;
+    let app = tampered.staging.path().join(BUNDLE);
+    assert!(validate(&app, &Version::new(999, 0, 0)).is_err());
+    fs::write(app.join("Contents/Resources/unexpected"), "tamper")?;
+    assert!(tampered.replace(|_| panic!("Unverified launch")).is_err());
+    let rollback = prepare()?.replace(|path| {
+        validate(path, &version)?;
+        bail!("Simulated dashboard failure")
+    });
+    assert!(format!("{:#}", rollback.unwrap_err()).contains("Simulated dashboard failure"));
+    assert_eq!(fs::read(installed.join("version"))?, b"old");
+    prepare()?.replace(|app| {
+        validate(app, &version)?;
+        let bin = app.join("Contents/MacOS");
+        run(Command::new(bin.join("clipp-engine")).arg("--update-public-key"))?;
+        run(Command::new(bin.join("ffmpeg")).arg("-version"))
+    })?;
+    assert!(!installed.join("version").exists());
+    Ok(())
+}

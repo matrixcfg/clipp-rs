@@ -1,8 +1,10 @@
 #[cfg_attr(windows, path = "windows/helper.rs")]
 #[cfg_attr(target_os = "linux", path = "linux/helper.rs")]
+#[cfg_attr(target_os = "macos", path = "macos/helper.rs")]
 mod helper;
 #[cfg_attr(windows, path = "windows/installation.rs")]
 #[cfg_attr(target_os = "linux", path = "linux/installation.rs")]
+#[cfg_attr(target_os = "macos", path = "macos/installation.rs")]
 mod installation;
 #[cfg(windows)]
 #[path = "windows/launcher.rs"]
