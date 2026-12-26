@@ -16,7 +16,7 @@ use std::{
 };
 
 unsafe extern "C" {
-    fn clipp_pcm_fixture(output: *mut f32, allowed: bool, late: bool) -> bool;
+    fn clipp_pcm_fixture(output: *mut f32, allowed: bool, late: bool, resample: bool) -> bool;
     fn clipp_png_fixture(fd: i32) -> bool;
     fn clipp_frame_status_fixture(context: *mut std::ffi::c_void) -> bool;
 }
@@ -35,19 +35,26 @@ fn a_static_desktop_keeps_the_first_frame_only_while_sharing() -> Result<()> {
 
 #[test]
 fn microphone_gate_levels_and_expired_audio_slots() {
-    let mix = |allowed, late| {
+    let mix = |allowed, late, resample| {
         let mut output = [0f32; 480 * 2];
         // SAFETY: the fixture writes exactly 480 stereo samples.
-        assert!(unsafe { clipp_pcm_fixture(output.as_mut_ptr(), allowed, late) });
+        assert!(unsafe { clipp_pcm_fixture(output.as_mut_ptr(), allowed, late, resample) });
         output
     };
     assert!(
-        mix(true, false)
+        mix(true, false, false)
             .chunks_exact(2)
             .all(|s| s == [0.25, -0.125])
     );
-    assert_eq!(mix(false, false), [0.; 960]);
-    assert_eq!(mix(true, true), [0.; 960]);
+    assert_eq!(mix(false, false, false), [0.; 960]);
+    assert_eq!(mix(true, true, false), [0.; 960]);
+    let converted = mix(true, false, true);
+    // Sample-rate conversion can prime the first packet. Check its interior.
+    assert!(
+        converted[200..600]
+            .chunks_exact(2)
+            .all(|s| (s[0] - 0.25).abs() < 0.01 && (s[1] + 0.125).abs() < 0.01)
+    );
 }
 
 #[test]

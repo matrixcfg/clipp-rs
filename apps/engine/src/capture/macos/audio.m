@@ -34,29 +34,40 @@ int64_t clipp_audio_clock(void) {
     if (!stream || stream->mFormatID != kAudioFormatLinearPCM ||
         stream->mSampleRate < 8000 || stream->mSampleRate > 384000 ||
         count <= 0 || count > stream->mSampleRate / 2) return NO;
-    AVAudioFormat *format = [[AVAudioFormat alloc] initWithStreamDescription:stream];
-    if (!format) return NO;
-
-    if (![_converter.inputFormat isEqual:format]) {
-        AVAudioFormat *destination = [[AVAudioFormat alloc]
-            initWithCommonFormat:AVAudioPCMFormatFloat32 sampleRate:Rate
-            channels:2 interleaved:YES];
-        _converter = [[AVAudioConverter alloc] initFromFormat:format toFormat:destination];
-        if (!_converter) return NO;
+    AVAudioFormat *format = _input.format;
+    if (!format || memcmp(format.streamDescription, stream, sizeof(*stream))) {
+        format = [[AVAudioFormat alloc] initWithStreamDescription:stream];
+        if (!format || !format.channelCount) return NO;
+        // ScreenCaptureKit normally supplies 48 kHz float stereo, either
+        // planar or interleaved. Only other layouts need a conversion pass.
+        _converter = nil;
         _input = _output = nil;
+        if (format.commonFormat != AVAudioPCMFormatFloat32 ||
+            format.sampleRate != Rate || format.channelCount > 2) {
+            AVAudioFormat *destination = [[AVAudioFormat alloc]
+                initWithCommonFormat:AVAudioPCMFormatFloat32 sampleRate:Rate
+                channels:2 interleaved:YES];
+            _converter = [[AVAudioConverter alloc] initFromFormat:format toFormat:destination];
+            if (!_converter) return NO;
+        }
     }
     AVAudioFrameCount frames = (AVAudioFrameCount)count;
-    AVAudioFrameCount needed = (AVAudioFrameCount)ceil(frames * (double)Rate / stream->mSampleRate) + 128;
     if (_input.frameCapacity < frames) {
         _input = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:frames];
     }
-    if (_output.frameCapacity < needed) {
-        _output = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_converter.outputFormat frameCapacity:needed];
-    }
-    if (!_input || !_output) return NO;
+    if (!_input) return NO;
     _input.frameLength = frames;
     if (CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, 0, (int32_t)frames,
                                                      _input.mutableAudioBufferList)) return NO;
+    if (!_converter) {
+        _output = _input;
+        return YES;
+    }
+    AVAudioFrameCount needed = (AVAudioFrameCount)ceil(frames * (double)Rate / stream->mSampleRate) + 128;
+    if (_output.frameCapacity < needed) {
+        _output = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_converter.outputFormat frameCapacity:needed];
+    }
+    if (!_output) return NO;
     _output.frameLength = 0;
     __block AVAudioPCMBuffer *pending = _input;
     AVAudioConverterOutputStatus status = [_converter convertToBuffer:_output error:NULL
@@ -95,13 +106,16 @@ int64_t clipp_audio_clock(void) {
     }
     if (_next && llabs(start - _next) <= Rate / 200) start = _next;
     _next = start + _output.frameLength;
-    const float *audio = _output.audioBufferList->mBuffers[0].mData;
+    const float *left = _output.floatChannelData[0];
+    const float *right = _output.floatChannelData[_output.format.channelCount == 1 ? 0 : 1];
+    size_t stride = _output.stride;
+    size_t frames = _output.frameLength;
     @synchronized (self) {
-        for (size_t i = 0; i < _output.frameLength; ++i) {
+        for (size_t i = 0; i < frames; ++i) {
             size_t slot = (start + i) % Capacity;
             _stamp[slot] = start + i;
-            _stereo[slot][0] = audio[2 * i];
-            _stereo[slot][1] = audio[2 * i + 1];
+            _stereo[slot][0] = left[i * stride];
+            _stereo[slot][1] = right[i * stride];
         }
     }
 }
@@ -448,7 +462,7 @@ char *clipp_audio_choices(void) {
 }
 
 // Use a real CoreMedia packet and converter, without touching any device.
-bool clipp_pcm_fixture(float *output, bool allowed, bool late) {
+bool clipp_pcm_fixture(float *output, bool allowed, bool late, bool resample) {
     @autoreleasepool {
         enum { Frames = 480 };
         float samples[Frames * 2];
@@ -457,7 +471,7 @@ bool clipp_pcm_fixture(float *output, bool allowed, bool late) {
             samples[2 * i + 1] = -0.25;
         }
         AudioStreamBasicDescription asbd = {
-            .mSampleRate = Rate, .mFormatID = kAudioFormatLinearPCM,
+            .mSampleRate = resample ? 44100 : Rate, .mFormatID = kAudioFormatLinearPCM,
             .mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
             .mBytesPerPacket = 8, .mFramesPerPacket = 1, .mBytesPerFrame = 8,
             .mChannelsPerFrame = 2, .mBitsPerChannel = 32
