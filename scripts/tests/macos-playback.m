@@ -18,6 +18,17 @@ static uint8_t *reserve(void *context, uint32_t width, uint32_t height) {
     return frame->bytes;
 }
 
+static int readTime(void *player, PlayerTime *time) {
+    int status = clipp_player_time(player, time);
+    if (status < 0) {
+        char reason[1024] = {0};
+        clipp_player_error(player, reason, sizeof(reason));
+        fprintf(stderr, "AVFoundation failed: %s\n", reason);
+        exit(1);
+    }
+    return status;
+}
+
 static PlayerTime readFrame(void *player, void *renderer, uint32_t width, int channel) {
     static Frame frame;
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10];
@@ -25,8 +36,7 @@ static PlayerTime readFrame(void *player, void *renderer, uint32_t width, int ch
         @autoreleasepool {
             [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
             PlayerTime time = {0};
-            int status = clipp_player_time(player, &time);
-            assert(status >= 0);
+            int status = readTime(player, &time);
             if (!status || time.seeking) continue;
             int result = clipp_player_frame(player, renderer, width, 540, reserve, &frame);
             assert(result >= 0);
@@ -46,21 +56,23 @@ static PlayerTime readFrame(void *player, void *renderer, uint32_t width, int ch
 }
 
 static void checkAudioClock(const char *file, uint32_t tracks) {
+    fprintf(stderr, "Checking fallback with %u audio tracks\n", tracks);
     void *player = clipp_player_open(file, true, 0);
     assert(player);
     // Exercise a clip where video continues after the final audio sample.
     clipp_player_use_audio(player, 4.0, tracks);
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10];
     bool started = false;
+    PlayerTime time = {0};
+    int status = 0;
     while (deadline.timeIntervalSinceNow > 0) {
         [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
-        PlayerTime time = {0};
-        int status = clipp_player_time(player, &time);
-        assert(status >= 0);
+        status = readTime(player, &time);
         if (!status || time.seeking) continue;
-        assert(time.audio == tracks);
-        assert(fabs(time.duration - 4.0) < 0.05);
         if (!started) {
+            fprintf(stderr, "Loaded %u audio tracks, duration %.3fs\n", time.audio, time.duration);
+            assert(time.audio == tracks);
+            assert(fabs(time.duration - 4.0) < 0.05);
             if (tracks) assert(clipp_player_audio(player, tracks - 1));
             clipp_player_seek(player, 1);
             clipp_player_rate(player, 1);
@@ -70,7 +82,8 @@ static void checkAudioClock(const char *file, uint32_t tracks) {
             return;
         }
     }
-    fprintf(stderr, "Timed out waiting for fallback audio with %u tracks\n", tracks);
+    fprintf(stderr, "Timed out waiting for fallback audio, status %d, seeking %d, position %.3fs\n",
+            status, time.seeking, time.seconds);
     exit(1);
 }
 

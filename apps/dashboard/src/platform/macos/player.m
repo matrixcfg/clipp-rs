@@ -1,9 +1,12 @@
 #import "player.h"
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
+#include <string.h>
 
 @interface ClipPlayer : NSObject
+@property (strong) NSURL *file;
 @property (strong) AVPlayer *player;
+@property (strong) AVURLAsset *audioAsset;
 @property (strong) AVPlayerItemVideoOutput *output;
 @property (copy) NSArray<AVPlayerItemTrack *> *audio;
 @property (nonatomic) NSUInteger selectedAudio;
@@ -12,7 +15,7 @@
 @property (atomic) NSUInteger seekID;
 @property (atomic) NSUInteger completed;
 @property (atomic) BOOL ended;
-@property (atomic) BOOL failed;
+@property (atomic, copy) NSString *failure;
 @property (nonatomic, assign) CMTimebaseRef clock;
 @property (nonatomic) double duration;
 @end
@@ -32,6 +35,8 @@
 
 - (void)disconnect {
     [NSNotificationCenter.defaultCenter removeObserver:self];
+    [self.audioAsset cancelLoading];
+    self.audioAsset = nil;
     [self.player pause];
     [self.player.currentItem cancelPendingSeeks];
     if (self.output) [self.player.currentItem removeOutput:self.output];
@@ -45,7 +50,9 @@
 }
 
 - (void)playbackFailed:(NSNotification *)notice {
-    if (notice.object == self.player.currentItem) self.failed = YES;
+    if (notice.object != self.player.currentItem) return;
+    NSError *error = notice.userInfo[AVPlayerItemFailedToPlayToEndTimeErrorKey];
+    self.failure = error.localizedDescription ?: @"Playback was interrupted";
 }
 
 - (BOOL)selectTrack:(NSUInteger)index {
@@ -76,6 +83,7 @@ void *clipp_player_open(const char *file, bool muted, uint8_t volume) {
         NSURL *url = [NSURL fileURLWithFileSystemRepresentation:file isDirectory:NO relativeToURL:nil];
         AVPlayerItem *item = [AVPlayerItem playerItemWithURL:url];
         ClipPlayer *clip = [ClipPlayer new];
+        clip.file = url;
         // Let AVFoundation negotiate the decoder's efficient native pixel
         // format. Core Image converts only the frames that Slint will display.
         clip.output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:nil];
@@ -108,7 +116,6 @@ void clipp_player_close(void *handle) {
 // FFmpeg supplying just the unsupported video. Never transcode a whole session.
 void clipp_player_use_audio(void *handle, double duration, uint32_t tracks) {
     ClipPlayer *clip = (__bridge ClipPlayer *)handle;
-    AVAsset *asset = clip.player.currentItem.asset;
     float volume = clip.player.volume;
     [clip disconnect];
     clip.player = [AVPlayer new];
@@ -117,7 +124,7 @@ void clipp_player_use_audio(void *handle, double duration, uint32_t tracks) {
     clip.player.muted = clip.muted;
     clip.player.volume = volume;
     clip.player.appliesMediaSelectionCriteriaAutomatically = NO;
-    clip.failed = NO;
+    clip.failure = nil;
     clip.ended = NO;
     clip.completed = ++clip.seekID;
     clip.duration = duration;
@@ -125,25 +132,33 @@ void clipp_player_use_audio(void *handle, double duration, uint32_t tracks) {
         CMTimebaseRef clock = NULL;
         if (CMTimebaseCreateWithSourceClock(kCFAllocatorDefault, CMClockGetHostTimeClock(),
                                             &clock) != noErr) {
-            clip.failed = YES;
+            clip.failure = @"Could not start the video playback clock";
             return;
         }
         clip.clock = clock;
         CMTimebaseSetTime(clock, kCMTimeZero);
         return;
     }
+    // A failed player item may already have cancelled its asset's loading.
+    // Give the independent audio reader its own lifetime until the mix is ready.
+    clip.audioAsset = [AVURLAsset URLAssetWithURL:clip.file options:nil];
     __weak ClipPlayer *weak = clip;
-    [asset loadTracksWithMediaType:AVMediaTypeAudio
+    [clip.audioAsset loadTracksWithMediaType:AVMediaTypeAudio
         completionHandler:^(NSArray<AVAssetTrack *> *audio, NSError *error) {
         AVMutableComposition *mix = [AVMutableComposition composition];
-        BOOL valid = !error && audio.count == tracks;
+        NSString *failure = error.localizedDescription;
+        if (!failure && audio.count != tracks) {
+            failure = @"AVFoundation could not read all the audio tracks";
+        }
         CMTime end = kCMTimeZero;
         for (AVAssetTrack *source in audio) {
+            if (failure) break;
             AVMutableCompositionTrack *out = [mix addMutableTrackWithMediaType:AVMediaTypeAudio
                                                   preferredTrackID:kCMPersistentTrackID_Invalid];
             CMTimeRange range = source.timeRange;
-            if (![out insertTimeRange:range ofTrack:source atTime:range.start error:nil]) {
-                valid = NO;
+            NSError *reason = nil;
+            if (![out insertTimeRange:range ofTrack:source atTime:range.start error:&reason]) {
+                failure = reason.localizedDescription ?: @"AVFoundation could not open the audio track";
                 break;
             }
             end = CMTimeMaximum(end, CMTimeRangeGetEnd(range));
@@ -151,14 +166,15 @@ void clipp_player_use_audio(void *handle, double duration, uint32_t tracks) {
         // The microphone or application can stop before the video ends.
         // Preserve the tail of the movie on the audio-only clock.
         CMTime movie = CMTimeMakeWithSeconds(duration, 1000000);
-        if (valid && CMTimeCompare(end, movie) < 0) {
+        if (!failure && CMTimeCompare(end, movie) < 0) {
             [mix insertEmptyTimeRange:CMTimeRangeMake(end, CMTimeSubtract(movie, end))];
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             ClipPlayer *clip = weak;
             if (!clip) return;
-            if (!valid) {
-                clip.failed = YES;
+            clip.audioAsset = nil;
+            if (failure) {
+                clip.failure = failure;
                 return;
             }
             AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:mix];
@@ -168,10 +184,20 @@ void clipp_player_use_audio(void *handle, double duration, uint32_t tracks) {
     }];
 }
 
+size_t clipp_player_error(void *handle, char *message, size_t capacity) {
+    @autoreleasepool {
+        ClipPlayer *clip = (__bridge ClipPlayer *)handle;
+        NSString *reason = clip.failure ?: clip.player.currentItem.error.localizedDescription
+                                        ?: clip.player.error.localizedDescription;
+        if (![reason getCString:message maxLength:capacity encoding:NSUTF8StringEncoding]) return 0;
+        return strlen(message);
+    }
+}
+
 int clipp_player_time(void *handle, PlayerTime *time) {
     @autoreleasepool {
         ClipPlayer *clip = (__bridge ClipPlayer *)handle;
-        if (clip.failed) return -1;
+        if (clip.failure) return -1;
         if (clip.clock) {
             double position = CMTimeGetSeconds(CMTimebaseGetTime(clip.clock));
             *time = (PlayerTime){fmin(position, clip.duration), clip.duration, 0,

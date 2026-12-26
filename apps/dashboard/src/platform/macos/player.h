@@ -1,5 +1,6 @@
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 // The caller owns both opaque references. Frame storage is borrowed only
@@ -18,6 +19,7 @@ void clipp_context_release(void *context);
 void *clipp_player_open(const char *file, bool muted, uint8_t volume);
 void clipp_player_close(void *player);
 int clipp_player_time(void *player, PlayerTime *time);
+size_t clipp_player_error(void *player, char *message, size_t capacity);
 int clipp_player_frame(void *player, void *context, uint32_t width, uint32_t height,
                        AllocateFrame allocate, void *destination);
 void clipp_player_seek(void *player, double seconds);

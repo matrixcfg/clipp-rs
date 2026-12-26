@@ -30,6 +30,7 @@ unsafe extern "C" {
     fn clipp_player_open(file: *const c_char, muted: bool, volume: u8) -> *mut c_void;
     fn clipp_player_close(player: *mut c_void);
     fn clipp_player_time(player: *mut c_void, time: *mut PlayerTime) -> i32;
+    fn clipp_player_error(player: *mut c_void, message: *mut u8, capacity: usize) -> usize;
     fn clipp_player_frame(
         player: *mut c_void,
         context: *mut c_void,
@@ -174,10 +175,18 @@ impl Player {
                 .first_frame
                 .is_some_and(|t| time.ended || t.elapsed() > Duration::from_secs(5))
         {
-            ensure!(
-                self.software.get_mut().is_none(),
-                "Could not load the audio tracks"
-            );
+            if self.software.get_mut().is_some() {
+                let mut message = [0; 1024];
+                // The bridge copies at most capacity bytes from the current native error.
+                let len = unsafe {
+                    clipp_player_error(self.handle.as_ptr(), message.as_mut_ptr(), message.len())
+                };
+                ensure!(len != 0, "Could not load the audio tracks");
+                anyhow::bail!(
+                    "Playback failed. {}",
+                    String::from_utf8_lossy(&message[..len])
+                );
+            }
             unsafe { clipp_player_rate(self.handle.as_ptr(), 0.) };
             // Until the first picture, retry at the requested hover position.
             // A later failure resumes from the last displayed position.
