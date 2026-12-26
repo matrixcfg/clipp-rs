@@ -13,6 +13,7 @@ SCREENCAST = "org.freedesktop.portal.ScreenCast"
 SESSION = "org.freedesktop.portal.Session"
 PROPERTIES = "org.freedesktop.DBus.Properties"
 DISPLAY, WINDOW = 1, 2
+HIDDEN, EMBEDDED, METADATA = 1, 2, 4
 
 
 class Request(dbus.service.Object):
@@ -50,6 +51,7 @@ class ScreenCast(dbus.service.Object):
         self.requests = 0
         self.opened = 0
         self.kind = WINDOW
+        self.cursor_modes = HIDDEN | EMBEDDED
         self.cancel = False
         self.revoke = False
 
@@ -63,7 +65,7 @@ class ScreenCast(dbus.service.Object):
     @dbus.service.method(PROPERTIES, in_signature="s", out_signature="a{sv}")
     def GetAll(self, interface):
         return {"version": dbus.UInt32(6), "AvailableSourceTypes": dbus.UInt32(DISPLAY | WINDOW),
-                "AvailableCursorModes": dbus.UInt32(3)}
+                "AvailableCursorModes": dbus.UInt32(self.cursor_modes)}
 
     @dbus.service.method(PROPERTIES, in_signature="ss", out_signature="v")
     def Get(self, interface, prop):
