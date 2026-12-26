@@ -1,57 +1,155 @@
 #!/usr/bin/env bash
+# This script is also shipped beside the archives for offline rebuilds.
 set -euo pipefail
 
 [[ $(uname -s) == Darwin ]]
-cd "$(dirname "$0")/.."
-case ${1:-} in
-    '') resources= ;;
-    --resources) resources=$(cd "${2:?Missing application resources directory}" && pwd -P) ;;
-    *) echo "Usage: $0 [--resources directory]" >&2; exit 1 ;;
-esac
-mkdir -p target/media
-cd target/media
-
-# These are the unmodified OSXExperts and evermeet.cx executables. Use a
-# versioned mirror because the original download URLs roll to newer builds.
-source_url=https://github.com/ponder-dev/ffmpeg-builds/releases/download/macos-1
 arch=$(uname -m)
-case $arch in
-    arm64)
-        suffix=9.0-darwin-arm64
-        archive=7f607a00dd0d28a729d5a4811205812eef01cf6ef6155025febb6f36a9062d52
-        ffmpeg=591260c945d0eef150e3bf82b0ef988bd36a9cecc18ff05d6679617159f0a95e
-        ffprobe=e11c17e8200b3ee4c4c186d245e2b4053f01d56957336c1817fca0b997469106
+[[ $arch == arm64 || $arch == x86_64 ]]
+here=$(cd "$(dirname "$0")" && pwd -P)
+script="$here/fetch-media-macos.sh"
+resources=
+case ${1:-} in
+    ''|--resources)
+        if [[ $# != 0 ]]; then
+            resources=$(cd "${2:?Missing application resources directory}" && pwd -P)
+        fi
+        cd "$here/.."
+        mkdir -p target/media/archives
+        cd target/media
+        sources="$PWD/archives"
         ;;
-    x86_64)
-        suffix=9.1-darwin-x64
-        archive=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
-        ffmpeg=1e3026f19f8b8d67c5fa0987aa3bac376d45c7b0e0485dc22515fc011546f8c2
-        ffprobe=272759075855b9d34a37b60dfef2274f599f12fe97735019aa5c763a2bf89e75
+    --rebuild)
+        mkdir -p "${2:?Missing rebuild output directory}"
+        cd "$2"
+        sources=$here
         ;;
-    *) echo "Unsupported macOS architecture: $arch" >&2; exit 1 ;;
+    *) echo "Usage: $0 [--resources directory | --rebuild directory]" >&2; exit 1 ;;
 esac
-
-work=$(mktemp -d .fetch.XXXXXXXX)
+export LC_ALL=C MACOSX_DEPLOYMENT_TARGET=15.0
+work=$(mktemp -d /tmp/clipp-media.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
+work=$(cd "$work" && pwd -P)
+
+archives=()
 fetch() {
-    local file=$1 hash=$2 remote=$3
-    [[ ! -L $file && ! -d $file ]]
-    if [[ ! -f $file ]] || ! echo "$hash  $file" | shasum -a 256 -c -; then
-        curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 \
-            "$source_url/$remote" -o "$work/$file"
+    local file=$1 hash=$2 url=$3
+    local path="$sources/$file"
+    [[ ! -L $path && ! -d $path ]]
+    if [[ ! -f $path ]] || ! echo "$hash  $path" | shasum -a 256 -c -; then
+        if [[ $sources == "$here" ]]; then
+            echo "Missing or corrupt bundled source: $file" >&2
+            exit 1
+        fi
+        curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 "$url" -o "$work/$file"
         echo "$hash  $work/$file" | shasum -a 256 -c -
-        mv -f "$work/$file" "$file"
+        mv -f "$work/$file" "$path"
     fi
+    archives+=("$path")
 }
-fetch ffmpeg "$ffmpeg" "ffmpeg-$suffix"
-fetch ffprobe "$ffprobe" "ffprobe-$suffix"
+
+ffmpeg=ffmpeg-9.1
+revision=b35605ace3ddf7c1a5d67a2eb553f034aef41d55
+x264=x264-$revision
+x265=x265_4.4
+aom=libaom-3.15.3
+nasm=nasm-2.16.03
+
+fetch "$ffmpeg.tar.xz" 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433 \
+    "https://ffmpeg.org/releases/$ffmpeg.tar.xz"
+fetch "$x264.tar.gz" cd71a7515b0e9a012e1ac9b1f8415bebcaf6fc97d4db32286642ac4c0fbe24f9 \
+    "https://codeload.github.com/mirror/x264/tar.gz/$revision"
+fetch "$x265.tar.gz" b33b181351b004994cc02a92b4d24f389c2d666caf5edb8a96a43422e0989aee \
+    "https://github.com/Multicorewareinc/x265/releases/download/4.4/$x265.tar.gz"
+fetch "$aom.tar.gz" 12c01dc731ed7b5a999e28120b45bf58a002ba3435a4ba2cfbc1e084a27c9c04 \
+    "https://storage.googleapis.com/aom-releases/$aom.tar.gz"
+if [[ $arch == x86_64 ]]; then
+    fetch "$nasm.tar.xz" 1412a1c760bbd05db026b6c0d1657affd6631cd0a63cddb6f73cc6d4aa616148 \
+        "https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/$nasm.tar.xz"
+fi
+
+build() (
+    cd "$work"
+    for archive in "${archives[@]}"; do tar -xf "$archive"; done
+    jobs=$(sysctl -n hw.logicalcpu)
+    prefix="$work/local"
+    mkdir -p "$prefix/bin"
+    export CC=clang CXX=clang++ ZERO_AR_DATE=1 SOURCE_DATE_EPOCH=1767225600
+    export CFLAGS="-ffile-prefix-map=$work=." CXXFLAGS="-ffile-prefix-map=$work=."
+    export PATH="$prefix/bin:$PATH" PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig"
+    export CMAKE_BUILD_PARALLEL_LEVEL="$jobs"
+
+    # Use the same assembler for all Intel SIMD implementations.
+    if [[ $arch == x86_64 ]]; then
+        (
+            cd "$nasm"
+            ./configure --prefix="$prefix"
+            make -j"$jobs" nasm
+            install -m755 nasm "$prefix/bin/"
+        )
+    fi
+
+    (
+        cd "$x264"
+        ./configure --prefix="$prefix" --enable-static --enable-pic --disable-cli --disable-opencl
+        make -j"$jobs" install-lib-static
+    )
+
+    common=(-G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix"
+        -DCMAKE_OSX_ARCHITECTURES="$arch" -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET")
+    # x265's native multilib target merges the 8, 10 and 12-bit variants.
+    cmake -S "$x265/source" -B hevc "${common[@]}" \
+        -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DENABLE_PIC=ON -DENABLE_ASSEMBLY=ON \
+        -DENABLE_MULTILIB=ON -DMULTILIB_ARCHIVER=/usr/bin/libtool
+    cmake --build hevc --target install
+
+    cmake -S "$aom" -B av1 "${common[@]}" \
+        -DBUILD_SHARED_LIBS=OFF -DCONFIG_PIC=1 -DENABLE_NASM=ON -DCONFIG_AV1_HIGHBITDEPTH=1 \
+        -DENABLE_DOCS=OFF -DENABLE_TESTS=OFF -DENABLE_TESTDATA=OFF -DENABLE_TOOLS=OFF \
+        -DENABLE_EXAMPLES=OFF -DCONFIG_LIBYUV=0 -DCONFIG_WEBM_IO=0
+    cmake --build av1 --target install
+
+    cd "$ffmpeg"
+    # pkg-config resolves only the static libraries built above. Keep the
+    # temporary prefix out of FFmpeg's public configuration string.
+    ./configure --cc=clang --cxx=clang++ --disable-autodetect \
+        --enable-gpl --enable-version3 --enable-static --disable-shared \
+        --disable-doc --disable-debug --disable-ffplay --disable-network \
+        --disable-devices --enable-indev=lavfi --enable-pthreads --enable-zlib \
+        --enable-audiotoolbox --enable-videotoolbox --enable-libx264 \
+        --enable-libx265 --enable-libaom --pkg-config-flags=--static --extra-libs=-lc++
+    make -j"$jobs" ffmpeg ffprobe
+)
+
+# A local (or CI) cache is reusable only for the same source pins, build
+# recipe, native toolchain and unmodified outputs. Always re-run the probes.
+{
+    echo "$arch $MACOSX_DEPLOYMENT_TARGET"
+    shasum -a 256 < "$script"
+    clang --version
+    xcrun --show-sdk-version
+    cmake --version
+    pkg-config --version
+} > "$work/recipe"
+for file in ffmpeg ffprobe .media-build; do [[ ! -L $file && ! -d $file ]]; done
+stamp() {
+    cat "$work/recipe"
+    shasum -a 256 ffmpeg ffprobe
+}
+if [[ ! -x ffmpeg || ! -x ffprobe || ! -f .media-build ]] || ! stamp | cmp -s .media-build -; then
+    build
+    for tool in ffmpeg ffprobe; do mv -f "$work/$ffmpeg/$tool" "$tool"; done
+fi
 for tool in ffmpeg ffprobe; do
-    chmod 755 "$tool"
     lipo "$tool" -verify_arch "$arch"
     otool -L "$tool" | awk 'NR > 1 && $1 !~ /^\/(System\/Library|usr\/lib)\// {
         print "Unexpected media dependency: " $1 > "/dev/stderr"; exit 1
     }'
     "./$tool" -hide_banner -version
+    "./$tool" -hide_banner -buildconf > "$work/configuration" 2>&1
+    if grep -E '/Users/|clipp-media\.' "$work/configuration"; then
+        echo "Build path leaked into $tool configuration" >&2
+        exit 1
+    fi
 done
 
 ./ffmpeg -hide_banner -encoders > "$work/encoders"
@@ -65,19 +163,42 @@ for filter in afftdn aformat amix asplit aresample pan volume scale pad setsar s
     grep -F " $filter " "$work/filters" || { echo "Missing filter: $filter" >&2; exit 1; }
 done
 
+./ffmpeg -hide_banner -decoders > "$work/decoders"
+grep -F ' libaom-av1 ' "$work/decoders"
+# Verify 10-bit encoding and decoding with actual frames. An 8-bit-only
+# libx265 build advertises the same codec name and silently converts input.
+for codec in libx265 libaom-av1; do
+    clip="$work/$codec.mp4"
+    ./ffmpeg -v error -f lavfi -i color=size=128x128:rate=1 -frames:v 1 \
+        -pix_fmt yuv420p10le -c:v "$codec" "$clip"
+    test "$(./ffprobe -v error -show_entries stream=pix_fmt -of csv=p=0 "$clip")" = yuv420p10le
+    ./ffmpeg -v error -xerror -i "$clip" -f null -
+done
+stamp > "$work/stamp"
+mv -f "$work/stamp" .media-build
+
 if [[ -n $resources ]]; then
-    source="ffmpeg-${suffix%%-*}"
-    fetch "$source.tar.xz" "$archive" "$source.tar.xz"
-    install -m644 "$source.tar.xz" "$resources/"
+    bundle="$resources/MediaSources"
+    mkdir "$bundle"
+    install -m644 "$script" "${archives[@]}" "$bundle/"
     for file in COPYING.GPLv2 COPYING.GPLv3 LICENSE.md; do
-        tar -xOf "$source.tar.xz" "$source/$file" > "$resources/FFmpeg-$file"
+        tar -xOf "$sources/$ffmpeg.tar.xz" "$ffmpeg/$file" > "$bundle/FFmpeg-$file"
     done
+    tar -xOf "$sources/$x264.tar.gz" "$x264/COPYING" > "$bundle/x264-COPYING"
+    tar -xOf "$sources/$x265.tar.gz" "$x265/COPYING" > "$bundle/x265-COPYING"
+    for file in LICENSE PATENTS AUTHORS; do
+        tar -xOf "$sources/$aom.tar.gz" "$aom/$file" > "$bundle/libaom-$file"
+    done
+    for lib in fastfeat vector x86inc; do
+        tar -xOf "$sources/$aom.tar.gz" "$aom/third_party/$lib/LICENSE" > "$bundle/libaom-$lib-LICENSE"
+    done
+    if [[ $arch == x86_64 ]]; then
+        tar -xOf "$sources/$nasm.tar.xz" "$nasm/LICENSE" > "$bundle/NASM-LICENSE"
+    fi
     {
-        cat ../../packaging/macos/FFmpeg.txt
-        printf '\nSHA-256 of %s.tar.xz\n%s\n' "$source" "$archive"
-        for tool in ffmpeg ffprobe; do
-            "./$tool" -hide_banner -L
-            "./$tool" -hide_banner -buildconf
-        done
+        cat "$here/../packaging/macos/FFmpeg.txt"
+        echo
+        ./ffmpeg -hide_banner -L
+        ./ffmpeg -hide_banner -buildconf
     } > "$resources/FFmpeg.txt" 2>&1
 fi
