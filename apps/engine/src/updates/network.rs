@@ -205,6 +205,11 @@ pub async fn discover(prereleases: bool) -> Result<Option<(Version, Vec<u8>)>> {
     let Some(tag) = latest(&client, prereleases).await? else {
         return Ok(None);
     };
+    // Older v2 feeds predate the Mac packages. Never require an artifact
+    // we could not install even if the feed listed it.
+    if tag <= version(manifest::CURRENT)? {
+        return Ok(None);
+    }
     let json = bytes(
         get(&client, &asset(&tag, FEED)).await?,
         MANIFEST_LIMIT as u64,

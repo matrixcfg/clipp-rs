@@ -56,7 +56,7 @@ struct Manifest {
     #[serde(rename = "schemaVersion")]
     schema: u32,
     version: String,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     platforms: Platforms,
     #[cfg(target_os = "linux")]
     platforms: std::collections::BTreeMap<String, Artifact>,
@@ -68,6 +68,21 @@ struct Platforms {
     #[serde(rename = "windows-x86_64-nsis")]
     windows: Artifact,
 }
+
+// Unlike Linux, there is exactly one package format for a given Mac build.
+// Deserialize just that entry so duplicate keys are an error.
+#[cfg(target_os = "macos")]
+#[derive(Deserialize)]
+struct Platforms {
+    #[cfg_attr(target_arch = "aarch64", serde(rename = "macos-aarch64-dmg"))]
+    #[cfg_attr(target_arch = "x86_64", serde(rename = "macos-x86_64-dmg"))]
+    image: Artifact,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const MAC_IMAGE: (&str, &str) = ("arm64", "macos-aarch64-dmg");
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const MAC_IMAGE: (&str, &str) = ("x64", "macos-x86_64-dmg");
 
 #[derive(Deserialize)]
 struct Artifact {
@@ -104,6 +119,12 @@ pub fn parse(json: &[u8], expected: &Version) -> Result<Release> {
     );
     #[cfg(windows)]
     let (artifact, filename, purpose) = (manifest.platforms.windows, setup_name(&v), "desktop");
+    #[cfg(target_os = "macos")]
+    let (artifact, filename, purpose) = (
+        manifest.platforms.image,
+        format!("clipp-rs-{v}-macos-{}.dmg", MAC_IMAGE.0),
+        MAC_IMAGE.1,
+    );
     #[cfg(target_os = "linux")]
     let (artifact, filename, purpose) = {
         let package = clipp_protocol::installation::Package::running()?;
@@ -133,6 +154,38 @@ pub fn parse(json: &[u8], expected: &Version) -> Result<Release> {
         setup_url: artifact.url,
         setup_signature,
     })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn disk_image_matches_the_build_architecture_and_signature_purpose() -> Result<()> {
+    let signatures: serde_json::Value =
+        serde_json::from_str(include_str!("macos/test-signatures.json"))?;
+    let key = parse_key(signatures["key"].as_str().unwrap())?;
+    let tag = version("1.2.3-beta.10")?;
+    let (arch, platform) = MAC_IMAGE;
+    let other = if arch == "arm64" { "x64" } else { "arm64" };
+    let metadata = |file: &str, signature: &str| {
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2, "version": tag.to_string(),
+            "platforms": { (platform): {
+                "url": asset(&tag, &format!("clipp-rs-{tag}-macos-{file}.dmg")),
+                "signature": signatures[signature]
+            }}
+        }))
+    };
+    let json = metadata(arch, arch)?;
+    let image = parse(&json, &tag)?;
+    image.verify_setup(format!("test {arch}").as_bytes(), &key, || Ok(()))?;
+    assert!(
+        image
+            .verify_setup("changed".as_bytes(), &key, || Ok(()))
+            .is_err()
+    );
+    assert!(parse(&metadata(other, arch)?, &tag).is_err());
+    assert!(parse(&metadata(arch, other)?, &tag).is_err());
+    assert!(parse(&json, &version("1.2.3")?).is_err());
+    Ok(())
 }
 
 impl Release {
