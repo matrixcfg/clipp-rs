@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import <Carbon/Carbon.h>
+#import <ServiceManagement/ServiceManagement.h>
 #import <UserNotifications/UserNotifications.h>
 
 // All menu and hotkey state is confined to the AppKit thread. Never install a
@@ -215,6 +216,32 @@ void clipp_menu_close(void) {
 
 void clipp_menu_sound(void) {
     dispatch_async(dispatch_get_main_queue(), ^{ [[NSSound soundNamed:@"Pop"] play]; });
+}
+
+static SMAppService *loginAgent(void) {
+    return [SMAppService agentServiceWithPlistName:@"com.github.ohne-b.clipp-rs.plist"];
+}
+
+int clipp_login_state(void) {
+    @autoreleasepool {
+        return loginAgent().status == SMAppServiceStatusEnabled;
+    }
+}
+
+int clipp_login_set(bool enabled) {
+    @autoreleasepool {
+        SMAppService *agent = loginAgent();
+        if (enabled) {
+            if (agent.status == SMAppServiceStatusEnabled) return 0;
+            if (agent.status == SMAppServiceStatusNotRegistered) {
+                [agent registerAndReturnError:nil];
+            }
+            if (agent.status == SMAppServiceStatusRequiresApproval) return 1;
+            return agent.status == SMAppServiceStatusEnabled ? 0 : -1;
+        }
+        if (agent.status == SMAppServiceStatusNotRegistered) return 0;
+        return [agent unregisterAndReturnError:nil] ? 0 : -1;
+    }
 }
 
 void clipp_menu_notice(const char *text) {

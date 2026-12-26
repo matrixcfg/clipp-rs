@@ -72,7 +72,22 @@ struct App {
 
 pub(crate) fn run() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "macos")]
+    if args.next_if(|arg| arg == "--login").is_some() {
+        use std::os::unix::process::CommandExt;
+        ensure!(args.next().is_none(), "Unexpected login arguments");
+        // SMAppService stops its job when the user unregisters it. Keep the
+        // recorder out of that job's process group so recording can continue.
+        if clipp_protocol::scope()? == "app" && !clipp_protocol::installation_in_progress() {
+            clipp_protocol::installed_directory()?;
+            let _recorder = clipp_protocol::installation::engine_command()?
+                .arg("--background")
+                .process_group(0)
+                .spawn()?;
+        }
+        return Ok(());
+    }
+    #[cfg(unix)]
     if args.next_if(|arg| arg == "--after-update").is_some() {
         frame::wait_for_exit()?;
     }
@@ -181,7 +196,7 @@ fn run_window(
                 Err(error) => ui.set_message(error.to_string().into()),
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if let Some(frame) = instance.as_mut()
             && let Some(ui) = weak.upgrade()
             && frame.handle(&ui, event)
