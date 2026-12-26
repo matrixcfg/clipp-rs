@@ -75,6 +75,17 @@ if [[ $step == --prepare ]]; then
     install -m755 target/media/ffmpeg target/media/ffprobe "$bin/"
     for file in "$bin/"*; do
         test "$(lipo -archs "$file")" = "$(uname -m)"
+        # A newer SDK is fine. The loader must still accept every binary
+        # on 15.0, including media tools with older Mach-O load commands.
+        otool -l "$file" | awk '
+            $1 == "cmd" { legacy = ($2 == "LC_VERSION_MIN_MACOSX") }
+            $1 == "minos" || (legacy && $1 == "version") {
+                split($2, v, /\./)
+                if (v[1] + 0 > 15 || (v[1] == 15 && v[2] + v[3] > 0)) exit 1
+                found = 1
+            }
+            END { if (!found) exit 1 }
+        ' || { echo "Incompatible macOS deployment target: $file" >&2; exit 1; }
         otool -L "$file" | awk 'NR > 1 && $1 !~ /^\/(System\/Library|usr\/lib)\// {
             print "Unexpected bundle dependency: " $1 > "/dev/stderr"; exit 1
         }'
