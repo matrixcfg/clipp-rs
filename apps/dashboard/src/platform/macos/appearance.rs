@@ -9,6 +9,10 @@ pub(crate) fn configure(ui: &Dashboard) {
     store.set_has_quit_action(true);
     store.set_has_push_to_talk(true);
     store.set_right_alt_name("right Option".into());
+    store.set_audio_apps_label("Running apps".into());
+    store.set_capture_access_help(
+        "To list windows, select Refresh sources. If macOS asks, allow Screen & System Audio Recording.".into(),
+    );
     store.set_shortcut_help(
         "Select a shortcut and press a letter, digit or F1–F20 (except F12). You can hold Ctrl, Option, Shift or Cmd. Esc cancels recording. Clear a shortcut to turn it off. Changes apply immediately.".into(),
     );
@@ -34,6 +38,7 @@ fn mac_audio_settings_preserve_the_selected_modifier() -> anyhow::Result<()> {
     store.set_settings_section(SettingsSection::Audio);
     store.set_has_push_to_talk(true);
     store.set_has_presets(true);
+    store.set_supports_games(true);
     // Keep the baseline independent of the platform running this headless test.
     ui.set_integrated_frame(true);
     store.set_system_titlebar(false);
@@ -78,6 +83,8 @@ fn mac_audio_settings_preserve_the_selected_modifier() -> anyhow::Result<()> {
     };
     assert_eq!(store.get_right_alt_name(), "right Alt");
     snapshot("audio-before")?;
+    store.set_settings_section(SettingsSection::Capture);
+    snapshot("capture-before")?;
     configure(&ui);
     base.session_hotkey = "Option+F7".into();
     settings::populate_shortcuts(&ui, &base, (&base).into());
@@ -88,7 +95,10 @@ fn mac_audio_settings_preserve_the_selected_modifier() -> anyhow::Result<()> {
         std::env::var_os("CLIPP_SYSTEM_TITLEBAR").is_none_or(|v| v != "0")
     );
     assert_eq!(store.get_right_alt_name(), "right Option");
+    assert_eq!(store.get_audio_apps_label(), "Running apps");
     assert_eq!(store.get_talk_index(), 2);
+    snapshot("capture-macos")?;
+    store.set_settings_section(SettingsSection::Audio);
     snapshot("audio-macos")?;
     let updated = settings::read(&ui, base.clone(), &sources, &choices);
     assert_eq!(updated.preferences, base.preferences);

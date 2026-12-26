@@ -78,6 +78,18 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
         }
     });
     let weak = ui.as_weak();
+    let state = Rc::downgrade(app);
+    ui.global::<crate::Store>()
+        .on_refresh_capture_sources(move || {
+            if let (Some(ui), Some(app)) = (weak.upgrade(), state.upgrade())
+                && ui.get_connected()
+                && ui.get_page() == AppPage::Settings
+                && ui.get_settings_section() == crate::SettingsSection::Capture
+            {
+                app.borrow().send(&ui, Job::RefreshCaptureSources);
+            }
+        });
+    let weak = ui.as_weak();
     ui.global::<crate::Store>().on_choose_folder(move || {
         if let Some(ui) = weak.upgrade() {
             match dialogs::pick_path(&ui, true) {
@@ -494,9 +506,6 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
                 app.connect(&ui);
             }
         }
-    });
-    on!(on_refresh_sources, |app, ui| {
-        app.borrow_mut().refresh_sources(&ui, true);
     });
     on!(on_toggle_buffer, |app, ui| {
         app.borrow_mut().toggle_buffer(&ui);

@@ -101,11 +101,14 @@ export global Store {
     in property <[string]> alternate-options: ["15 seconds", "30 seconds", "60 seconds", "2 minutes", "3 minutes", "5 minutes"];
     in-out property <int> alternate-index;
     in property <[string]> playing-apps: ["Choose a running app"];
+    in property <string> audio-apps-label: "Apps playing sound";
+    in property <string> capture-access-help;
     in-out property <bool> include-game-audio;
     in-out property <float> game-volume: 100;
     in property <string> storage-warning;
     callback add-playing-app(int);
     callback refresh-sources;
+    callback refresh-capture-sources;
     in-out property <int> talk-index;
     in property <bool> testing-mic;
     in property <int> meter-level;

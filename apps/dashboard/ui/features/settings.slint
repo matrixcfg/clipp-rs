@@ -187,6 +187,10 @@ export component Settings inherits Rectangle {
                 text: "When recording starts, your desktop asks which source to share. It may remember a display selection.";
                 color: Theme.muted; font-size: 12px; wrap: word-wrap;
             }
+            if root.capture && Store.capture-access-help != "": Text {
+                text: Store.capture-access-help;
+                color: Theme.muted; font-size: 12px; wrap: word-wrap;
+            }
             if root.audio: AudioSettings {}
             if root.quality: GroupLabel { text: "VIDEO AND REPLAY"; }
             if root.quality: SettingsGroup {

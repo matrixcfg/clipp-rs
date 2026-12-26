@@ -21,6 +21,7 @@ pub enum Job {
     Render(Box<clipp_protocol::ClipEdit>),
     Updater(Command),
     Sources,
+    RefreshCaptureSources,
     Browse(Browse),
     Detail { id: String, token: u64 },
     Stop,
@@ -271,11 +272,13 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                 let result = request(&command).map(|_| ()).map_err(|e| e.to_string());
                 after_status = Some(Update::UpdaterResult(result));
             }
-            Some(Job::Sources) => {
-                // A request from the picker may ask for permission. The initial
-                // library connection below must remain silent.
+            Some(Job::Sources | Job::RefreshCaptureSources) => {
+                // Only an explicit refresh in Capture may request access.
+                // Initial connection, navigation, quick menu and Audio stay silent.
                 #[cfg(target_os = "macos")]
-                if let Err(error) = request(&Command::RequestCaptureAccess) {
+                if matches!(job, Some(Job::RefreshCaptureSources))
+                    && let Err(error) = request(&Command::RequestCaptureAccess)
+                {
                     send(Update::Message(error.to_string()));
                 }
                 match sources() {

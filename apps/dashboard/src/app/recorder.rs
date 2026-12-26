@@ -246,9 +246,7 @@ impl App {
     }
 
     pub(super) fn refresh_sources(&mut self, ui: &Dashboard, force: bool) {
-        // The silent startup list may exclude windows until the first visit.
         if (force
-            || cfg!(target_os = "macos")
             || self
                 .sources_checked
                 .is_none_or(|t| t.elapsed().as_secs() >= 10))
@@ -384,6 +382,38 @@ fn needs_notice(event: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{storage_fraction, storage_size};
+
+    #[test]
+    fn only_explicit_capture_refresh_can_request_screen_access() -> anyhow::Result<()> {
+        use super::Job;
+        use crate::{AppPage, SettingsSection, Store, app};
+        use slint::ComponentHandle;
+        use std::sync::mpsc;
+
+        let ui = crate::test_dashboard()?;
+        let (tx, jobs) = mpsc::sync_channel(8);
+        let state = app::bind_dashboard(&ui, None, tx, mpsc::channel().1);
+        let store = ui.global::<Store>();
+        ui.set_connected(true);
+        store.invoke_refresh_capture_sources();
+        assert!(jobs.try_recv().is_err());
+        store.set_page(AppPage::Settings);
+        store.set_settings_section(SettingsSection::Audio);
+        store.invoke_refresh_capture_sources();
+        assert!(jobs.try_recv().is_err());
+        store.invoke_refresh_sources();
+        assert!(matches!(jobs.try_recv()?, Job::Sources));
+        store.set_settings_section(SettingsSection::Capture);
+        state.borrow_mut().sources_checked = None;
+        state.borrow_mut().refresh_sources(&ui, false);
+        assert!(matches!(jobs.try_recv()?, Job::Sources));
+        // The titlebar quick menu is silent even on the Capture page.
+        store.invoke_refresh_sources();
+        assert!(matches!(jobs.try_recv()?, Job::Sources));
+        store.invoke_refresh_capture_sources();
+        assert!(matches!(jobs.try_recv()?, Job::RefreshCaptureSources));
+        Ok(())
+    }
 
     #[test]
     fn an_empty_window_picker_disarms_replay_until_a_window_is_confirmed() -> anyhow::Result<()> {

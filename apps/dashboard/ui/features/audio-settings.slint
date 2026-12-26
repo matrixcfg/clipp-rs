@@ -105,11 +105,11 @@ export component AudioSettings inherits VerticalLayout {
         ToggleRow { label: "Include game audio"; checked <=> Store.include-game-audio; }
         if Store.include-game-audio: LevelRow { label: "Game audio level"; level <=> Store.game-volume; }
         if Store.audio-apps.length < 8: SettingRow {
-            label: "Apps playing sound";
+            label: Store.audio-apps-label;
             HorizontalLayout {
                 spacing: 6px;
                 DropDown {
-                    model: Store.playing-apps; current-index: 0; accessible-label: "Apps playing sound";
+                    model: Store.playing-apps; current-index: 0; accessible-label: Store.audio-apps-label;
                     selected(index) => {
                         if index > 0 {
                             Store.add-playing-app(index - 1);

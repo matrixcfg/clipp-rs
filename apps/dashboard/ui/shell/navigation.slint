@@ -55,7 +55,6 @@ export component Navigation inherits Rectangle {
 }
 
 export component SectionHeader inherits Rectangle {
-    callback refresh-sources;
     private property <bool> capture: Store.page == AppPage.settings && Store.settings-section == SettingsSection.capture;
     vertical-stretch: 0;
     background: Theme.surface; border-top-left-radius: Theme.workspace-radius;
@@ -73,6 +72,13 @@ export component SectionHeader inherits Rectangle {
             if Store.existing-preset: Action { label: "Remove preset"; quiet: true; enabled: Store.connected && !Store.preset-pending; clicked => { Store.submit-preset(true); } }
             Action { label: "All presets"; quiet: true; clicked => { Store.close-preset(); } }
         }
-        if root.capture || (Store.page == AppPage.settings && Store.settings-section == SettingsSection.audio): Action { label: "Refresh sources"; symbol: @image-url("../../../../assets/icons/refresh.svg"); quiet: true; enabled: Store.connected; clicked => { root.refresh-sources(); } }
+        if root.capture || (Store.page == AppPage.settings && Store.settings-section == SettingsSection.audio): Action {
+            label: "Refresh sources"; symbol: @image-url("../../../../assets/icons/refresh.svg");
+            quiet: true; enabled: Store.connected;
+            clicked => {
+                if root.capture { Store.refresh-capture-sources(); }
+                else { Store.refresh-sources(); }
+            }
+        }
     }
 }
