@@ -15,6 +15,9 @@ pub(crate) use linux::{ENCODERS, FORMATS, configure, microphone, player};
 pub(crate) mod macos;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{ENCODERS, FORMATS, configure, microphone, player};
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "macos/appearance.rs"]
+mod macos_appearance;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

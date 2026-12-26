@@ -1,9 +1,10 @@
+mod appearance;
 pub(crate) mod microphone;
 pub(crate) mod player;
 
 use anyhow::{Result, ensure};
+pub(crate) use appearance::configure;
 use clipp_protocol::VideoFormat;
-use slint::ComponentHandle;
 use std::{
     ffi::{CString, OsStr, c_char},
     fmt::Write,
@@ -23,26 +24,6 @@ pub(crate) const FORMATS: [VideoFormat; 5] = [
 #[cfg(target_arch = "x86_64")]
 pub(crate) const FORMATS: [VideoFormat; 3] =
     [VideoFormat::H264, VideoFormat::Hevc, VideoFormat::Av1];
-
-pub(crate) fn configure(ui: &crate::Dashboard) {
-    let store = ui.global::<crate::Store>();
-    let system = std::env::var_os("CLIPP_SYSTEM_TITLEBAR").is_none_or(|v| v != "0");
-    ui.set_integrated_frame(!system);
-    store.set_system_titlebar(system);
-    store.set_has_quit_action(true);
-    store.set_has_push_to_talk(true);
-    store.set_right_alt_name("right Option".into());
-    store.set_shortcut_help(
-        "Select a shortcut and press a letter, digit or F1–F20 (except F12). You can hold Ctrl, Option, Shift or Cmd. Esc cancels recording. Clear a shortcut to turn it off. Changes apply immediately.".into(),
-    );
-    store.set_hdr_help(
-        "Use an HDR source on Apple silicon. HDR playback requires a compatible decoder and display.".into(),
-    );
-    store.set_decoder_name("AVFoundation".into());
-    store.set_manual_update_help(
-        "Install the app from a disk image in Applications to enable updates.".into(),
-    );
-}
 
 unsafe extern "C" {
     fn clipp_clipboard_sequence() -> u32;
