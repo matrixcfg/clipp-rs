@@ -85,10 +85,13 @@ pub(in crate::capture) fn command(
         remux(&mut cmd, format, s.fps);
     } else {
         encoding::software(&mut cmd, format, params.performance);
+        // Raw NV12/P010 loses the source attachment dictionary in transit.
+        // Tag the filtered frames as well as the output stream: otherwise
+        // the encoder can publish a 10-bit movie with no PQ transfer tag.
         let filter = if format.hdr() {
-            "format=yuv420p10le,setsar=1"
+            "format=yuv420p10le,setsar=1,setparams=range=tv:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"
         } else {
-            "format=yuv420p,setsar=1"
+            "format=yuv420p,setsar=1,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
         };
         encoding::output(&mut cmd, s, filter);
     }

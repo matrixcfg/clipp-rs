@@ -160,7 +160,12 @@ fn round_trip(tools: &Path, format: VideoFormat, encoder: &str) -> Result<()> {
     if format.hdr() {
         assert_eq!(tracks[0]["color_transfer"], "smpte2084");
         assert_eq!(tracks[0]["color_primaries"], "bt2020");
+        assert_eq!(tracks[0]["color_space"], "bt2020nc");
         assert_eq!(tracks[0]["pix_fmt"], "yuv420p10le");
+    } else {
+        assert_eq!(tracks[0]["color_transfer"], "bt709");
+        assert_eq!(tracks[0]["color_primaries"], "bt709");
+        assert_eq!(tracks[0]["color_space"], "bt709");
     }
     for track in &tracks[1..] {
         assert_eq!(track["codec_name"], "aac");
