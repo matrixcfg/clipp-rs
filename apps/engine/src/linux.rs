@@ -1,7 +1,9 @@
 //! Desktop services share one D-Bus event loop for the lifetime of the engine.
 pub mod autostart;
+mod desktop;
 pub mod display;
 
+pub(crate) use desktop::Desktop;
 use std::sync::LazyLock;
 use tokio::runtime::{Builder, Runtime};
 
@@ -17,7 +19,5 @@ pub fn portal_runtime() -> anyhow::Result<&'static Runtime> {
 }
 
 pub fn wayland() -> bool {
-    ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
-        .iter()
-        .any(|key| std::env::var_os(key).is_some_and(|s| !s.is_empty()))
+    Desktop::current() == Desktop::Wayland
 }
