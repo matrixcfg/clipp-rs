@@ -1,6 +1,6 @@
 #[cfg(windows)]
 mod windows;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use clipp_protocol::local_path as local_drive;
 #[cfg(windows)]
 use windows::local_drive;
@@ -17,6 +17,10 @@ use std::{
 mod epic;
 #[cfg(windows)]
 mod icon;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos as icon;
 mod registration;
 mod steam;
 pub(super) mod tracking;
@@ -93,7 +97,7 @@ fn identify(root: &Path, exe: &Path) -> Option<(String, Option<StoreId>)> {
     if !valid_name(name) {
         return None;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let _ = icon::cache(root, name, exe);
     Some((name.into(), store))
 }
@@ -163,6 +167,10 @@ fn installed_title(exe: &Path) -> Option<(String, Option<StoreId>)> {
             f.read_exact(&mut head).is_ok() && head == *b"GDPC"
         });
     let layout = unity || unreal || godot;
+    #[cfg(target_os = "macos")]
+    let bundle_game = macos::game_title(exe);
+    #[cfg(target_os = "macos")]
+    let layout = layout || bundle_game.is_some();
     for folder in dir.ancestors().take(6).filter(|p| p.parent().is_some()) {
         if let Some(common) = folder.parent()
             && common
@@ -185,6 +193,10 @@ fn installed_title(exe: &Path) -> Option<(String, Option<StoreId>)> {
         if let Some(name) = gog_title(folder, exe, &exe_name) {
             return Some((name, None));
         }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(title) = bundle_game {
+        return Some((title, None));
     }
     if !layout {
         return None;

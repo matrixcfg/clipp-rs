@@ -55,6 +55,10 @@ pub(super) fn game(
             .filter(|p| p.is_file())
             .or_else(|| steam_home().map(|p| p.join("appcache/appinfo.vdf")))
             .and_then(|p| app_info(&p, id, relative));
+        #[cfg(target_os = "macos")]
+        if super::macos::bundle(exe).is_some() && !super::macos::is_bundle_main(exe) {
+            return None;
+        }
         return match info {
             Some((game, launch)) => (game
                 && (launch || engine_layout || super::title_key(&title) == exe_name))
@@ -76,6 +80,11 @@ fn steam_home() -> Option<PathBuf> {
     .into_iter()
     .map(|dir| home.join(dir))
     .find(|root| root.is_absolute() && root.join("appcache/appinfo.vdf").is_file())
+}
+
+#[cfg(target_os = "macos")]
+fn steam_home() -> Option<PathBuf> {
+    Some(std::env::home_dir()?.join("Library/Application Support/Steam"))
 }
 
 #[cfg(windows)]
@@ -160,7 +169,15 @@ fn string<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
     Some(value)
 }
 
-fn matches_launch_path(launch: &str, exe: &Path) -> bool {
+pub(super) fn matches_launch_path(launch: &str, exe: &Path) -> bool {
+    // macOS launches an application bundle. The caller also checks
+    // CFBundleExecutable before accepting the process as the game.
+    #[cfg(target_os = "macos")]
+    if let Some(app) = super::macos::bundle(exe)
+        && same_path(Path::new(launch), app)
+    {
+        return true;
+    }
     let matches = |path: &Path| same_path(path.strip_prefix(".").unwrap_or(path), exe);
     // Steam's Proton entries use Windows separators. The window owner
     // has already been resolved to a case-sensitive local path.

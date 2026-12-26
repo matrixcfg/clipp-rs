@@ -1,5 +1,5 @@
-#[cfg(target_os = "linux")]
-mod linux;
+#[cfg(unix)]
+mod unix;
 #[cfg(windows)]
 mod windows;
 use super::{GameKey, icon_path, identify};
@@ -113,7 +113,7 @@ impl Detector {
                 .spawn(move || {
                     let (name, store) = identify(&root, &path).or_else(|| {
                         let name = custom?;
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         let _ = super::icon::cache(&root, &name, &path);
                         Some((name, None))
                     })?;
