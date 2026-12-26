@@ -64,6 +64,8 @@ static EventHandlerRef handler;
 static UInt32 nextID;
 
 static OSStatus hotkey(EventHandlerCallRef call, EventRef event, void *context) {
+    (void)call;
+    (void)context;
     EventHotKeyID key;
     OSStatus status = GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID,
                                         NULL, sizeof(key), NULL, &key);
@@ -273,6 +275,7 @@ void clipp_menu_notice(const char *text) {
         UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
         [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert
              completionHandler:^(BOOL granted, NSError *error) {
+            (void)error;
             if (!granted) return;
             UNMutableNotificationContent *content = [UNMutableNotificationContent new];
             content.title = @"clipp-rs";
