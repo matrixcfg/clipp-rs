@@ -111,12 +111,17 @@ fn changed_or_redirected_staging_never_replaces_the_app() -> Result<()> {
 #[ignore = "requires a disk image from scripts/package-macos.sh"]
 fn install_packaged_disk_image() -> Result<()> {
     let root = tempfile::tempdir()?;
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let product = workspace.join("target/macos/clipp-rs.app");
     let installed = root.path().join("My renamed app.app");
-    fs::create_dir(&installed)?;
-    fs::write(installed.join("version"), "old")?;
+    run(Command::new("/usr/bin/ditto").arg(&product).arg(&installed))?;
+    let original = File::open(&installed)?;
     let version = manifest::version(manifest::CURRENT)?;
     let source = root.path().join("package");
-    fs::copy(std::env::var("CLIPP_TEST_MACOS_DMG")?, &source)?;
+    fs::copy(
+        workspace.join(std::env::var("CLIPP_TEST_MACOS_DMG")?),
+        &source,
+    )?;
     let _guard = installation::lock(&source, false)?;
     let image = snapshot(root.path())?;
     let prepare = || unpack(&image, &version, installed.clone());
@@ -124,6 +129,11 @@ fn install_packaged_disk_image() -> Result<()> {
     let tampered = prepare()?;
     let app = tampered.staging.path().join(BUNDLE);
     assert!(validate(&app, &Version::new(999, 0, 0)).is_err());
+    // A valid but differently identified signature must still be rejected.
+    run(Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-", "--identifier", "test.other.app"])
+        .arg(&app))?;
+    assert!(verify_identity(&installed, &app).is_err());
     fs::write(app.join("Contents/Resources/unexpected"), "tamper")?;
     assert!(tampered.replace(|_| panic!("Unverified launch")).is_err());
     let rollback = prepare()?.replace(|path| {
@@ -131,14 +141,19 @@ fn install_packaged_disk_image() -> Result<()> {
         bail!("Simulated dashboard failure")
     });
     assert!(format!("{:#}", rollback.unwrap_err()).contains("Simulated dashboard failure"));
-    assert_eq!(fs::read(installed.join("version"))?, b"old");
+    check_directory(&installed, &original)?;
+    // The first Developer ID release must also upgrade earlier ad hoc copies.
+    run(Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(&installed))?;
     prepare()?.replace(|app| {
         validate(app, &version)?;
+        verify_identity(&product, app)?;
         let bin = app.join("Contents/MacOS");
         run(Command::new(bin.join("clipp-engine")).arg("--update-public-key"))?;
         run(Command::new(bin.join("clipp-engine")).arg("--check-application"))?;
         run(Command::new(bin.join("ffmpeg")).arg("-version"))
     })?;
-    assert!(!installed.join("version").exists());
+    assert!(check_directory(&installed, &original).is_err());
     Ok(())
 }

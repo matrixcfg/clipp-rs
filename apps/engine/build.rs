@@ -49,6 +49,7 @@ fn build_macos() {
     native.flag("-fobjc-arc").flag("-fblocks");
     for path in [
         "src/tray/macos/desktop.m",
+        "src/updates/macos/identity.m",
         "src/capture/games/macos.m",
         "src/capture/macos/target.m",
         "src/capture/macos/capture.m",
@@ -65,6 +66,7 @@ fn build_macos() {
         "Carbon",
         "ApplicationServices",
         "ServiceManagement",
+        "Security",
         "UserNotifications",
         "CoreGraphics",
         "CoreAudio",

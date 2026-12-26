@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use semver::Version;
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::CString,
+    ffi::{CString, c_char},
     fs::{self, File},
     io::{self, Read},
     os::unix::{
@@ -18,6 +18,10 @@ use std::{
 use tempfile::{TempDir, TempPath};
 
 const BUNDLE: &str = "clipp-rs.app";
+
+unsafe extern "C" {
+    fn clipp_verify_update_identity(installed: *const c_char, replacement: *const c_char) -> i32;
+}
 
 pub struct Prepared {
     installed: PathBuf,
@@ -107,6 +111,7 @@ fn unpack(image: &Path, version: &Version, installed: PathBuf) -> Result<Prepare
         .arg(mount.path()))?;
     let digest = copy?;
     validate(&next, version)?;
+    verify_identity(&installed, &next)?;
     Prepared::new(installed, staging, digest)
 }
 
@@ -132,10 +137,19 @@ fn run(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
+fn verify_identity(installed: &Path, next: &Path) -> Result<()> {
+    let installed = CString::new(installed.as_os_str().as_bytes())?;
+    let next = CString::new(next.as_os_str().as_bytes())?;
+    // SAFETY: Security.framework checks both paths synchronously.
+    let status = unsafe { clipp_verify_update_identity(installed.as_ptr(), next.as_ptr()) };
+    ensure!(
+        status == 0,
+        "Invalid or changed application signature (macOS {status})"
+    );
+    Ok(())
+}
+
 fn validate(app: &Path, version: &Version) -> Result<()> {
-    run(Command::new("/usr/bin/codesign")
-        .args(["--verify", "--deep", "--strict"])
-        .arg(app))?;
     let plist = app.join("Contents/Info.plist");
     for (field, expected) in [
         ("CFBundleIdentifier", "com.github.ohne-b.clipp-rs"),
