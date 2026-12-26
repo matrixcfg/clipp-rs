@@ -29,10 +29,20 @@ fn pause(root: &Path, settings: &mut Settings) -> Result<()> {
     store_settings(root, settings)
 }
 
-pub(super) fn pause_after_interruption(root: &Path, settings: &mut Settings) -> Result<()> {
-    // Automatic game capture stays armed between windows. A manually selected
-    // source needs an explicit restart after its grant or device disappears.
-    if settings.replay_enabled && settings.target != clipp_protocol::AUTO_GAME {
+pub(super) fn pause_after_interruption(
+    root: &Path,
+    settings: &mut Settings,
+    _selection: Option<&crate::capture::Binding>,
+) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let game_ended = _selection.is_some_and(crate::capture::Binding::game_ended);
+    #[cfg(not(target_os = "macos"))]
+    let game_ended = true;
+    interrupted(root, settings, game_ended)
+}
+
+fn interrupted(root: &Path, settings: &mut Settings, game_ended: bool) -> Result<()> {
+    if settings.replay_enabled && !(settings.target == clipp_protocol::AUTO_GAME && game_ended) {
         pause(root, settings)?;
     }
     Ok(())
@@ -73,13 +83,13 @@ mod tests {
             replay_enabled: true,
             ..Default::default()
         };
-        pause_after_interruption(root.path(), &mut settings)?;
+        pause_after_interruption(root.path(), &mut settings, None)?;
         assert!(!settings.replay_enabled);
         assert_eq!(load_settings(root.path())?, settings);
 
         settings.replay_enabled = true;
         let missing = root.path().join("missing");
-        assert!(pause_after_interruption(&missing, &mut settings).is_err());
+        assert!(pause_after_interruption(&missing, &mut settings, None).is_err());
         assert!(!settings.replay_enabled);
         Ok(())
     }
@@ -92,9 +102,12 @@ mod tests {
             replay_enabled: true,
             ..Default::default()
         };
-        pause_after_interruption(root.path(), &mut settings)?;
+        interrupted(root.path(), &mut settings, true)?;
         assert!(settings.replay_enabled);
         assert!(!root.path().join("settings.json").exists());
+        interrupted(root.path(), &mut settings, false)?;
+        assert!(!settings.replay_enabled);
+        assert_eq!(load_settings(root.path())?, settings);
         Ok(())
     }
 }

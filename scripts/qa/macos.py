@@ -102,6 +102,14 @@ def exercise(bin_dir, home):
             else:
                 raise AssertionError(f"{op} accepted a missing source")
         assert not command("status")["capture"]["active"]
+        assert command("status")["settings"]["target"] == "window:0"
+        for op in ("start_session", "screenshot"):
+            try:
+                command(op)
+            except RuntimeError as error:
+                assert "selected window" in str(error), error
+            else:
+                raise AssertionError(f"{op} reopened a previous source after a failed switch")
         print("Missing sources stay paused, including after a saved Replay restart")
 
         # A second launch activates the same dashboard and cannot create

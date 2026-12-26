@@ -207,6 +207,12 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
+    pub(crate) fn game_ended(&self) -> bool {
+        // A live window with a stopped stream (Stop Sharing, a device
+        // disconnect or an encoder failure) is not a normal game exit.
+        !self.alive() && unsafe { clipp_screen_access() }
+    }
+
     pub fn alive(&self) -> bool {
         Selector::Window(self.window).check().is_ok()
     }
@@ -308,9 +314,11 @@ pub(super) fn targets(
         });
         targets.push(Choice {
             id: format!("window:{}", binding.ticket),
-            label: game
-                .as_ref()
-                .map_or_else(|| row.label.clone(), |name| format!("Game · {name}")),
+            label: match game {
+                Some(name) if row.label != *name => format!("Game · {name} — {}", row.label),
+                Some(name) => format!("Game · {name}"),
+                None => row.label.clone(),
+            },
         });
     }
     Ok(targets)

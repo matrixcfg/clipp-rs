@@ -161,7 +161,8 @@ impl Engine {
         let switching_source = next.target != self.settings.target
             || next.desktop_audio != self.settings.desktop_audio
             || next.microphone != self.settings.microphone;
-        if switching_source && self.settings.replay_enabled {
+        let changing_target = cfg!(target_os = "macos") && next.target != self.settings.target;
+        if switching_source && (self.settings.replay_enabled || changing_target) {
             ensure!(
                 !self.capture.state().recording,
                 "Stop the current session before changing capture settings"
@@ -171,6 +172,17 @@ impl Engine {
             self.settings.replay_enabled = false;
             let stopped = self.capture.stop_input();
             self.collect();
+            if changing_target {
+                // Retire the display before resolving a window offer. Even a
+                // hotkey immediately after a rejected switch must fail closed.
+                self.settings.target = if next.target.starts_with("window:") {
+                    "window:0".into()
+                } else {
+                    next.target.clone()
+                };
+                self.selected_window = None;
+                self.game_finder = Default::default();
+            }
             store_settings(&self.root, &self.settings)
                 .context("Replay stopped, but could not save the change")?;
             stopped?;

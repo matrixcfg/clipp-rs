@@ -170,7 +170,11 @@ impl Engine {
         if was_active
             && !self.capture.active()
             && crate::capture::replay_policy().pause_on_source_loss
-            && let Err(error) = replay::pause_after_interruption(&self.root, &mut self.settings)
+            && let Err(error) = replay::pause_after_interruption(
+                &self.root,
+                &mut self.settings,
+                self.selected_window.as_deref(),
+            )
         {
             self.note(format!(
                 "{}. Replay stopped, but could not save the change: {error:#}",
