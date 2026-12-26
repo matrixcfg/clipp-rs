@@ -144,7 +144,12 @@ impl Default for Settings {
             encoding: None,
             replay_enabled: false,
             save_hotkey: "F8".into(),
-            session_hotkey: "Alt+F7".into(),
+            session_hotkey: if cfg!(target_os = "macos") {
+                "Option+F7"
+            } else {
+                "Alt+F7"
+            }
+            .into(),
             bookmark_hotkey: "F8".into(),
             screenshot_hotkey: None,
             discord_presence: None,
@@ -377,7 +382,14 @@ mod tests {
     fn shortcut_defaults_preserve_saved_bindings() {
         let defaults: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(defaults.save_hotkey, "F8");
-        assert_eq!(defaults.session_hotkey, "Alt+F7");
+        assert_eq!(
+            defaults.session_hotkey,
+            if cfg!(target_os = "macos") {
+                "Option+F7"
+            } else {
+                "Alt+F7"
+            }
+        );
         assert_eq!(defaults.bookmark_hotkey, "F8");
         assert!(defaults.screenshot_hotkey.is_none());
         assert!(
