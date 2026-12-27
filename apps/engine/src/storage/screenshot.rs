@@ -110,16 +110,12 @@ mod tests {
 
     #[test]
     fn screenshot_lifecycle_preserves_recordings_and_original_bytes() {
-        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/media");
-        let ffmpeg = media.join("ffmpeg.exe");
-        if !ffmpeg.is_file() {
-            eprintln!("Screenshot lifecycle test requires target/media/ffmpeg.exe");
+        let Some((ffmpeg, ffprobe)) = super::super::tests::media_tools() else {
             return;
-        }
+        };
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let open =
-            || Library::open(root.to_owned(), ffmpeg.clone(), media.join("ffprobe.exe")).unwrap();
+        let open = || Library::open(root.to_owned(), ffmpeg.clone(), ffprobe.clone()).unwrap();
         let library = open();
         let video = root.join("media/Clip-a.mp4");
         fs::write(&video, b"existing replay").unwrap();

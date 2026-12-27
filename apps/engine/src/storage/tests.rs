@@ -177,15 +177,32 @@ fn pending_import_and_trash_survive_restart() {
     fs::remove_dir_all(root).unwrap();
 }
 
+pub(super) fn media_tools() -> Option<(PathBuf, PathBuf)> {
+    use clipp_protocol::media::executable;
+    #[cfg(windows)]
+    let media = Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/media"));
+    #[cfg(unix)]
+    let media = clipp_protocol::media::media_dir().ok();
+    if let Some(dir) = media {
+        let ffmpeg = dir.join(executable("ffmpeg"));
+        let ffprobe = dir.join(executable("ffprobe"));
+        if ffmpeg.is_file() && ffprobe.is_file() {
+            return Some((ffmpeg, ffprobe));
+        }
+    }
+    assert!(
+        !cfg!(target_os = "macos") || std::env::var_os("GITHUB_ACTIONS").is_none(),
+        "Native macOS CI must build the bundled media tools before testing"
+    );
+    eprintln!("Media integration tests require FFmpeg and ffprobe");
+    None
+}
+
 #[test]
 fn video_import_export_thumbnail_and_recording_recovery() {
-    let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/media");
-    let ffmpeg = media.join("ffmpeg.exe");
-    let ffprobe = media.join("ffprobe.exe");
-    if !cfg!(windows) || !ffmpeg.is_file() || !ffprobe.is_file() {
-        eprintln!("Media integration test requires target/media/ffmpeg.exe and ffprobe.exe");
+    let Some((ffmpeg, ffprobe)) = media_tools() else {
         return;
-    }
+    };
     let root = std::env::temp_dir().join(format!("clipp-media-{}", unique_suffix()));
     let open = || Library::open(root.clone(), ffmpeg.clone(), ffprobe.clone()).unwrap();
     let lib = open();
@@ -271,9 +288,17 @@ fn video_import_export_thumbnail_and_recording_recovery() {
     );
     lib.trash(&session.id).unwrap();
     let locked = open_import_source(&orphan).unwrap();
-    assert!(lib.purge(&session.id).is_err());
-    assert_eq!(lib.list(true, 0, 10).unwrap().len(), 1);
-    assert!(lib.restore(&session.id).is_err());
+    if cfg!(windows) {
+        // Windows holds the open path until the reader closes it.
+        assert!(lib.purge(&session.id).is_err());
+        assert_eq!(lib.list(true, 0, 10).unwrap().len(), 1);
+        assert!(lib.restore(&session.id).is_err());
+    } else {
+        // On Unix an open reader survives removal of the directory entry.
+        lib.purge(&session.id).unwrap();
+        assert!(!orphan.exists());
+        assert_eq!(locked.metadata().unwrap().len(), clip.bytes);
+    }
     drop(locked);
     drop(lib);
 
@@ -327,12 +352,9 @@ fn storage_limit_removes_trash_first_and_protects_favorites_and_imports() {
 fn edits_keep_sources_and_only_publish_verified_outputs() {
     use crate::work::Render;
     use clipp_protocol::{ClipEdit, EditOutput, Quality, RenderState};
-    let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/media");
-    let ffmpeg = media.join("ffmpeg.exe");
-    let ffprobe = media.join("ffprobe.exe");
-    if !ffmpeg.is_file() || !ffprobe.is_file() {
+    let Some((ffmpeg, ffprobe)) = media_tools() else {
         return;
-    }
+    };
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().into(), ffmpeg.clone(), ffprobe.clone()).unwrap();
     let original = dir.path().join("media/Session-a.mp4");
