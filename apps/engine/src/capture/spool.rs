@@ -108,7 +108,7 @@ pub(super) struct Job {
 fn persist(dir: &Path, intent: &Intent) -> Result<()> {
     let tmp = dir.join("intent.new");
     let mut f = fs::File::create(&tmp)?;
-    serde_json::to_writer(&mut f, intent)?;
+    f.write_all(&serde_json::to_vec(intent)?)?;
     f.sync_all()?;
     drop(f);
     fs::rename(tmp, dir.join("intent.json"))?;
@@ -404,6 +404,47 @@ mod tests {
         for bad in ["..", "..-aa-d", "1--2", "1-2-3/4", "A:foo-2-3"] {
             assert!(!valid_id(bad));
         }
+    }
+
+    #[test]
+    fn full_bookmark_journal_preserves_the_complete_intent() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let game = Some("Fixture \"A\"".into());
+        let mut job = Job::create(parent.path(), "Session", id(), 4, None, game)?;
+        job.intent.timestamps_ms = (1..4096).map(|i| i * 1000).collect();
+        job.bookmark(4100.)?;
+
+        let mut expected = Vec::new();
+        serde_json::to_writer(&mut expected, &job.intent)?;
+        assert_eq!(fs::read(job.dir.join("intent.json"))?, expected);
+        assert!(!job.dir.join("intent.new").exists());
+        let mut saved = Job::load(job.dir)?;
+        assert_eq!(saved.intent.timestamps_ms, job.intent.timestamps_ms);
+        assert_eq!(saved.intent.timestamps_ms.last(), Some(&4_096_000));
+        assert!(saved.bookmark(4101.).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_checkpoint_rolls_back_to_the_recoverable_intent() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let mut job = Job::create(parent.path(), "Session", id(), 0, None, None)?;
+        job.bookmark(1.)?;
+        let pending = job.dir.join("intent.new");
+        fs::create_dir(&pending)?;
+        assert!(job.bookmark(2.).is_err());
+        assert!(job.finish_at(3.).is_err());
+        assert_eq!(job.intent.timestamps_ms, [1000]);
+        assert_eq!(job.intent.end, None);
+        assert_eq!(
+            fs::read(job.dir.join("intent.json"))?,
+            serde_json::to_vec(&job.intent)?
+        );
+
+        fs::remove_dir(&pending)?;
+        job.bookmark(2.)?;
+        assert_eq!(Job::load(job.dir)?.intent.timestamps_ms, [1000, 2000]);
+        Ok(())
     }
 
     #[test]
