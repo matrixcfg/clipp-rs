@@ -1,3 +1,4 @@
+use super::platform::Platforms;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use minisign_verify::{PublicKey, Signature};
@@ -40,11 +41,6 @@ pub fn version(value: &str) -> Result<Version> {
     Ok(v)
 }
 
-#[cfg(windows)]
-pub fn setup_name(v: &Version) -> String {
-    format!("clipp-rs-{v}-windows-x64-setup.exe")
-}
-
 pub fn asset(v: &Version, name: &str) -> String {
     format!("{RELEASES}/download/v{v}/{name}")
 }
@@ -56,36 +52,11 @@ struct Manifest {
     #[serde(rename = "schemaVersion")]
     schema: u32,
     version: String,
-    #[cfg(any(windows, target_os = "macos"))]
     platforms: Platforms,
-    #[cfg(target_os = "linux")]
-    platforms: std::collections::BTreeMap<String, Artifact>,
 }
 
-#[cfg(windows)]
 #[derive(Deserialize)]
-struct Platforms {
-    #[serde(rename = "windows-x86_64-nsis")]
-    windows: Artifact,
-}
-
-// Unlike Linux, there is exactly one package format for a given Mac build.
-// Deserialize just that entry so duplicate keys are an error.
-#[cfg(target_os = "macos")]
-#[derive(Deserialize)]
-struct Platforms {
-    #[cfg_attr(target_arch = "aarch64", serde(rename = "macos-aarch64-dmg"))]
-    #[cfg_attr(target_arch = "x86_64", serde(rename = "macos-x86_64-dmg"))]
-    image: Artifact,
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-const MAC_IMAGE: (&str, &str) = ("arm64", "macos-aarch64-dmg");
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-const MAC_IMAGE: (&str, &str) = ("x64", "macos-x86_64-dmg");
-
-#[derive(Deserialize)]
-struct Artifact {
+pub(super) struct Artifact {
     url: String,
     signature: String,
 }
@@ -117,27 +88,7 @@ pub fn parse(json: &[u8], expected: &Version) -> Result<Release> {
         manifest.schema == 2 && v == *expected,
         "Metadata does not match the selected release"
     );
-    #[cfg(windows)]
-    let (artifact, filename, purpose) = (manifest.platforms.windows, setup_name(&v), "desktop");
-    #[cfg(target_os = "macos")]
-    let (artifact, filename, purpose) = (
-        manifest.platforms.image,
-        format!("clipp-rs-{v}-macos-{}.dmg", MAC_IMAGE.0),
-        MAC_IMAGE.1,
-    );
-    #[cfg(target_os = "linux")]
-    let (artifact, filename, purpose) = {
-        let package = clipp_protocol::installation::Package::running()?;
-        let mut platforms = manifest.platforms;
-        let artifact = platforms
-            .remove(package.platform())
-            .context("Missing Linux release artifact")?;
-        (
-            artifact,
-            format!("clipp-rs-{v}-linux-x64.{}", package.extension()),
-            package.platform(),
-        )
-    };
+    let (artifact, filename, purpose) = manifest.platforms.select(&v)?;
     ensure!(artifact.url == asset(&v, &filename), "Unexpected setup URL");
     ensure!(
         artifact.signature.len() <= SIGNATURE_LIMIT * 2,
@@ -154,38 +105,6 @@ pub fn parse(json: &[u8], expected: &Version) -> Result<Release> {
         setup_url: artifact.url,
         setup_signature,
     })
-}
-
-#[cfg(all(test, target_os = "macos"))]
-#[test]
-fn disk_image_matches_the_build_architecture_and_signature_purpose() -> Result<()> {
-    let signatures: serde_json::Value =
-        serde_json::from_str(include_str!("macos/test-signatures.json"))?;
-    let key = parse_key(signatures["key"].as_str().unwrap())?;
-    let tag = version("1.2.3-beta.10")?;
-    let (arch, platform) = MAC_IMAGE;
-    let other = if arch == "arm64" { "x64" } else { "arm64" };
-    let metadata = |file: &str, signature: &str| {
-        serde_json::to_vec(&serde_json::json!({
-            "schemaVersion": 2, "version": tag.to_string(),
-            "platforms": { (platform): {
-                "url": asset(&tag, &format!("clipp-rs-{tag}-macos-{file}.dmg")),
-                "signature": signatures[signature]
-            }}
-        }))
-    };
-    let json = metadata(arch, arch)?;
-    let image = parse(&json, &tag)?;
-    image.verify_setup(format!("test {arch}").as_bytes(), &key, || Ok(()))?;
-    assert!(
-        image
-            .verify_setup("changed".as_bytes(), &key, || Ok(()))
-            .is_err()
-    );
-    assert!(parse(&metadata(other, arch)?, &tag).is_err());
-    assert!(parse(&metadata(arch, other)?, &tag).is_err());
-    assert!(parse(&json, &version("1.2.3")?).is_err());
-    Ok(())
 }
 
 impl Release {

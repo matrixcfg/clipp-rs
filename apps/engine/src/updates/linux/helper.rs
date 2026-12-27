@@ -27,7 +27,10 @@ pub async fn prepare(stage: TempDir, version: &Version, json: &[u8]) -> Result<P
     .context("Missing update directory")?;
     // Keep the new image on the destination filesystem for an atomic rename.
     let mut copy = NamedTempFile::new_in(parent)?;
-    io::copy(&mut File::open(stage.path().join("package"))?, &mut copy)?;
+    io::copy(
+        &mut File::open(stage.path().join(super::STAGED_FILE))?,
+        &mut copy,
+    )?;
     copy.as_file_mut().rewind()?;
     release.verify_setup(copy.as_file(), &manifest::public_key()?, || Ok(()))?;
     if matches!(package, Package::AppImage(_)) {

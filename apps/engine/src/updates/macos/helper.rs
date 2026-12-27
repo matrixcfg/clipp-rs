@@ -42,7 +42,7 @@ pub async fn prepare(stage: TempDir, version: &Version, json: &[u8]) -> Result<P
 }
 
 fn snapshot(stage: &Path) -> Result<TempPath> {
-    let source = regular_file(&stage.join("package"))?;
+    let source = regular_file(&stage.join(super::STAGED_FILE))?;
     let meta = source.metadata()?;
     ensure!(meta.len() <= manifest::SETUP_LIMIT, "Invalid disk image");
     require_space(stage, meta.len())?;

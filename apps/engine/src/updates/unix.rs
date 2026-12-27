@@ -7,6 +7,9 @@ use std::{
     sync::OnceLock,
 };
 
+pub(super) const FEED: &str = "latest-v2.json";
+pub(super) const STAGED_FILE: &str = "package";
+
 pub fn check_identity(meta: &fs::Metadata) -> Result<()> {
     static INITIAL: OnceLock<(u64, u64)> = OnceLock::new();
     let identity = (meta.dev(), meta.ino());
@@ -47,7 +50,7 @@ pub fn clean_staging(root: &Path) {
         if suffix.len() == 6
             && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
             && entry.file_type().is_ok_and(|t| t.is_dir())
-            && let Ok(_guard) = lock(&entry.path().join("package"), false)
+            && let Ok(_guard) = lock(&entry.path().join(STAGED_FILE), false)
         {
             let _ = fs::remove_dir_all(entry.path());
         }
@@ -62,17 +65,17 @@ fn cleanup_skips_active_jobs_and_symbolic_links() -> Result<()> {
     let abandoned = cache.join("job-000001");
     for path in [&active, &abandoned] {
         fs::create_dir_all(path)?;
-        File::create(path.join("package"))?;
+        File::create(path.join(STAGED_FILE))?;
     }
     let outside = root.path().join("outside");
     fs::create_dir(&outside)?;
-    File::create(outside.join("package"))?;
+    File::create(outside.join(STAGED_FILE))?;
     std::os::unix::fs::symlink(&outside, cache.join("job-654321"))?;
-    let guard = lock(&active.join("package"), false)?;
+    let guard = lock(&active.join(STAGED_FILE), false)?;
     clean_staging(root.path());
     assert!(active.exists());
     assert!(!abandoned.exists());
-    assert!(outside.join("package").exists());
+    assert!(outside.join(STAGED_FILE).exists());
     drop(guard);
     clean_staging(root.path());
     assert!(!active.exists());

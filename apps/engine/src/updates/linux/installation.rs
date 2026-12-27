@@ -1,4 +1,4 @@
-pub use super::unix::{clean_staging, lock};
+pub use crate::updates::unix::{clean_staging, lock};
 use anyhow::{Result, ensure};
 use clipp_protocol::installation::Package;
 use std::{os::unix::fs::MetadataExt, path::PathBuf};
@@ -16,7 +16,7 @@ pub fn running() -> Result<Installation> {
     let package = Package::running()?;
     let dir = package.location();
     let meta = dir.symlink_metadata()?;
-    super::unix::check_identity(&meta)?;
+    crate::updates::unix::check_identity(&meta)?;
     if matches!(package, Package::AppImage(_)) {
         ensure!(
             meta.uid() == rustix::process::geteuid().as_raw(),

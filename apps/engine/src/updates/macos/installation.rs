@@ -1,4 +1,4 @@
-pub use super::unix::{clean_staging, lock};
+pub use crate::updates::unix::{clean_staging, lock};
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{Access, access};
 use std::{os::unix::fs::MetadataExt, path::PathBuf};
@@ -14,7 +14,7 @@ pub fn running() -> Result<Installation> {
     );
     let dir = clipp_protocol::installed_directory()?;
     let meta = dir.symlink_metadata()?;
-    super::unix::check_identity(&meta)?;
+    crate::updates::unix::check_identity(&meta)?;
     let parent = dir.parent().context("Missing application directory")?;
     ensure!(
         meta.is_dir()

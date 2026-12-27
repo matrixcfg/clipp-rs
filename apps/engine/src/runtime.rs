@@ -114,7 +114,6 @@ impl Engine {
     }
     fn commit_update(&mut self, handoff: updates::Prepared) -> Result<()> {
         self.capture.check_update_exports(false)?;
-        #[cfg(target_os = "macos")]
         let check_installation = handoff.resume_guard()?;
         let prior = self.capture.state();
         let stopped = self.capture.stop();
@@ -129,7 +128,6 @@ impl Engine {
         updates::resume_after_failure(commit, || {
             // Even idle automatic replay could start a new encoder on the
             // next game detection tick. Pause it if the old bundle is gone.
-            #[cfg(target_os = "macos")]
             check_installation()
                 .map_err(|error| replay::restart_failed(&self.root, &mut self.settings, error))?;
             if !prior.active {
