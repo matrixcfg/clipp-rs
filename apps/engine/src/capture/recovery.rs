@@ -2,7 +2,7 @@ use super::{
     Capture, CaptureEvent, MAX_JOBS,
     spool::{self, Job},
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use std::fs;
 
 impl Capture {
@@ -37,21 +37,7 @@ impl Capture {
                 }
             };
             let run = self.spool.join("runs").join(&job.intent.run);
-            let recovery = (|| -> Result<()> {
-                let linked = spool::range_on_disk(&job.dir)?.map_or(0, |(_, n)| n);
-                let in_run = if run.is_dir() {
-                    spool::range_on_disk(&run)?.map_or(0, |(_, n)| n)
-                } else {
-                    0
-                };
-                let closed = linked.max(in_run);
-                let end = job.intent.end.unwrap_or(closed as f64).min(closed as f64);
-                ensure!(end > job.intent.start as f64, "No completed GOP survived");
-                job.finish_at(end)?;
-                job.pin(&run, closed)?;
-                Ok(())
-            })();
-            if let Err(e) = recovery {
+            if let Err(e) = job.recover(&run) {
                 protect.insert(job.intent.run.clone());
                 job.failed = true;
                 self.events
@@ -73,6 +59,44 @@ impl Capture {
                 fs::remove_dir_all(entry.path())?;
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_protects_the_run_until_a_gap_is_repaired() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let spool = root.path().join("spool");
+        let jobs = spool.join("jobs");
+        let id = spool::id();
+        let run = spool.join("runs").join(&id);
+        fs::create_dir_all(&jobs)?;
+        fs::create_dir_all(&run)?;
+        let job = Job::create(&jobs, "Clip", id, 7, Some(9.5), None)?;
+        fs::write(job.dir.join("p000000010.ts"), b"outside the clip")?;
+        fs::write(job.dir.join("p000000009.ts"), b"last")?;
+        fs::write(job.dir.join("p000000007.ts"), b"first")?;
+        fs::write(job.dir.join("p+00000008.ts"), b"not the missing file")?;
+        fs::write(run.join("p000000010.ts"), b"outside the clip")?;
+
+        let restart = || Capture::new(root.path().to_owned(), root.path().to_owned());
+        let capture = restart()?;
+        assert!(capture.jobs[0].failed);
+        assert_eq!(capture.jobs[0].next, 8);
+        assert!(run.join("p000000010.ts").is_file());
+        drop(capture);
+
+        fs::write(run.join("p000000008.ts"), b"middle")?;
+        let capture = restart()?;
+        assert!(capture.jobs[0].ready());
+        assert_eq!(capture.jobs[0].next, 10);
+        assert_eq!(capture.jobs[0].intent.end, Some(9.5));
+        assert_eq!(fs::read(job.dir.join("p000000008.ts"))?, b"middle");
+        assert!(!run.exists());
         Ok(())
     }
 }
