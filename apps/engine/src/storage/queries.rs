@@ -248,7 +248,7 @@ fn read_bookmarks(video: &Path, duration_ms: u64) -> Vec<u64> {
         .collect()
 }
 
-fn get_u64(row: &Row<'_>, column: usize) -> rusqlite::Result<u64> {
+pub(super) fn get_u64(row: &Row<'_>, column: usize) -> rusqlite::Result<u64> {
     let value: i64 = row.get(column)?;
     value
         .try_into()

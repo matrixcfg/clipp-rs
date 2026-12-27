@@ -50,7 +50,7 @@ impl Library {
             .file_stem()
             .unwrap_or(OsStr::new("Imported video"))
             .to_string_lossy();
-        let result = (|| {
+        let result: Result<Clip, String> = (|| {
             let mp4 = source
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
@@ -84,32 +84,16 @@ impl Library {
                 trashed: false,
                 bookmarks_ms: Vec::new(),
             };
-            self.publish_video(&clip, &filename, &staging, Some(&digest))?;
-            Ok(true)
+            self.insert(&clip, &filename, false, Some(&digest))?;
+            Ok(clip)
         })();
         drop(locked_source);
         if result.is_err() {
-            let _ = fs::remove_file(staging);
+            let _ = fs::remove_file(&staging);
         }
-        result
-    }
-
-    pub(super) fn publish_video(
-        &self,
-        clip: &Clip,
-        filename: &str,
-        staging: &Path,
-        digest: Option<&[u8]>,
-    ) -> Result<(), String> {
-        self.insert(clip, filename, false, digest)?;
-        if let Err(error) = publish_new(staging, &clip.path) {
-            checked(
-                self.db
-                    .execute("DELETE FROM clips WHERE id=?1 AND ready=0", [&clip.id]),
-            )?;
-            return Err(error.to_string());
-        }
-        self.finish_publish(&clip.id, &clip.path)
+        // Once inserted, recovery owns the staging file even on failure.
+        self.publish(&result?, &staging)?;
+        Ok(true)
     }
 
     pub fn ingest_recording(&self, path: &Path, kind: &str) -> Result<(), String> {

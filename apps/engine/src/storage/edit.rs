@@ -60,6 +60,7 @@ impl Library {
             return Err("That file already exists. Choose a new name.".into());
         }
         let staging = target.with_file_name(format!("{id}.part"));
+        let mut journaled = false;
         let result = (|| {
             let bytes = self.encode_selection(&source, &staging, edit, job)?;
             checked(
@@ -115,12 +116,14 @@ impl Library {
                         game_icon: None,
                         bookmarks_ms: marks,
                     };
-                    if let Err(error) = self.publish_video(&clip, &filename, &staging, None) {
+                    if let Err(error) = self.insert(&clip, &filename, false, None) {
                         if !clip.path.exists() && !clip.bookmarks_ms.is_empty() {
                             let _ = fs::remove_file(sidecar);
                         }
                         return Err(error);
                     }
+                    journaled = true;
+                    self.publish(&clip, &staging)?;
                     Ok(RenderState::Saved(clip.id))
                 }
                 EditOutput::Export { .. } => {
@@ -133,7 +136,7 @@ impl Library {
                 }
             }
         })();
-        if result.is_err() {
+        if result.is_err() && !journaled {
             let _ = fs::remove_file(staging);
         }
         result

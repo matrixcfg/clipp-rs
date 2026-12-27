@@ -105,13 +105,91 @@ pub(super) fn open_import_source(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-#[cfg(windows)]
+// A directory, symlink or changed file is a conflict, never evidence that
+// the journaled media has disappeared.
+pub(super) fn media_exists(path: &Path, bytes: u64) -> io::Result<bool> {
+    let Some(meta) = media_file(path)? else {
+        return Ok(false);
+    };
+    if meta.len() != bytes {
+        return Err(io::Error::other("Library media changed size"));
+    }
+    Ok(true)
+}
+
+fn media_file(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    check_media_file(&meta)?;
+    Ok(Some(meta))
+}
+
+fn check_media_file(meta: &fs::Metadata) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("Unexpected media reparse point"));
+        }
+    }
+    if !meta.is_file() {
+        return Err(io::Error::other("Expected a regular media file"));
+    }
+    Ok(())
+}
+
 pub(super) fn delete_managed(path: &Path) -> io::Result<()> {
+    delete_entry(path, None)
+}
+
+// Before marking a save ready or purging it, finish any interrupted Unix
+// link/unlink. A different .part must neither be deleted nor lose its row.
+pub(super) fn remove_staging_alias(media: &Path) -> io::Result<()> {
+    delete_entry(&media.with_extension("part"), Some(media))
+}
+
+// Unlike an external export, a journaled save can retry either half of the
+// publication. Keep the row pending until the staging name is gone.
+pub(super) fn publish_staged(staging: &Path, media: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    return publish_new(staging, media);
+    #[cfg(unix)]
+    {
+        fs::hard_link(staging, media)?;
+        delete_entry(staging, Some(media))
+    }
+}
+
+#[cfg(windows)]
+fn delete_entry(path: &Path, alias_of: Option<&Path>) -> io::Result<()> {
     use std::{
         ffi::OsString,
         os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
     };
     use windows_sys::Win32::Storage::FileSystem::*;
+
+    fn identity(file: &File) -> io::Result<(u64, [u8; 16])> {
+        check_media_file(&file.metadata()?)?;
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: The file stays open and the output buffer matches FileIdInfo.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                (&mut info as *mut FILE_ID_INFO).cast(),
+                size_of_val(&info) as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+    }
+
     let file = match File::options()
         .access_mode(DELETE | FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -122,6 +200,15 @@ pub(super) fn delete_managed(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
+    if let Some(media) = alias_of {
+        let target = File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(media)?;
+        if identity(&file)? != identity(&target)? {
+            return Err(io::Error::other("Conflicting staged media"));
+        }
+    }
     // Verify the exact entry on the handle that will perform deletion.
     let mut name = vec![0_u16; 32768];
     let n = unsafe {
@@ -156,8 +243,19 @@ pub(super) fn delete_managed(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
-pub(super) fn delete_managed(path: &Path) -> io::Result<()> {
+#[cfg(unix)]
+fn delete_entry(path: &Path, alias_of: Option<&Path>) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(media) = alias_of {
+        let Some(stage) = media_file(path)? else {
+            return Ok(());
+        };
+        if !media_file(media)?
+            .is_some_and(|file| (stage.dev(), stage.ino()) == (file.dev(), file.ino()))
+        {
+            return Err(io::Error::other("Conflicting staged media"));
+        }
+    }
     match fs::remove_file(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         result => result,

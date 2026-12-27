@@ -12,7 +12,7 @@ pub(crate) use files::publish_new;
 
 use anyhow::Context;
 use clipp_protocol::Clip;
-use files::{delete_managed, valid_media_name};
+use files::{delete_managed, media_exists, remove_staging_alias, valid_media_name};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
     fs,
@@ -293,12 +293,12 @@ impl Library {
     }
 
     pub fn purge(&self, id: &str) -> Result<(), String> {
-        let filename: String = checked(
+        let (filename, bytes): (String, u64) = checked(
             self.db
                 .query_row(
-                    "SELECT filename FROM clips WHERE id=?1 AND ready=1 AND trashed IN(1,2)",
+                    "SELECT filename,bytes FROM clips WHERE id=?1 AND ready=1 AND trashed IN(1,2)",
                     [id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, queries::get_u64(row, 1)?)),
                 )
                 .optional(),
         )?
@@ -312,7 +312,15 @@ impl Library {
             self.db
                 .execute("UPDATE clips SET trashed=2 WHERE id=?1", [id]),
         )?;
-        checked(delete_managed(&media))?;
+        let staged =
+            id.starts_with("Screenshot-") || id.starts_with("Import-") || id.starts_with("Edit-");
+        let remove_media = !staged || checked(media_exists(&media, bytes))?;
+        if staged {
+            checked(remove_staging_alias(&media))?;
+        }
+        if remove_media {
+            checked(delete_managed(&media))?;
+        }
         checked(delete_managed(&thumb))?;
         if id.starts_with("Session-") || id.starts_with("Edit-") {
             checked(delete_managed(&media.with_extension("bookmarks.json")))?;
@@ -371,6 +379,14 @@ impl Library {
             ],
         ))?;
         Ok(())
+    }
+
+    fn publish(&self, clip: &Clip, staging: &Path) -> Result<(), String> {
+        if !checked(media_exists(staging, clip.bytes))? {
+            return Err("Staged media disappeared before publication".into());
+        }
+        checked(files::publish_staged(staging, &clip.path))?;
+        self.finish_publish(&clip.id, &clip.path)
     }
 
     fn finish_publish(&self, id: &str, path: &Path) -> Result<(), String> {

@@ -1,6 +1,6 @@
 use super::{
     Library, checked,
-    files::{delete_managed, publish_new, unique_suffix, valid_media_name},
+    files::{delete_managed, unique_suffix, valid_media_name},
     ingest::epoch_millis,
 };
 use clipp_protocol::Clip;
@@ -56,8 +56,7 @@ impl Library {
         game: Option<String>,
     ) -> Result<(), String> {
         let clip = self.journal_screenshot(staging, game)?;
-        checked(publish_new(staging, &clip.path))?;
-        self.finish_publish(&clip.id, &clip.path)
+        self.publish(&clip, staging)
     }
 
     fn journal_screenshot(&self, staging: &Path, game: Option<String>) -> Result<Clip, String> {
@@ -310,6 +309,95 @@ mod tests {
         assert_eq!(fs::read(recovered.path).unwrap(), original);
         assert!(recovered.thumbnail.unwrap().is_file());
         assert!(!unindexed.exists());
+    }
+
+    #[test]
+    fn interrupted_screenshot_links_do_not_survive_publication_or_purge() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+        let lib = open();
+        let staging = stage(dir.path());
+        let mut png = Vec::new();
+        png::Encoder::new(&mut png, 1, 1)
+            .write_header()
+            .unwrap()
+            .write_image_data(&[42])
+            .unwrap();
+        fs::write(&staging, &png).unwrap();
+        let clip = lib.journal_screenshot(&staging, None).unwrap();
+        fs::write(lib.thumbnail_path(&clip.id), b"jpg").unwrap();
+        // The link succeeded but the process died before unlinking the stage.
+        fs::hard_link(&staging, &clip.path).unwrap();
+        drop(lib);
+
+        let lib = open();
+        #[cfg(windows)]
+        {
+            // Deny deletion on the first attempt to clean up the link.
+            let lock = crate::storage::files::open_import_source(&staging).unwrap();
+            lib.recover().unwrap();
+            assert!(lib.has_clip(&clip.id).unwrap());
+            assert!(lib.detail(&clip.id).is_err());
+            assert!(staging.exists() && clip.path.exists());
+            drop(lock);
+        }
+        lib.recover().unwrap();
+        assert!(lib.detail(&clip.id).is_ok());
+        assert!(!staging.exists());
+        assert_eq!(fs::read(&clip.path).unwrap(), png);
+        // Older versions could also leave this alias on an already ready row.
+        fs::hard_link(&clip.path, &staging).unwrap();
+        lib.trash(&clip.id).unwrap();
+        lib.purge(&clip.id).unwrap();
+        drop(lib);
+        for _ in 0..2 {
+            let lib = open();
+            assert!(!lib.has_clip(&clip.id).unwrap());
+            lib.recover().unwrap();
+            assert!(!lib.has_clip(&clip.id).unwrap());
+            assert!(!staging.exists() && !clip.path.exists());
+        }
+    }
+
+    #[test]
+    fn purge_retries_without_removing_a_replaced_screenshot_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+        let lib = open();
+        let path = dir.path().join("media/Screenshot-a.png");
+        let stage = path.with_extension("part");
+        fs::write(&path, b"saved").unwrap();
+        fs::write(&stage, b"other").unwrap();
+        lib.db.execute(
+            "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready,trashed)
+             VALUES('Screenshot-a','Screenshot','Screenshot-a.png','screenshot',0,1,5,1,1)",
+            [],
+        ).unwrap();
+        assert!(lib.purge("Screenshot-a").is_err());
+        drop(lib);
+        let lib = open();
+        lib.recover().unwrap();
+        assert!(lib.has_clip("Screenshot-a").unwrap());
+        assert_eq!(fs::read(&stage).unwrap(), b"other");
+        assert_eq!(fs::read(&path).unwrap(), b"saved");
+        // Without the final name there's no proof that .part is our alias.
+        fs::remove_file(&path).unwrap();
+        lib.recover().unwrap();
+        assert!(lib.has_clip("Screenshot-a").unwrap());
+        assert_eq!(fs::read(&stage).unwrap(), b"other");
+        fs::remove_file(&stage).unwrap();
+        fs::write(&path, b"changed").unwrap();
+        lib.recover().unwrap();
+        assert!(lib.has_clip("Screenshot-a").unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"changed");
+        fs::write(&path, b"saved").unwrap();
+        fs::hard_link(&path, &stage).unwrap();
+        drop(lib);
+
+        let lib = open();
+        lib.recover().unwrap();
+        assert!(!lib.has_clip("Screenshot-a").unwrap());
+        assert!(!stage.exists() && !path.exists());
     }
 
     #[test]

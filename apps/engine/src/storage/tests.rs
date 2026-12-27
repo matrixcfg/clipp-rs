@@ -230,6 +230,72 @@ fn pending_import_and_trash_survive_restart() {
 }
 
 #[test]
+fn recovery_retries_blocked_stages_without_adopting_another_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+    let lib = open();
+    let media = dir.path().join("media");
+    let import = media.join("Import-a.mp4");
+    let edit = media.join("Edit-b.mp4");
+    let published = media.join("Import-c.mp4");
+    for id in ["Import-a", "Edit-b", "Import-c", "Edit-d"] {
+        lib.db
+            .execute(
+                "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready)
+                 VALUES(?1,?1,?1||'.mp4','clip',1000,1,3,0)",
+                [id],
+            )
+            .unwrap();
+        fs::write(lib.thumbnail_path(id), b"jpg").unwrap();
+    }
+    fs::write(import.with_extension("part"), b"mp4").unwrap();
+    fs::write(edit.with_extension("part"), b"mp4").unwrap();
+    fs::write(
+        edit.with_extension("bookmarks.json"),
+        r#"{"timestamps_ms":[100]}"#,
+    )
+    .unwrap();
+    fs::create_dir(&import).unwrap();
+    fs::write(&edit, b"mp4").unwrap(); // Identical bytes, distinct files.
+    fs::write(&published, b"mp4").unwrap();
+    drop(lib);
+
+    let lib = open();
+    lib.recover().unwrap();
+    assert!(lib.detail("Import-c").is_ok());
+    assert!(!lib.has_clip("Edit-d").unwrap());
+    for (id, path) in [("Import-a", &import), ("Edit-b", &edit)] {
+        assert!(lib.has_clip(id).unwrap());
+        assert!(lib.detail(id).is_err());
+        assert_eq!(fs::read(path.with_extension("part")).unwrap(), b"mp4");
+    }
+    assert!(import.is_dir());
+    assert_eq!(fs::read(&edit).unwrap(), b"mp4");
+    fs::remove_dir(&import).unwrap();
+    fs::remove_file(&edit).unwrap();
+    #[cfg(unix)]
+    {
+        // A symlink can resolve to the right inode without being a publication.
+        std::os::unix::fs::symlink(import.with_extension("part"), &import).unwrap();
+        lib.recover().unwrap();
+        assert!(lib.detail("Import-a").is_err());
+        assert!(import.is_symlink());
+        assert_eq!(fs::read(import.with_extension("part")).unwrap(), b"mp4");
+        fs::remove_file(&import).unwrap();
+    }
+    drop(lib);
+
+    let lib = open();
+    lib.recover().unwrap();
+    assert_eq!(lib.detail("Edit-b").unwrap().bookmarks_ms, [100]);
+    assert_eq!(lib.detail("Import-a").unwrap().path, import);
+    for path in [import, edit] {
+        assert!(!path.with_extension("part").exists());
+        assert_eq!(fs::read(path).unwrap(), b"mp4");
+    }
+}
+
+#[test]
 fn original_export_rejects_an_occupied_name_before_copy_and_at_publication() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source.mp4");
