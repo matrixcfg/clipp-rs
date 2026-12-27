@@ -1,4 +1,5 @@
 mod appearance;
+pub(super) mod clipboard;
 pub(crate) mod diagnostics;
 pub(crate) mod microphone;
 pub(crate) mod player;
@@ -27,13 +28,8 @@ pub(crate) const FORMATS: [VideoFormat; 3] =
     [VideoFormat::H264, VideoFormat::Hevc, VideoFormat::Av1];
 
 unsafe extern "C" {
-    fn clipp_clipboard_sequence() -> u32;
     fn clipp_reduced_motion() -> bool;
     fn clipp_bundle_executable(path: *const c_char, buffer: *mut u8, capacity: usize) -> usize;
-}
-
-pub(crate) fn clipboard_sequence() -> u32 {
-    unsafe { clipp_clipboard_sequence() }
 }
 
 pub(crate) fn reduced_motion() -> bool {

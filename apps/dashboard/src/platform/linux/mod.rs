@@ -1,3 +1,4 @@
+pub(super) mod clipboard;
 pub(crate) mod diagnostics;
 pub(crate) mod microphone;
 pub(crate) mod player;
