@@ -62,10 +62,13 @@ fn wait_for_recorder<T>(
 }
 
 fn retry_delay(before: Duration, elapsed: Duration, regular: &mut Duration) -> Duration {
-    // Keep the normal 150 ms retries anchored to the end of each regular poll.
-    // Extra checks must not shift a later poll past the renderer deadline.
+    // Keep the regular schedule even if an extra check runs late. Skip missed
+    // slots and charge only the regular request's own time to the next retry.
     if before >= *regular {
-        *regular = elapsed + Duration::from_millis(150);
+        while *regular <= before {
+            *regular += Duration::from_millis(150);
+        }
+        *regular += elapsed - before;
     }
     for millis in [15, 30, 60, 90, 120, 200, 250] {
         let at = Duration::from_millis(millis);
@@ -93,8 +96,9 @@ mod tests {
         assert_eq!(delay(200, 201), ms(49));
         // A slow extra request ran through the 300 ms poll. Retry immediately.
         assert_eq!(delay(250, 305), ms(0));
-        assert_eq!(delay(305, 306), ms(150));
-        assert_eq!(delay(6_000, 6_001), ms(150));
+        assert_eq!(delay(305, 306), ms(145));
+        assert_eq!(delay(451, 452), ms(150));
+        assert_eq!(delay(970, 971), ms(82));
     }
 
     #[test]
@@ -102,14 +106,20 @@ mod tests {
         // A 10 ms launch and 1 ms per request put the last regular poll at
         // 1,973 ms. Restarting the cadence at 300 ms can miss that reply.
         let ms = Duration::from_millis;
-        let mut regular = Duration::ZERO;
-        let mut elapsed = Duration::ZERO;
-        while ms(10) + elapsed < ms(1962) {
-            let before = elapsed;
-            elapsed += ms(1);
-            elapsed += retry_delay(before, elapsed, &mut regular);
+        for extra_cost in [1, 60, 120] {
+            let mut regular = Duration::ZERO;
+            let mut elapsed = Duration::ZERO;
+            while ms(10) + elapsed < ms(1962) {
+                let before = elapsed;
+                elapsed += if before == ms(120) {
+                    ms(extra_cost)
+                } else {
+                    ms(1)
+                };
+                elapsed += retry_delay(before, elapsed, &mut regular);
+            }
+            assert_eq!(ms(10) + elapsed + ms(1), ms(1974));
         }
-        assert_eq!(ms(10) + elapsed + ms(1), ms(1974));
     }
 
     #[test]
