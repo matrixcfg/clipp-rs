@@ -69,7 +69,11 @@ pub(super) fn managed_job(name: &str) -> bool {
         .or_else(|| name.strip_prefix("Session-"))
         .is_some_and(valid_id)
 }
-fn segment_end(
+fn segment_end(dir: &Path) -> Result<u32> {
+    scan_segments(dir, Segments::on_disk(dir), |_, _| {})
+}
+
+fn scan_segments(
     dir: &Path,
     segments: Segments,
     mut visit: impl FnMut(u32, &fs::DirEntry),
@@ -197,37 +201,42 @@ impl Job {
         })
     }
     pub fn recover(&mut self, run: &Path) -> Result<()> {
+        let linked = segment_end(&self.dir)?;
+        let in_run = if run.is_dir() { segment_end(run)? } else { 0 };
+        self.finish_recovery(run, linked.max(in_run))
+    }
+
+    fn finish_recovery(&mut self, run: &Path, closed: u32) -> Result<()> {
+        let start = self.intent.start;
+        let end = self.intent.end.unwrap_or(closed as f64).min(closed as f64);
+        ensure!(end > start as f64, "No completed GOP survived");
+        self.finish_at(end)?;
+
+        // A pin can disappear during the run scan or the durable intent write.
+        // Check the job afresh before allowing cleanup of the surviving run.
         let segments = Segments::on_disk(&self.dir);
         // Entries can arrive in any order. Cap the cache at one day of
         // one-second segments, regardless of the highest index on disk.
-        let mut pinned = vec![false; 24 * 60 * 60];
-        let start = self.intent.start;
-        let linked = segment_end(&self.dir, segments, |n, entry| {
+        let limit = end.ceil() as u32;
+        let mut pinned = vec![false; (limit - start).min(24 * 60 * 60) as usize];
+        let scan = scan_segments(&self.dir, segments, |n, entry| {
             if let Some(i) = n.checked_sub(start)
                 && let Some(slot) = pinned.get_mut(i as usize)
                 && entry.file_type().is_ok_and(|t| t.is_file())
             {
                 *slot = true;
             }
-        })?;
-        let in_run = if run.is_dir() {
-            segment_end(run, Segments::on_disk(run), |_, _| {})?
-        } else {
-            0
-        };
-        let closed = linked.max(in_run);
-        let end = self.intent.end.unwrap_or(closed as f64).min(closed as f64);
-        ensure!(end > start as f64, "No completed GOP survived");
-        self.finish_at(end)?;
+        });
 
-        // Check the format again after committing the intent. Pinning init.mp4
-        // from the run can also switch a transport job to fragmented MP4.
+        // Fall back to pin() on scan errors or format changes. Pinning init.mp4
+        // from the run can switch a transport job to fragmented MP4.
         let prefix = pinned.iter().take_while(|&&present| present).count() as u32;
-        if prefix > 0
+        if scan.is_ok()
+            && prefix > 0
             && segments == Segments::on_disk(&self.dir)
             && (segments == Segments::Fragmented || !run.join(INIT).is_file())
         {
-            self.next = (start + prefix).min(end.ceil() as u32);
+            self.next = start + prefix;
         }
         self.pin(run, closed)
     }
@@ -479,7 +488,7 @@ mod tests {
         fs::write(run.join(INIT), b"decoder configuration")?;
         fs::write(run.join(Segments::Fragmented.part(8)), b"fragment")?;
         fs::write(run.join("p000000009.m4s.tmp"), b"in progress")?;
-        assert_eq!(segment_end(&run, Segments::on_disk(&run), |_, _| {})?, 9);
+        assert_eq!(segment_end(&run)?, 9);
         let mut job = Job::create(parent.path(), "Clip", id(), 8, Some(8.5), None)?;
         job.pin(&run, 9)?;
         fs::remove_dir_all(&run)?;
@@ -491,6 +500,24 @@ mod tests {
         let _ = export_with_capacity(&saved.dir, parent.path(), parent.path(), 0).unwrap_err();
         let list = fs::read_to_string(saved.dir.join("inputs.m3u8"))?;
         assert!(list.contains("#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1.0,\np000000008.m4s"));
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_restores_a_pin_lost_after_the_initial_scan() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let run = parent.path().join("input");
+        fs::create_dir(&run)?;
+        let mut job = Job::create(parent.path(), "Session", id(), 7, None, None)?;
+        let part = "p000000007.ts";
+        fs::write(run.join(part), b"surviving source")?;
+        fs::write(job.dir.join(part), b"initial pin")?;
+        let closed = segment_end(&job.dir)?.max(segment_end(&run)?);
+        fs::remove_file(job.dir.join(part))?;
+        job.finish_recovery(&run, closed)?;
+        fs::remove_dir_all(run)?;
+        assert!(job.ready());
+        assert_eq!(fs::read(job.dir.join(part))?, b"surviving source");
         Ok(())
     }
 
