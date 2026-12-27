@@ -226,6 +226,7 @@ impl Library {
     pub fn trash_batch(&self, action: clipp_protocol::TrashAction) -> Result<String, String> {
         use clipp_protocol::TrashAction;
         type Operation = fn(&Library, &str) -> Result<(), String>;
+        let reversible = matches!(action, TrashAction::Move(_) | TrashAction::Restore(_));
         let (ids, operation, success): (_, Operation, _) = match action {
             TrashAction::Move(ids) => (ids, Self::trash, "Moved to Trash"),
             TrashAction::Restore(ids) => (ids, Self::restore, "Restored from Trash"),
@@ -242,10 +243,39 @@ impl Library {
         };
         let mut failures = 0;
         let mut first_error = None;
-        for id in &ids {
-            if let Err(error) = operation(self, id) {
+        let mut record = |result: Result<(), String>| {
+            if let Err(error) = result {
                 failures += 1;
                 first_error.get_or_insert(error);
+            }
+        };
+        // Bound how long a large selection holds the writer lock against favorite edits.
+        for chunk in ids.chunks(128) {
+            let mut attempted = Vec::new();
+            if reversible
+                && chunk.len() > 1
+                && let Ok(tx) = self.db.unchecked_transaction()
+            {
+                attempted.reserve(chunk.len());
+                for id in chunk {
+                    attempted.push(operation(self, id));
+                    if tx.is_autocommit() {
+                        break;
+                    }
+                }
+                if !tx.is_autocommit() && tx.commit().is_ok() {
+                    attempted.into_iter().for_each(&mut record);
+                    continue;
+                }
+            }
+            // SQLite can roll back the whole transaction on a statement or commit error.
+            // Keep individual failures and retry only uncommitted writes in input order.
+            let mut attempted = attempted.into_iter();
+            for id in chunk {
+                match attempted.next() {
+                    Some(Err(error)) => record(Err(error)),
+                    _ => record(operation(self, id)),
+                }
             }
         }
         if let Some(error) = first_error {
@@ -305,12 +335,12 @@ impl Library {
     }
 
     fn set_trashed(&self, id: &str, trashed: bool) -> Result<(), String> {
-        let updated = checked(self.db.execute(
+        let mut update = checked(self.db.prepare_cached(
             "UPDATE clips SET trashed=?2,
              trashed_ms=CASE WHEN ?2 THEN COALESCE(trashed_ms,?3) END
              WHERE id=?1 AND ready=1 AND trashed<2",
-            params![id, trashed, now_ms()],
         ))?;
+        let updated = checked(update.execute(params![id, trashed, now_ms()]))?;
         if updated == 0 {
             return Err("Clip was not found".into());
         }

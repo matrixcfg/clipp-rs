@@ -529,6 +529,102 @@ fn trash_batches_span_pages_and_keep_live_and_unfinished_media() {
 }
 
 #[test]
+fn trash_batches_keep_successful_items_after_statement_and_commit_errors() {
+    use clipp_protocol::TrashAction;
+
+    for (reject, message) in [
+        ("SELECT RAISE(ABORT,'aborted')", "aborted"),
+        ("SELECT RAISE(ROLLBACK,'rolled back')", "rolled back"),
+        (
+            "INSERT INTO checks VALUES('missing')",
+            "FOREIGN KEY constraint failed",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+        lib.db
+            .execute_batch(&format!(
+                "PRAGMA foreign_keys=ON;
+                 CREATE TABLE checks (id TEXT REFERENCES clips(id) DEFERRABLE INITIALLY DEFERRED);
+                 INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready,trashed,trashed_ms)
+                 VALUES ('Clip-a','A','Clip-a.mp4','clip',10,1,1,1,0,NULL),
+                        ('Clip-b','B','Clip-b.mp4','clip',10,1,1,1,1,12),
+                        ('Clip-c','C','Clip-c.mp4','clip',10,1,1,1,0,NULL),
+                        ('Clip-d','D','Clip-d.mp4','clip',10,1,1,1,1,34);
+                 CREATE TRIGGER reject BEFORE UPDATE OF trashed ON clips WHEN old.id='Clip-b'
+                 BEGIN {reject}; END;"
+            ))
+            .unwrap();
+        let reader = Library::open_catalog(dir.path().into()).unwrap();
+        let state = |id: &str| {
+            reader
+                .db
+                .query_row(
+                    "SELECT trashed,trashed_ms FROM clips WHERE id=?1",
+                    [id],
+                    |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<i64>>(1)?)),
+                )
+                .unwrap()
+        };
+        let ids = || {
+            ["Clip-a", "Clip-b", "missing", "Clip-c", "Clip-d"]
+                .map(String::from)
+                .to_vec()
+        };
+        let error = format!("2 of 5 failed. {message}");
+        assert_eq!(
+            lib.trash_batch(TrashAction::Move(ids())).unwrap_err(),
+            error
+        );
+        assert!(matches!(state("Clip-a"), (true, Some(1..))));
+        assert_eq!(state("Clip-b"), (true, Some(12)));
+        assert!(matches!(state("Clip-c"), (true, Some(1..))));
+        assert_eq!(state("Clip-d"), (true, Some(34)));
+        assert_eq!(
+            lib.trash_batch(TrashAction::Restore(ids())).unwrap_err(),
+            error
+        );
+        for id in ["Clip-a", "Clip-c", "Clip-d"] {
+            assert_eq!(state(id), (false, None));
+        }
+        assert_eq!(state("Clip-b"), (true, Some(12)));
+        assert!(lib.db.is_autocommit());
+    }
+}
+
+#[test]
+fn trash_batch_continues_after_a_busy_writer_releases_the_lock() {
+    use clipp_protocol::TrashAction;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+    let writer = Library::open_catalog(dir.path().into()).unwrap();
+    writer
+        .db
+        .execute_batch(
+            "BEGIN IMMEDIATE;
+             INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready)
+             VALUES ('Clip-a','A','Clip-a.mp4','clip',10,1,1,1),
+                    ('Clip-b','B','Clip-b.mp4','clip',10,1,1,1);",
+        )
+        .unwrap();
+    // Fail the first write without waiting for a real busy timeout.
+    lib.db
+        .busy_handler(Some(move |_| {
+            writer.db.execute_batch("COMMIT").unwrap();
+            false
+        }))
+        .unwrap();
+    let action = TrashAction::Move(vec!["Clip-a".into(), "Clip-b".into()]);
+    assert_eq!(
+        lib.trash_batch(action).unwrap_err(),
+        "1 of 2 failed. database is locked"
+    );
+    assert!(!lib.detail("Clip-a").unwrap().trashed);
+    assert!(lib.detail("Clip-b").unwrap().trashed);
+}
+
+#[test]
 fn trash_retention_starts_at_migration_and_resets_after_restore() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
