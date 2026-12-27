@@ -53,6 +53,7 @@ pub(crate) struct Tray {
     pub(crate) windows: WindowOffers,
     events: Option<Box<SyncSender<Event>>>,
     state: Cell<(bool, bool)>,
+    shortcuts: Shortcuts,
 }
 
 extern "C" fn send(events: *const c_void, action: i32) -> bool {
@@ -91,6 +92,7 @@ pub(crate) fn spawn(events: SyncSender<Event>) -> Result<Tray> {
         windows: WindowOffers::default(),
         events,
         state: Cell::default(),
+        shortcuts: Shortcuts::default(),
     })
 }
 
@@ -106,23 +108,86 @@ fn shortcut(key: Chord) -> u32 {
         | (u32::from(key.super_key) << 11)
 }
 
-impl Tray {
-    pub fn bind(&self, settings: &clipp_protocol::Settings) -> Result<()> {
-        let keys = bindings(settings)?.map(|key| key.map_or(0, shortcut));
-        if self.events.is_some() {
-            let failed = unsafe { clipp_menu_keys(keys.as_ptr()) };
-            ensure!(failed >= 0, "macOS could not register keyboard shortcuts");
-            if failed > 0 {
-                let action = [
-                    "replay",
-                    "session",
-                    "bookmark",
-                    "replay and bookmark",
-                    "screenshot",
-                    "alternate replay",
-                ][failed as usize - 1];
+const ACTIONS: [&str; 6] = [
+    "replay",
+    "session",
+    "bookmark",
+    "replay and bookmark",
+    "screenshot",
+    "alternate replay",
+];
+type KeyCodes = [u32; ACTIONS.len()];
+
+#[derive(Default)]
+struct Shortcuts {
+    requested: Cell<KeyCodes>,
+    unavailable: Cell<KeyCodes>,
+}
+
+impl Shortcuts {
+    fn register(
+        &self,
+        keys: KeyCodes,
+        initial: bool,
+        mut apply: impl FnMut(&KeyCodes) -> i32,
+    ) -> Result<()> {
+        // An unavailable shortcut must never prevent stopping replay.
+        if self.requested.get() == keys {
+            return Ok(());
+        }
+        if initial {
+            self.requested.set(keys);
+        }
+        let mut next = keys;
+        let mut unavailable = KeyCodes::default();
+        let mut conflicts = Vec::new();
+        loop {
+            // Carbon changes the entire set atomically. At launch retry
+            // without conflicting keys. An edit must install every new key.
+            let failed = apply(&next);
+            if failed == 0 {
+                break;
+            }
+            ensure!(
+                (1..=ACTIONS.len() as i32).contains(&failed) && next[failed as usize - 1] != 0,
+                "macOS could not register keyboard shortcuts"
+            );
+            let slot = failed as usize - 1;
+            let action = ACTIONS[slot];
+            if initial {
+                conflicts.push(action);
+            } else if self.unavailable.get()[slot] != next[slot] {
                 anyhow::bail!("The {action} shortcut is unavailable. Try another combination");
             }
+            unavailable[slot] = next[slot];
+            next[slot] = 0;
+        }
+        self.requested.set(keys);
+        self.unavailable.set(unavailable);
+        ensure!(
+            conflicts.is_empty(),
+            "Unavailable shortcuts: {}",
+            conflicts.join(", ")
+        );
+        Ok(())
+    }
+}
+
+impl Tray {
+    pub fn bind_initial(&self, settings: &clipp_protocol::Settings) -> Result<()> {
+        self.install(settings, true)
+    }
+
+    pub fn bind(&self, settings: &clipp_protocol::Settings) -> Result<()> {
+        self.install(settings, false)
+    }
+
+    fn install(&self, settings: &clipp_protocol::Settings, initial: bool) -> Result<()> {
+        let keys = bindings(settings)?.map(|key| key.map_or(0, shortcut));
+        if self.events.is_some() {
+            self.shortcuts.register(keys, initial, |next| unsafe {
+                clipp_menu_keys(next.as_ptr())
+            })?;
         }
         Ok(())
     }
@@ -175,6 +240,40 @@ pub(crate) fn talk_pressed(key: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_conflicts_preserve_other_shortcuts_and_do_not_block_replay_changes() {
+        let shortcuts = Shortcuts::default();
+        let keys = [8, 9, 10, 0, 7, 0];
+        let active = Cell::new(KeyCodes::default());
+        let register = |next: &KeyCodes| {
+            if let Some(slot) = next.iter().position(|key| matches!(*key, 8 | 10 | 11)) {
+                return slot as i32 + 1;
+            }
+            active.set(*next);
+            0
+        };
+        let notice = shortcuts.register(keys, true, register).unwrap_err();
+        assert!(notice.to_string().contains("replay, bookmark"));
+        assert_eq!(active.get(), [0, 9, 0, 0, 7, 0]);
+        shortcuts.register(keys, false, |_| unreachable!()).unwrap();
+
+        let mut edited = keys;
+        edited[0] = 11;
+        assert!(shortcuts.register(edited, false, register).is_err());
+        assert_eq!(active.get(), [0, 9, 0, 0, 7, 0]);
+        edited[0] = 13;
+        shortcuts.register(edited, false, register).unwrap();
+        assert_eq!(active.get(), [13, 9, 0, 0, 7, 0]);
+    }
+
+    #[test]
+    fn missing_native_handler_does_not_block_unrelated_settings() {
+        let shortcuts = Shortcuts::default();
+        let keys = [8, 9, 10, 0, 7, 0];
+        assert!(shortcuts.register(keys, true, |_| -1).is_err());
+        shortcuts.register(keys, false, |_| unreachable!()).unwrap();
+    }
 
     #[test]
     fn modifier_and_function_keys_are_distinct() {
