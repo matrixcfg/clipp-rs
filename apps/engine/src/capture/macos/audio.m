@@ -142,12 +142,12 @@ int64_t clipp_audio_clock(void) {
 @property(nonatomic, copy) NSSet<NSNumber *> *pids;
 @property(atomic) float gain;
 @property(atomic) BOOL started;
-- (void)start:(SCContentFilter *)filter;
+- (void)start:(SCContentFilter *)filter pending:(dispatch_group_t)pending;
 - (void)stop;
 @end
 
 @implementation CLAppStream
-- (void)start:(SCContentFilter *)filter {
+- (void)start:(SCContentFilter *)filter pending:(dispatch_group_t)pending {
     _pcm = [CLPCM new];
     SCStreamConfiguration *config = [SCStreamConfiguration new];
     config.width = config.height = 2;
@@ -166,11 +166,14 @@ int64_t clipp_audio_clock(void) {
         return;
     }
     __weak CLAppStream *weakSelf = self;
+    if (pending) dispatch_group_enter(pending);
     [_stream startCaptureWithCompletionHandler:^(NSError *reason) {
         CLAppStream *tap = weakSelf;
         if (reason) tap.pcm.failure = reason.localizedDescription;
         else tap.started = YES;
+        if (pending) dispatch_group_leave(pending);
     }];
+    if (pending) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), queue, ^{
         CLAppStream *tap = weakSelf;
         if (tap && !tap.started && !tap.pcm.failure) {
@@ -236,6 +239,11 @@ static BOOL allowTalkPacket(CMTime *pressed, BOOL down, CMTime now, CMTime start
            CMTimeCompare(start, *pressed) >= 0 && CMTimeCompare(start, now) <= 0;
 }
 
+static BOOL audioOwner(NSString *path, pid_t pid, NSString *game, pid_t gameOwner) {
+    if (pid <= 0 || pid == getpid()) return NO;
+    return !gameOwner || ![game isEqualToString:path] || gameOwner == pid;
+}
+
 @interface CLCaptureAudio ()
 @property(atomic, copy) NSDictionary<NSString *, CLAppStream *> *taps;
 @property(atomic, copy) NSString *streamError;
@@ -248,6 +256,7 @@ static BOOL allowTalkPacket(CMTime *pressed, BOOL down, CMTime now, CMTime start
     NSDictionary<NSString *, NSNumber *> *_applications;
     NSNumber *_gameVolume;
     NSString *_game;
+    pid_t _gameOwner;
     dispatch_queue_t _discovery;
     dispatch_source_t _timer;
     BOOL _allAudio;
@@ -284,6 +293,7 @@ static BOOL allowTalkPacket(CMTime *pressed, BOOL down, CMTime now, CMTime start
         _applications = apps;
         if ([settings[@"gameVolume"] isKindOfClass:NSNumber.class]) {
             _gameVolume = settings[@"gameVolume"];
+            if ([settings[@"game"] isKindOfClass:NSString.class]) _game = settings[@"game"];
         }
     }
     return YES;
@@ -299,10 +309,45 @@ static BOOL allowTalkPacket(CMTime *pressed, BOOL down, CMTime now, CMTime start
         clipp_failure(error, failure.localizedDescription);
         return NO;
     }
-    if (_allAudio || _applications.count || _gameVolume) {
-        _discovery = dispatch_queue_create("clipp.applications", DISPATCH_QUEUE_SERIAL);
+    return YES;
+}
+
+- (BOOL)waitForTaps:(dispatch_group_t)pending until:(dispatch_time_t)deadline error:(char *)error {
+    if (dispatch_group_wait(pending, deadline)) {
+        clipp_failure(error, @"The selected audio streams did not start in time");
+        return NO;
+    }
+    NSString *failure = self.failure;
+    if (failure) {
+        clipp_failure(error, failure);
+        return NO;
+    }
+    return YES;
+}
+
+- (BOOL)startTaps:(SCShareableContent *)content owner:(pid_t)owner error:(char *)error {
+    if (!_allAudio && !_applications.count && !_gameVolume) return YES;
+    if (!content.displays.count || (_game && owner <= 0)) {
+        clipp_failure(error, @"Cannot open the selected audio sources");
+        return NO;
+    }
+    // Reuse the same source list as the picture. Do not start the recording
+    // clock until all present taps have started. An absent app has no tap.
+    _discovery = dispatch_queue_create("clipp.applications", DISPATCH_QUEUE_SERIAL);
+    if (_game) _gameOwner = owner;
+    dispatch_group_t pending = dispatch_group_create();
+    [self openStreams:content pending:pending];
+    if (_game && !self.taps[_game]) {
+        clipp_failure(error, @"The selected game is no longer available for audio");
+        return NO;
+    }
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC);
+    if (![self waitForTaps:pending until:deadline error:error]) return NO;
+    // The full mix and a fixed game window never need periodic rediscovery.
+    if (_applications.count || (_gameVolume && !_gameOwner)) {
         _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _discovery);
-        dispatch_source_set_timer(_timer, DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC, 100 * NSEC_PER_MSEC);
+        dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+                                  2 * NSEC_PER_SEC, 100 * NSEC_PER_MSEC);
         __weak CLCaptureAudio *weakSelf = self;
         dispatch_source_set_event_handler(_timer, ^{ [weakSelf refresh]; });
         dispatch_resume(_timer);
@@ -340,7 +385,7 @@ static BOOL allowTalkPacket(CMTime *pressed, BOOL down, CMTime now, CMTime start
 }
 
 - (void)setGamePath:(NSString *)game {
-    if (!_gameVolume) return;
+    if (!_gameVolume || _gameOwner) return;
     dispatch_async(_discovery, ^{
         if (self->_game == game || [self->_game isEqualToString:game]) return;
         self->_game = game;
@@ -355,29 +400,31 @@ static BOOL allowTalkPacket(CMTime *pressed, BOOL down, CMTime now, CMTime start
 }
 
 - (void)refresh {
-    if (self.stopped || (_allAudio && self.taps.count)) return;
+    if (self.stopped || _allAudio) return;
     NSDictionary *levels = [self levels];
     NSMutableDictionary<NSString *, NSMutableSet *> *running = [NSMutableDictionary dictionary];
-    if (!_allAudio) {
-        for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
-            NSString *path = app.executableURL.path;
-            if (!path || !levels[path] || app.terminated || app.processIdentifier == getpid()) continue;
-            if (!running[path]) running[path] = [NSMutableSet set];
-            [running[path] addObject:@(app.processIdentifier)];
-        }
-        NSMutableDictionary *retained = [self.taps mutableCopy] ?: [NSMutableDictionary dictionary];
-        for (NSString *path in self.taps) {
-            CLAppStream *tap = self.taps[path];
-            if (![tap.pids isEqual:running[path]]) {
-                [tap stop];
-                [retained removeObjectForKey:path];
-            } else {
-                tap.gain = [levels[path] floatValue] / 100;
-            }
-        }
-        self.taps = retained;
-        if (retained.count == running.count) return;
+    // The automatic game tap has the lifetime of the selected window.
+    // A transient workspace snapshot must never exchange it for a sibling.
+    if (_gameOwner) running[_game] = [NSMutableSet setWithObject:@(_gameOwner)];
+    for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+        NSString *path = app.executableURL.path;
+        if (!path || !levels[path] || app.terminated ||
+            !audioOwner(path, app.processIdentifier, _game, _gameOwner)) continue;
+        if (!running[path]) running[path] = [NSMutableSet set];
+        [running[path] addObject:@(app.processIdentifier)];
     }
+    NSMutableDictionary *retained = [self.taps mutableCopy] ?: [NSMutableDictionary dictionary];
+    for (NSString *path in self.taps) {
+        CLAppStream *tap = self.taps[path];
+        if (![tap.pids isEqual:running[path]]) {
+            [tap stop];
+            [retained removeObjectForKey:path];
+        } else {
+            tap.gain = [levels[path] floatValue] / 100;
+        }
+    }
+    self.taps = retained;
+    if (retained.count == running.count) return;
     // Even when a new snapshot is in flight, remove any old game that
     // is no longer in the selected mix before waiting for that snapshot.
     if (_pendingSince) {
@@ -399,44 +446,48 @@ static BOOL allowTalkPacket(CMTime *pressed, BOOL down, CMTime now, CMTime start
                     owner.streamError = reason.localizedDescription ?: @"Cannot open shared audio";
                     return;
                 }
-                [owner openStreams:content];
+                [owner openStreams:content pending:nil];
             });
         }];
 }
 
-- (void)openStreams:(SCShareableContent *)content {
+- (void)openStreams:(SCShareableContent *)content pending:(dispatch_group_t)pending {
     SCDisplay *display = content.displays.firstObject;
     if (_allAudio) {
         CLAppStream *tap = [CLAppStream new];
         tap.gain = 1;
-        [tap start:[[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]]];
+        [tap start:[[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]]
+           pending:pending];
         self.taps = @{ @"system": tap };
         return;
     }
     // Resolve the executable again after the asynchronous snapshot. An empty
     // match remains silent. It must never become an unfiltered system mix.
     NSDictionary *levels = [self levels];
+    if (!levels.count) return;
     NSMutableDictionary *taps = [self.taps mutableCopy] ?: [NSMutableDictionary dictionary];
-    for (NSString *path in levels) {
-        if (taps[path]) continue;
-        NSMutableArray *included = [NSMutableArray array];
-        NSMutableSet *pids = [NSMutableSet set];
-        for (SCRunningApplication *item in content.applications) {
-            if (item.processID == getpid()) continue;
-            NSRunningApplication *app =
-                [NSRunningApplication runningApplicationWithProcessIdentifier:item.processID];
-            if (![app.executableURL.path isEqualToString:path] || app.terminated) continue;
-            [included addObject:item];
-            [pids addObject:@(item.processID)];
-        }
+    NSMutableDictionary<NSString *, NSMutableArray *> *matches = [NSMutableDictionary dictionary];
+    for (SCRunningApplication *item in content.applications) {
+        NSRunningApplication *app =
+            [NSRunningApplication runningApplicationWithProcessIdentifier:item.processID];
+        NSString *path = app.executableURL.path;
+        if (!path || !levels[path] || taps[path] || app.terminated ||
+            !audioOwner(path, item.processID, _game, _gameOwner)) continue;
+        if (!matches[path]) matches[path] = [NSMutableArray array];
+        [matches[path] addObject:item];
+    }
+    for (NSString *path in matches) {
+        NSArray *included = matches[path];
         if (!included.count) continue;
+        NSMutableSet *pids = [NSMutableSet set];
+        for (SCRunningApplication *item in included) [pids addObject:@(item.processID)];
         SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display
                                                     includingApplications:included
                                                          exceptingWindows:@[]];
         CLAppStream *tap = [CLAppStream new];
         tap.gain = [levels[path] floatValue] / 100;
         tap.pids = pids;
-        [tap start:filter];
+        [tap start:filter pending:pending];
         taps[path] = tap;
     }
     self.taps = taps;
@@ -496,6 +547,32 @@ char *clipp_audio_choices(void) {
         }
         NSData *bytes = [NSJSONSerialization dataWithJSONObject:@[devices, apps] options:0 error:NULL];
         return bytes ? strndup(bytes.bytes, bytes.length) : NULL;
+    }
+}
+
+bool clipp_audio_start_fixture(void) {
+    @autoreleasepool {
+        pid_t game = getpid() + 1, other = game + 1;
+        if (!audioOwner(@"/game", game, @"/game", game) ||
+            audioOwner(@"/game", other, @"/game", game) ||
+            !audioOwner(@"/chat", other, @"/game", game) ||
+            audioOwner(@"/chat", getpid(), @"/game", game)) return false;
+        CLCaptureAudio *audio = [CLCaptureAudio new];
+        dispatch_group_t pending = dispatch_group_create();
+        char error[512] = {0};
+        // An absent app has no tap and must never delay the video.
+        if (![audio waitForTaps:pending until:DISPATCH_TIME_NOW error:error]) return false;
+        CLAppStream *tap = [CLAppStream new];
+        tap.pcm = [CLPCM new];
+        audio.taps = @{ @"/game": tap };
+        dispatch_group_enter(pending);
+        BOOL early = [audio waitForTaps:pending until:DISPATCH_TIME_NOW error:error];
+        dispatch_group_leave(pending);
+        if (early || !strstr(error, "did not start")) return false;
+        if (![audio waitForTaps:pending until:DISPATCH_TIME_NOW error:error]) return false;
+        tap.pcm.failure = @"Unable to attach";
+        return ![audio waitForTaps:pending until:DISPATCH_TIME_NOW error:error] &&
+               strcmp(error, "Unable to attach") == 0;
     }
 }
 

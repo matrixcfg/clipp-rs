@@ -17,6 +17,7 @@ use std::{
 unsafe extern "C" {
     fn clipp_pcm_fixture(output: *mut f32, allowed: bool, late: bool, resample: bool) -> bool;
     fn clipp_talk_fixture() -> bool;
+    fn clipp_audio_start_fixture() -> bool;
     fn clipp_png_fixture(fd: i32) -> bool;
     fn clipp_frame_status_fixture(context: *mut std::ffi::c_void) -> bool;
 }
@@ -31,6 +32,12 @@ fn a_static_desktop_keeps_the_first_frame_only_while_sharing() -> Result<()> {
     // SAFETY: this test is the sole owner of the synthetic screen.
     assert!(unsafe { clipp_frame_status_fixture(input.context()) });
     Ok(())
+}
+
+#[test]
+fn game_audio_waits_only_for_selected_running_sources() {
+    // SAFETY: synthetic PIDs and completion signals, no live stream.
+    assert!(unsafe { clipp_audio_start_fixture() });
 }
 
 #[test]

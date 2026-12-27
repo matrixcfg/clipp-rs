@@ -43,7 +43,12 @@ pub(super) struct Prepared {
     pub(super) video: Arc<Input>,
 }
 
-pub(super) fn prepare(_tools: &Path, selector: Selector, settings: &Settings) -> Result<Prepared> {
+pub(super) fn prepare(
+    _tools: &Path,
+    selector: Selector,
+    settings: &Settings,
+    selected: Option<&Binding>,
+) -> Result<Prepared> {
     ensure!(
         !settings.encoding.unwrap_or_default().format.hdr() || cfg!(target_arch = "aarch64"),
         "ScreenCaptureKit HDR capture requires Apple silicon"
@@ -54,8 +59,13 @@ pub(super) fn prepare(_tools: &Path, selector: Selector, settings: &Settings) ->
             video: Arc::new(Input::fixture(settings)?),
         });
     }
+    let game = if settings.target == clipp_protocol::AUTO_GAME {
+        Some(selector.confirmed_game(selected, selector.executable().as_deref())?)
+    } else {
+        None
+    };
     Ok(Prepared {
-        video: Arc::new(Input::open(selector, settings)?),
+        video: Arc::new(Input::open(selector, settings, game)?),
     })
 }
 

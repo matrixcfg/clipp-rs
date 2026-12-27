@@ -204,7 +204,13 @@ impl Capture {
             available_space(&self.spool)? > FREE_SPACE_RESERVE,
             "Capture needs at least 256 MiB free"
         );
-        let input = platform::prepare(&self.tools, selector, settings)?;
+        let input = platform::prepare(
+            &self.tools,
+            selector,
+            settings,
+            #[cfg(target_os = "macos")]
+            selected,
+        )?;
         let format = settings.encoding.unwrap_or_default().format;
         let mut failures = Vec::new();
         for name in platform::candidates(settings) {
@@ -234,6 +240,10 @@ impl Capture {
                         #[cfg(any(windows, target_os = "macos"))]
                         audio_game_check: (settings.desktop_audio
                             == clipp_protocol::APPLICATION_AUDIO
+                            // ScreenCaptureKit already follows this exact game
+                            // window, even while the title lookup is pending.
+                            && !(cfg!(target_os = "macos")
+                                && settings.target == clipp_protocol::AUTO_GAME)
                             && settings
                                 .preferences
                                 .as_ref()

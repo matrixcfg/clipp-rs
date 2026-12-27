@@ -158,12 +158,30 @@ impl Selector {
         }
         let binding = selected.context("Waiting for a recognized game or selected window")?;
         ensure!(
-            target == AUTO_GAME || target == format!("window:{}", binding.ticket),
+            if binding.ticket == 0 {
+                target == AUTO_GAME
+            } else {
+                target == format!("window:{}", binding.ticket)
+            },
             "Select the window again"
         );
         let selector = Self::Window(binding.window);
         selector.check()?;
         Ok(selector)
+    }
+
+    // Only GameFinder issues ticket zero. Its recognition is available
+    // before the asynchronous title and artwork lookup finishes.
+    pub(super) fn confirmed_game<'a>(
+        self,
+        binding: Option<&'a Binding>,
+        current: Option<&Path>,
+    ) -> Result<&'a Path> {
+        binding
+            .filter(|b| b.ticket == 0 && self == Self::Window(b.window))
+            .and_then(|b| b.executable.as_deref())
+            .filter(|path| Some(*path) == current)
+            .context("The selected game changed before capture started")
     }
 
     pub(super) fn native(self) -> (u32, i32) {
@@ -434,6 +452,39 @@ mod tests {
         settings.game_presets[0].mode = clipp_protocol::GameMode::Off;
         assert!(finder.candidate(root.path(), &settings, row()).is_none());
         assert!(finder.non_games.contains(&row().window));
+    }
+
+    #[test]
+    fn game_audio_starts_only_for_the_exact_automatic_window_and_executable() {
+        let window = Window {
+            id: 8,
+            pid: 3,
+            launch: 42,
+        };
+        let game = Path::new("/Games/Pilot");
+        let mut binding = Binding {
+            ticket: 0,
+            window,
+            executable: Some(game.to_owned()),
+        };
+        let selector = Selector::Window(window);
+        assert_eq!(
+            selector.confirmed_game(Some(&binding), Some(game)).unwrap(),
+            game
+        );
+        assert!(selector.confirmed_game(Some(&binding), None).is_err());
+        assert!(
+            selector
+                .confirmed_game(Some(&binding), Some(Path::new("/Games/Other")))
+                .is_err()
+        );
+        assert!(Selector::resolve("window:0", Some(&binding)).is_err());
+        binding.window.launch += 1;
+        assert!(selector.confirmed_game(Some(&binding), Some(game)).is_err());
+        binding.window = window;
+        binding.ticket = 987;
+        assert!(selector.confirmed_game(Some(&binding), Some(game)).is_err());
+        assert!(Selector::resolve(AUTO_GAME, Some(&binding)).is_err());
     }
 
     #[test]

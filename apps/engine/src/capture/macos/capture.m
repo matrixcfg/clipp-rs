@@ -1,7 +1,8 @@
 #import "capture.h"
 #import <ImageIO/ImageIO.h>
 
-static SCContentFilter *resolve(uint32_t source, pid_t owner, char *error) {
+static SCContentFilter *resolve(uint32_t source, pid_t owner, SCShareableContent **snapshot,
+                                char *error) {
     if (!source || owner < 0) {
         clipp_failure(error, @"Choose a display or window");
         return nil;
@@ -31,6 +32,7 @@ static SCContentFilter *resolve(uint32_t source, pid_t owner, char *error) {
         clipp_failure(error, failure.localizedDescription);
         return nil;
     }
+    if (snapshot) *snapshot = content;
     if (owner) {
         for (SCWindow *window in content.windows) {
             if (window.windowID == source && window.owningApplication.processID == owner) {
@@ -144,12 +146,14 @@ static SCContentFilter *resolve(uint32_t source, pid_t owner, char *error) {
 
 void *clipp_capture_open(uint32_t source, pid_t owner, const char *json, char *error) {
     @autoreleasepool {
-        SCContentFilter *filter = resolve(source, owner, error);
+        SCShareableContent *content = nil;
+        SCContentFilter *filter = resolve(source, owner, &content, error);
         if (!filter) return NULL;
         CLScreen *screen = [CLScreen new];
         NSData *bytes = [NSData dataWithBytes:json length:strlen(json)];
         screen.settings = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:NULL];
-        if (!screen.settings || ![screen start:filter error:error]) {
+        if (!screen.settings || ![screen start:filter error:error] ||
+            ![screen.audio startTaps:content owner:owner error:error]) {
             [screen stop];
             return NULL;
         }
@@ -207,7 +211,7 @@ static bool write_png(CGImageRef frame, int fd) {
 
 bool clipp_capture_png(uint32_t source, pid_t owner, int fd, char *error) {
     @autoreleasepool {
-        SCContentFilter *filter = resolve(source, owner, error);
+        SCContentFilter *filter = resolve(source, owner, NULL, error);
         return filter && clipp_filter_png(filter, fd, error);
     }
 }

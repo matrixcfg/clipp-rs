@@ -205,7 +205,9 @@ pub(super) fn configure(
     settings: &Settings,
     game: Option<PathBuf>,
 ) -> Result<Vec<Track>> {
-    input.set_game(game);
+    if settings.target != clipp_protocol::AUTO_GAME {
+        input.set_game(game);
+    }
     let output = (!settings.desktop_audio.is_empty()).then_some(input);
     let microphone = (!settings.microphone.is_empty()).then_some(input);
     audio::configure(cmd, settings, output, microphone, |cmd, name, source| {

@@ -9,6 +9,7 @@ use std::{
     ffi::{CStr, CString, c_char, c_void},
     io,
     os::fd::AsRawFd,
+    path::Path,
     process::ChildStdin,
     ptr::NonNull,
     sync::{
@@ -57,10 +58,11 @@ impl Drop for Input {
     }
 }
 
-fn options(s: &Settings) -> Result<CString> {
+fn options(s: &Settings, game: Option<&Path>) -> Result<CString> {
     let prefs = s.preferences.as_ref();
     let encoding = s.encoding.unwrap_or_default();
     let apps = s.desktop_audio == clipp_protocol::APPLICATION_AUDIO;
+    let game_volume = prefs.filter(|_| apps).and_then(|p| p.game_volume);
     ensure!(
         matches!(s.desktop_audio.as_str(), "" | "default") || apps,
         "Choose system audio, applications or Off"
@@ -71,7 +73,8 @@ fn options(s: &Settings) -> Result<CString> {
         "cursor": s.recording_options.unwrap_or_default().capture_cursor,
         "system": s.desktop_audio == "default",
         "applications": prefs.filter(|_| apps).map(|p| &p.applications),
-        "gameVolume": prefs.filter(|_| apps).and_then(|p| p.game_volume),
+        "gameVolume": game_volume,
+        "game": game_volume.and(game),
         "microphone": s.microphone,
         "talk": prefs.map_or(0, |p| p.talk_key),
     });
@@ -88,8 +91,8 @@ impl Input {
         })
     }
 
-    pub(super) fn open(selector: Selector, s: &Settings) -> Result<Self> {
-        let options = options(s)?;
+    pub(super) fn open(selector: Selector, s: &Settings, game: Option<&Path>) -> Result<Self> {
+        let options = options(s, game)?;
         selector.check()?;
         let (source, owner) = selector.native();
         let mut error = [0; 512];
@@ -107,7 +110,7 @@ impl Input {
 
     #[cfg(test)]
     pub(super) fn fixture(s: &Settings) -> Result<Self> {
-        let json = options(s)?;
+        let json = options(s, None)?;
         // SAFETY: the fixture copies the options and returns an owned surface.
         let raw = unsafe { clipp_capture_fixture(json.as_ptr()) };
         ensure!(!raw.is_null(), "Could not allocate a synthetic surface");
@@ -160,7 +163,9 @@ mod tests {
             ..Default::default()
         };
         let config = |s: &Settings| -> Result<serde_json::Value> {
-            Ok(serde_json::from_slice(options(s)?.as_bytes())?)
+            Ok(serde_json::from_slice(
+                options(s, Some(Path::new("/Games/Pilot")))?.as_bytes(),
+            )?)
         };
         assert_eq!(config(&settings)?["system"], false);
         settings.preferences = Some(Preferences {
@@ -175,12 +180,15 @@ mod tests {
         assert_eq!(selected["system"], false);
         assert_eq!(selected["applications"][0]["volume"], 39);
         assert_eq!(selected["gameVolume"], 87);
+        assert_eq!(selected["game"], "/Games/Pilot");
         settings.desktop_audio.clear();
         let off = config(&settings)?;
         assert_eq!(off["system"], false);
-        assert!(off["applications"].is_null() && off["gameVolume"].is_null());
+        assert!(
+            off["applications"].is_null() && off["gameVolume"].is_null() && off["game"].is_null()
+        );
         settings.desktop_audio = "stale-device".into();
-        assert!(options(&settings).is_err());
+        assert!(options(&settings, None).is_err());
         Ok(())
     }
 }

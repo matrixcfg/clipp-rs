@@ -42,6 +42,7 @@ bool clipp_filter_png(SCContentFilter *filter, int fd, char *error);
 - (BOOL)configure:(SCStreamConfiguration *)config settings:(NSDictionary *)settings
            filter:(SCContentFilter *)filter error:(char *)error;
 - (BOOL)attach:(SCStream *)screen error:(char *)error;
+- (BOOL)startTaps:(SCShareableContent *)content owner:(pid_t)owner error:(char *)error;
 - (void)stop;
 - (NSString *)failure;
 @end
