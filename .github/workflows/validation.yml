@@ -236,9 +236,20 @@ jobs:
             ~/.cargo/registry
             target/debug
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        id: release-cache
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        with:
+          path: target/release
+          key: mac-${{ matrix.runner }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-release
       - name: Build the native application
         if: github.event_name != 'pull_request'
         run: bash scripts/package-macos.sh --prepare
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: steps.release-cache.outcome == 'success' && steps.release-cache.outputs.cache-hit != 'true'
+        with:
+          path: target/release
+          key: ${{ steps.release-cache.outputs.cache-primary-key }}
       - name: Preserve bundle modes for the isolated signing job
         if: env.SIGN_MACOS == 'true'
         run: ditto -c -k --keepParent target/macos/prepared.app target/macos/prepared.zip
@@ -255,11 +266,18 @@ jobs:
         if: github.event_name != 'pull_request' && env.SIGN_MACOS != 'true'
         run: bash scripts/package-macos.sh --sign
       - &mac-verify
-        name: Check signatures, independent launch, recovery, editing and update rollback
+        name: Verify the application and disk image
+        id: verified
         if: steps.package.outcome == 'success'
+        run: bash scripts/package-macos.sh --verify
+      - &mac-record
+        name: Record, recover and edit across dashboard exits
+        if: steps.verified.outcome == 'success'
+        run: python3 -u scripts/qa/macos.py
+      - &mac-update
+        name: Install the disk image and exercise update rollback
+        if: "!cancelled() && steps.verified.outcome == 'success'"
         run: |
-          bash scripts/package-macos.sh --verify
-          python3 scripts/qa/macos.py
           images=(dist/macos/*.dmg)
           test "${#images[@]}" = 1
           CLIPP_TEST_MACOS_DMG="$PWD/${images[0]}" cargo test --locked -p clipp-engine install_packaged_disk_image -- --ignored
@@ -311,6 +329,8 @@ jobs:
           CLIPP_MACOS_TEAM_ID: ${{ vars.CLIPP_MACOS_TEAM_ID }}
         run: /bin/bash scripts/sign-macos-ci.sh
       - *mac-verify
+      - *mac-record
+      - *mac-update
       - *mac-upload
 
   desktop:
