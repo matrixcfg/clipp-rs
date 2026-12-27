@@ -1,12 +1,34 @@
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(unix)]
+use unix as platform;
+#[cfg(windows)]
+use windows as platform;
+
+pub(crate) use platform::publish_new;
+pub(super) use platform::{delete_managed, open_import_source};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, ErrorKind},
-    path::Path,
+    io,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 static FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn data_root() -> anyhow::Result<PathBuf> {
+    let scope = clipp_protocol::scope()?;
+    let base = platform::data_dir()?;
+    Ok(if scope == "app" {
+        base.join("clipp-rs")
+    } else {
+        base.join("clipp-rs-tests").join(scope)
+    })
+}
 
 pub(super) fn recording_name(filename: &str) -> Option<(&str, &str)> {
     let id = filename.strip_suffix(".mp4")?;
@@ -63,92 +85,21 @@ pub(super) fn copy_new(source: &Path, target: &Path) -> io::Result<()> {
     result.map(|_| ())
 }
 
-pub(super) fn open_import_source(path: &Path) -> io::Result<File> {
-    let mut options = File::options();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-        options.share_mode(FILE_SHARE_READ);
-    }
-    options.open(path)
-}
+#[test]
+fn publication_never_replaces_a_destination_or_loses_a_pending_save() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pending = dir.path().join("Clip-a.part");
+    let target = dir.path().join("Clip-a.mp4");
+    fs::write(&pending, b"pending")?;
+    fs::write(&target, b"existing")?;
 
-#[cfg(windows)]
-pub(super) fn delete_managed(path: &Path) -> io::Result<()> {
-    use std::{
-        ffi::OsString,
-        os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
-    };
-    use windows_sys::Win32::Storage::FileSystem::*;
-    let file = match File::options()
-        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    // Verify the exact entry on the handle that will perform deletion.
-    let mut name = vec![0_u16; 32768];
-    let n = unsafe {
-        GetFinalPathNameByHandleW(
-            file.as_raw_handle(),
-            name.as_mut_ptr(),
-            name.len() as u32,
-            0,
-        )
-    };
-    if n == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if n as usize >= name.len() || Path::new(&OsString::from_wide(&name[..n as usize])) != path {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            "Media entry resolved outside the library",
-        ));
-    }
-    let information = FILE_DISPOSITION_INFO { DeleteFile: true };
-    if unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileDispositionInfo,
-            (&information as *const FILE_DISPOSITION_INFO).cast(),
-            size_of_val(&information) as u32,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
+    assert!(publish_new(&pending, &target).is_err());
+    assert_eq!(fs::read(&target)?, b"existing");
+    assert_eq!(fs::read(&pending)?, b"pending");
 
-#[cfg(not(windows))]
-pub(super) fn delete_managed(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn publish_new(source: &Path, target: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
-    let source: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
-    let target: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
-    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-pub(crate) fn publish_new(source: &Path, target: &Path) -> io::Result<()> {
-    fs::hard_link(source, target)?;
-    let _ = fs::remove_file(source);
+    let recovered = dir.path().join("Clip-b.mp4");
+    publish_new(&pending, &recovered)?;
+    assert!(!pending.try_exists()?);
+    assert_eq!(fs::read(&recovered)?, b"pending");
     Ok(())
 }
