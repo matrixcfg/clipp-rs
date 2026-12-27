@@ -20,6 +20,7 @@ struct Layout {
     width: u32,
     height: u32,
     fps: u32,
+    hdr: bool,
     duration: f64,
     last_frame: f64,
     tracks: u32,
@@ -34,7 +35,7 @@ fn inspect(
     let mut cmd = media_command(&media.join("ffprobe"));
     cmd.args([
         "-v", "error", "-of", "json", "-show_entries",
-        "format=duration:stream=codec_type,width,height,avg_frame_rate,duration:stream_disposition=attached_pic",
+        "format=duration:stream=codec_type,width,height,avg_frame_rate,duration,color_transfer:stream_disposition=attached_pic",
     ]);
     let bytes = run_media(
         file_input(&mut cmd, path, "mov"),
@@ -88,6 +89,10 @@ fn layout(info: &serde_json::Value, bounds: (u32, u32)) -> Result<Layout> {
         width: (width * scale).round().max(1.) as u32,
         height: (height * scale).round().max(1.) as u32,
         fps: (rate.ceil() as u32).clamp(1, max_fps),
+        hdr: matches!(
+            video["color_transfer"].as_str(),
+            Some("smpte2084" | "arib-std-b67")
+        ),
         duration,
         // Audio can outlast the video. Start just before the last picture
         // so an accurate FFmpeg seek cannot discard it on timestamp rounding.
@@ -129,7 +134,12 @@ fn decode(
     let Layout {
         width, height, fps, ..
     } = layout;
-    let filter = format!("fps={fps}:start_time=0:eof_action=pass,scale={width}:{height}");
+    let mut filter = format!("fps={fps}:start_time=0:eof_action=pass,scale={width}:{height}");
+    if layout.hdr {
+        // Slint consumes sRGB bytes. Have the bundled scaler tone map the
+        // tagged HDR source before quantization, preserving highlight detail.
+        filter.push_str(":out_primaries=bt709:out_transfer=srgb:intent=perceptual");
+    }
     file_input(&mut cmd, path, "mov").args([
         "-map", "0:V:0", "-an", "-vf", &filter, "-threads", "1", "-pix_fmt", "rgba", "-f",
         "rawvideo", "pipe:1",
@@ -323,10 +333,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn decodes_av1_and_replaces_a_blocked_reader_on_seek() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let path = tmp.path().join("game #2.mp4");
+    fn av1(path: &Path, source: &str) -> Result<()> {
         let ok = Command::new(media_dir()?.join("ffmpeg"))
             .args([
                 "-nostdin",
@@ -335,7 +342,7 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "color=red:s=160x90:r=24:d=3,drawbox=color=lime:t=fill:enable='gte(t,1)'",
+                source,
                 "-c:v",
                 "libaom-av1",
                 "-usage",
@@ -347,9 +354,48 @@ mod tests {
                 "-threads",
                 "2",
             ])
-            .arg(&path)
+            .arg(path)
             .status()?;
         ensure!(ok.success(), "Create AV1 fixture");
+        Ok(())
+    }
+
+    #[test]
+    fn software_av1_tone_maps_hdr_before_converting_to_rgba() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        for transfer in ["smpte2084", "arib-std-b67"] {
+            let path = tmp.path().join(format!("{transfer}.mp4"));
+            // A neutral 10-bit ramp spanning the video range. Interpreting
+            // the source as SDR gives about 183 at x=115 for both curves.
+            let source = format!(
+                "nullsrc=size=320x90:rate=5:duration=1,format=yuv420p10le,\
+                 geq=lum='64+876*X/W':cb='512':cr='512',\
+                 setparams=range=tv:color_primaries=bt2020:color_trc={transfer}:colorspace=bt2020nc"
+            );
+            av1(&path, &source)?;
+            let mut decoder = Decoder::start(&path, (160, 90))?;
+            wait(|| decoder.prepare())?;
+            let frame = wait(|| decoder.frame(0.))?;
+            let luma = |x: usize| frame.as_bytes()[x * 4];
+            let expected = if transfer == "smpte2084" { 195 } else { 159 };
+            assert!(
+                luma(115).abs_diff(expected) <= 7,
+                "{transfer}: {}",
+                luma(115)
+            );
+            assert!(luma(135) < luma(155));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_av1_and_replaces_a_blocked_reader_on_seek() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("game #2.mp4");
+        av1(
+            &path,
+            "color=red:s=160x90:r=24:d=3,drawbox=color=lime:t=fill:enable='gte(t,1)'",
+        )?;
         let mut decoder = Decoder::start(&path, (640, 480))?;
         let (duration, tracks) = wait(|| decoder.prepare())?;
         assert!((duration - 3.).abs() < 0.05 && tracks == 0);
