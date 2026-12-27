@@ -64,24 +64,25 @@ fn wait_for_recorder<T>(
 #[derive(Default)]
 struct Retries {
     regular: Duration,
-    overrun: Duration,
+    catch_up: bool,
 }
 
 impl Retries {
     fn delay(&mut self, before: Duration, elapsed: Duration) -> Duration {
         const INTERVAL: Duration = Duration::from_millis(150);
-        if before >= self.regular {
-            // Normally wait the full interval after a failed request, including
-            // when the scheduler woke us late.
-            self.regular = elapsed + INTERVAL - self.overrun;
-            self.overrun = Duration::ZERO;
-        } else if elapsed >= self.regular {
-            // An extra request ran through a regular one. Retry now and shorten
-            // just the following wait so later polls keep their original timing.
-            while self.regular + INTERVAL <= elapsed {
-                self.regular += INTERVAL;
+        if self.catch_up {
+            // Resume the regular cadence after an extra request overran one
+            // or more slots. Each slot includes the regular request itself.
+            let period = INTERVAL + (elapsed - before);
+            while self.regular <= elapsed {
+                self.regular += period;
             }
-            self.overrun = elapsed - self.regular;
+            self.catch_up = false;
+        } else if before >= self.regular {
+            // A normal request gets its full wait, even after a late wake.
+            self.regular = elapsed + INTERVAL;
+        } else if elapsed >= self.regular {
+            self.catch_up = true;
             return Duration::ZERO;
         }
         for millis in [15, 30, 60, 90, 120, 200, 250] {
@@ -143,6 +144,23 @@ mod tests {
                 }
             }
             assert_eq!(ms(10) + elapsed + ms(1), ms(reply));
+        }
+    }
+
+    #[test]
+    fn a_slow_extra_request_can_span_multiple_regular_polls() {
+        let ms = Duration::from_millis;
+        // With 2 ms requests, regular polls start every 152 ms. Regardless
+        // of how many the extra request spans, the last pre-deadline poll
+        // starts at 1,976 ms (1,986 ms including the 10 ms launch).
+        for cost in 1..=1_000 {
+            let mut retries = Retries::default();
+            let mut at = Duration::ZERO;
+            while at < ms(1975) {
+                let end = at + ms(if at == ms(120) { cost } else { 2 });
+                at = end + retries.delay(at, end);
+            }
+            assert_eq!(at, ms(1976), "extra request took {cost} ms");
         }
     }
 
