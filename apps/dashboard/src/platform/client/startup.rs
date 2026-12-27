@@ -45,7 +45,7 @@ fn wait_for_recorder<T>(
     mut poll: impl FnMut() -> Result<Option<T>>,
 ) -> Result<T> {
     let started = Instant::now();
-    let mut regular = Duration::ZERO;
+    let mut retries = Retries::default();
     loop {
         let before = started.elapsed();
         if let Some(ready) = poll()? {
@@ -54,29 +54,44 @@ fn wait_for_recorder<T>(
         let elapsed = started.elapsed();
         let remaining = timeout.saturating_sub(elapsed);
         ensure!(!remaining.is_zero(), "The recorder did not become ready");
-        let delay = remaining.min(retry_delay(before, elapsed, &mut regular));
+        let delay = remaining.min(retries.delay(before, elapsed));
         if closing.recv_timeout(delay) != Err(RecvTimeoutError::Timeout) {
             anyhow::bail!("Dashboard closed during recorder startup");
         }
     }
 }
 
-fn retry_delay(before: Duration, elapsed: Duration, regular: &mut Duration) -> Duration {
-    // Keep the regular schedule even if an extra check runs late. Skip missed
-    // slots and charge only the regular request's own time to the next retry.
-    if before >= *regular {
-        while *regular <= before {
-            *regular += Duration::from_millis(150);
+#[derive(Default)]
+struct Retries {
+    regular: Duration,
+    overrun: Duration,
+}
+
+impl Retries {
+    fn delay(&mut self, before: Duration, elapsed: Duration) -> Duration {
+        const INTERVAL: Duration = Duration::from_millis(150);
+        if before >= self.regular {
+            // Normally wait the full interval after a failed request, including
+            // when the scheduler woke us late.
+            self.regular = elapsed + INTERVAL - self.overrun;
+            self.overrun = Duration::ZERO;
+        } else if elapsed >= self.regular {
+            // An extra request ran through a regular one. Retry now and shorten
+            // just the following wait so later polls keep their original timing.
+            while self.regular + INTERVAL <= elapsed {
+                self.regular += INTERVAL;
+            }
+            self.overrun = elapsed - self.regular;
+            return Duration::ZERO;
         }
-        *regular += elapsed - before;
-    }
-    for millis in [15, 30, 60, 90, 120, 200, 250] {
-        let at = Duration::from_millis(millis);
-        if elapsed < at && at < *regular {
-            return at - elapsed;
+        for millis in [15, 30, 60, 90, 120, 200, 250] {
+            let at = Duration::from_millis(millis);
+            if elapsed < at && at < self.regular {
+                return at - elapsed;
+            }
         }
+        self.regular - elapsed
     }
-    regular.saturating_sub(elapsed)
 }
 
 #[cfg(test)]
@@ -87,8 +102,8 @@ mod tests {
     #[test]
     fn early_retries_skip_missed_checks_and_settle_at_the_normal_interval() {
         let ms = Duration::from_millis;
-        let mut regular = Duration::ZERO;
-        let mut delay = |start, end| retry_delay(ms(start), ms(end), &mut regular);
+        let mut retries = Retries::default();
+        let mut delay = |start, end| retries.delay(ms(start), ms(end));
         assert_eq!(delay(0, 0), ms(15));
         assert_eq!(delay(15, 30), ms(30));
         assert_eq!(delay(60, 135), ms(15));
@@ -98,7 +113,7 @@ mod tests {
         assert_eq!(delay(250, 305), ms(0));
         assert_eq!(delay(305, 306), ms(145));
         assert_eq!(delay(451, 452), ms(150));
-        assert_eq!(delay(970, 971), ms(82));
+        assert_eq!(delay(970, 971), ms(150));
     }
 
     #[test]
@@ -106,19 +121,28 @@ mod tests {
         // A 10 ms launch and 1 ms per request put the last regular poll at
         // 1,973 ms. Restarting the cadence at 300 ms can miss that reply.
         let ms = Duration::from_millis;
-        for extra_cost in [1, 60, 120] {
-            let mut regular = Duration::ZERO;
+        for (extra_cost, late_wake, ready, reply) in [
+            (1, 0, 1962, 1974),
+            (60, 0, 1962, 1974),
+            (120, 0, 1962, 1974),
+            (1, 12, 1980, 1986),
+            (60, 12, 1980, 1986),
+        ] {
+            let mut retries = Retries::default();
             let mut elapsed = Duration::ZERO;
-            while ms(10) + elapsed < ms(1962) {
+            while ms(10) + elapsed < ms(ready) {
                 let before = elapsed;
                 elapsed += if before == ms(120) {
                     ms(extra_cost)
                 } else {
                     ms(1)
                 };
-                elapsed += retry_delay(before, elapsed, &mut regular);
+                elapsed += retries.delay(before, elapsed);
+                if elapsed == ms(453) {
+                    elapsed += ms(late_wake);
+                }
             }
-            assert_eq!(ms(10) + elapsed + ms(1), ms(1974));
+            assert_eq!(ms(10) + elapsed + ms(1), ms(reply));
         }
     }
 
