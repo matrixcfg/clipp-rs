@@ -220,14 +220,22 @@ impl Player {
             self.playing.set(false);
             self.repaint.stop();
         }
+        let (width, height) = self.bounds();
         if let Some(decoder) = self.software.get_mut() {
+            let now = Instant::now();
+            if decoder.resize((width, height), time.seconds, now)? {
+                // Keep the existing picture and audio position until the
+                // replacement decoder has a frame at the new resolution.
+                unsafe { clipp_player_rate(self.handle.as_ptr(), 0.) };
+                self.buffering.set(Some(now));
+                return Ok(None);
+            }
             let frame = decoder.frame(time.seconds)?;
             if frame.is_some() && self.buffering.take().is_some() && self.playing() {
                 self.resume();
             }
             return Ok(frame.map(Image::from_rgba8));
         }
-        let (width, height) = self.bounds();
         let mut frame: Option<Pixels> = None;
         let result = unsafe {
             clipp_player_frame(

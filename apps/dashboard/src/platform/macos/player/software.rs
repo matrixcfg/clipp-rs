@@ -12,14 +12,33 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy)]
-struct Layout {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Format {
     width: u32,
     height: u32,
     fps: u32,
+}
+
+impl Format {
+    fn fit(self, bounds: (u32, u32)) -> Self {
+        let scale = (f64::from(bounds.0) / f64::from(self.width))
+            .min(f64::from(bounds.1) / f64::from(self.height))
+            .min(1.);
+        Self {
+            width: (f64::from(self.width) * scale).round().max(1.) as u32,
+            height: (f64::from(self.height) * scale).round().max(1.) as u32,
+            fps: self.fps.min(if bounds.0 <= 640 { 24 } else { 60 }),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Layout {
+    source: Format,
+    output: Format,
     hdr: bool,
     duration: f64,
     last_frame: f64,
@@ -65,30 +84,30 @@ fn layout(info: &serde_json::Value, bounds: (u32, u32)) -> Result<Layout> {
     );
     let dimension = |field: &str| {
         video[field]
-            .as_f64()
-            .filter(|v| (1.0..=32768.).contains(v))
+            .as_u64()
+            .filter(|v| (1..=32768).contains(v))
+            .map(|v| v as u32)
             .context("Invalid source dimensions")
     };
-    let (width, height) = (dimension("width")?, dimension("height")?);
-    let scale = (f64::from(bounds.0) / width)
-        .min(f64::from(bounds.1) / height)
-        .min(1.);
-    let max_fps = if bounds.0 <= 640 { 24 } else { 60 };
     let rate = video["avg_frame_rate"]
         .as_str()
         .and_then(|v| v.split_once('/'))
         .and_then(|(n, d)| Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?))
         .filter(|v| v.is_finite() && *v > 0.)
-        .unwrap_or(f64::from(max_fps));
+        .unwrap_or(60.);
+    let source = Format {
+        width: dimension("width")?,
+        height: dimension("height")?,
+        fps: (rate.ceil() as u32).clamp(1, 60),
+    };
     let video_end = video["duration"]
         .as_str()
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.)
         .unwrap_or(duration);
     Ok(Layout {
-        width: (width * scale).round().max(1.) as u32,
-        height: (height * scale).round().max(1.) as u32,
-        fps: (rate.ceil() as u32).clamp(1, max_fps),
+        source,
+        output: source.fit(bounds),
         hdr: matches!(
             video["color_transfer"].as_str(),
             Some("smpte2084" | "arib-std-b67")
@@ -131,9 +150,7 @@ fn decode(
         "-ss",
         &format!("{:.6}", seconds.min(layout.last_frame)),
     ]);
-    let Layout {
-        width, height, fps, ..
-    } = layout;
+    let Format { width, height, fps } = layout.output;
     let mut filter = format!("fps={fps}:start_time=0:eof_action=pass,scale={width}:{height}");
     if layout.hdr {
         // Slint consumes sRGB bytes. Have the bundled scaler tone map the
@@ -177,6 +194,7 @@ fn decode(
 pub(super) struct Decoder {
     path: PathBuf,
     bounds: (u32, u32),
+    pending_resize: Option<((u32, u32), Instant)>,
     layout: Option<Layout>,
     updates: Receiver<Update>,
     stop: Arc<AtomicBool>,
@@ -237,6 +255,7 @@ impl Decoder {
         Ok(Self {
             path,
             bounds,
+            pending_resize: None,
             layout,
             updates,
             stop,
@@ -268,9 +287,35 @@ impl Decoder {
         Ok(())
     }
 
+    pub fn resize(&mut self, bounds: (u32, u32), seconds: f64, now: Instant) -> Result<bool> {
+        if !self.received || bounds == self.bounds || bounds.0 <= 1 || bounds.1 <= 1 {
+            self.pending_resize = None;
+            return Ok(false);
+        }
+        // Keep displaying the old frames during a window drag. Once settled,
+        // fit the original clip, never an already downscaled preview.
+        let Some((_, since)) = self.pending_resize.filter(|(size, _)| *size == bounds) else {
+            self.pending_resize = Some((bounds, now));
+            return Ok(false);
+        };
+        if now.duration_since(since) < Duration::from_millis(180) {
+            return Ok(false);
+        }
+        self.pending_resize = None;
+        self.bounds = bounds;
+        let mut layout = self.layout.context("Video format is not ready")?;
+        let output = layout.source.fit(bounds);
+        if output == layout.output {
+            return Ok(false);
+        }
+        layout.output = output;
+        *self = Self::spawn(self.path.clone(), bounds, Some(layout), seconds)?;
+        Ok(true)
+    }
+
     pub fn frame(&mut self, position: f64) -> Result<Option<Pixels>> {
         let layout = self.layout.context("Video format is not ready")?;
-        let index = ((position - self.start) * f64::from(layout.fps)) as u64;
+        let index = ((position - self.start) * f64::from(layout.output.fps)) as u64;
         self.requested.store(index, Ordering::Relaxed);
         let mut newest = None;
         // Never block the UI waiting for the next presentation time.
@@ -300,7 +345,7 @@ impl Drop for Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{process::Command, time::Instant};
+    use std::process::Command;
 
     #[test]
     fn preview_caps_and_invalid_metadata() -> Result<()> {
@@ -312,11 +357,13 @@ mod tests {
             ],
             "format":{"duration":"30.125"}
         });
-        let preview = layout(&info, (640, 480))?;
+        let preview = layout(&info, (640, 480))?.output;
         assert_eq!((preview.width, preview.height, preview.fps), (640, 360, 24));
-        let full = layout(&info, (1440, 900))?;
+        let movie = layout(&info, (1440, 900))?;
+        let full = movie.output;
         assert_eq!((full.width, full.height, full.fps), (1440, 810, 60));
-        assert_eq!((full.duration, full.tracks), (30.125, 2));
+        assert_eq!((movie.duration, movie.tracks), (30.125, 2));
+        assert_eq!(movie.source.fit((640, 480)), preview);
         info["format"]["duration"] = "NaN".into();
         assert!(layout(&info, (640, 480)).is_err());
         Ok(())
@@ -385,6 +432,39 @@ mod tests {
             );
             assert!(luma(135) < luma(155));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn resizing_waits_for_stable_bounds_and_keeps_the_playhead() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("resize.mp4");
+        av1(
+            &path,
+            "color=red:s=160x90:r=24:d=3,drawbox=color=lime:t=fill:enable='gte(t,1)'",
+        )?;
+        let mut decoder = Decoder::start(&path, (80, 60))?;
+        wait(|| decoder.prepare())?;
+        let first = wait(|| decoder.frame(0.))?;
+        assert_eq!((first.width(), first.height()), (80, 45));
+        assert!(first.as_bytes()[0] > 170);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(!decoder.resize((100, 80), 1.5, at(0))?);
+        assert!(!decoder.resize((320, 180), 1.5, at(150))?);
+        assert!(!decoder.resize((320, 180), 1.5, at(200))?);
+        assert!(decoder.resize((320, 180), 1.5, at(350))?);
+        let full = wait(|| decoder.frame(1.5))?;
+        assert_eq!((full.width(), full.height()), (160, 90));
+        assert!(full.as_bytes()[1] > 170);
+        // Enlarging beyond the native resolution needs no new reader.
+        assert!(!decoder.resize((400, 300), 1.5, at(400))?);
+        assert!(!decoder.resize((400, 300), 1.5, at(600))?);
+        assert!(!decoder.resize((80, 60), 1.5, at(650))?);
+        assert!(decoder.resize((80, 60), 1.5, at(850))?);
+        let small = wait(|| decoder.frame(1.5))?;
+        assert_eq!((small.width(), small.height()), (80, 45));
+        assert!(small.as_bytes()[1] > 170);
         Ok(())
     }
 
