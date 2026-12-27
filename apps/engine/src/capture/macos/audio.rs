@@ -197,6 +197,12 @@ impl Input {
 }
 
 impl Encoder {
+    pub(in crate::capture) fn needs_game_lookup(settings: &Settings) -> bool {
+        // ScreenCaptureKit already follows this exact game window, even
+        // while the asynchronous title lookup is pending.
+        settings.target != clipp_protocol::AUTO_GAME
+    }
+
     pub(in crate::capture) fn set_audio_game(&self, game: Option<PathBuf>) {
         self.input.set_game(game);
     }
@@ -208,7 +214,7 @@ pub(super) fn configure(
     settings: &Settings,
     game: Option<PathBuf>,
 ) -> Result<Vec<Track>> {
-    if settings.target != clipp_protocol::AUTO_GAME {
+    if Encoder::needs_game_lookup(settings) {
         input.set_game(game);
     }
     let output = (!settings.desktop_audio.is_empty()).then_some(input);

@@ -1,3 +1,5 @@
+#[cfg(any(windows, target_os = "macos"))]
+mod game_audio;
 pub(crate) mod games;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -59,7 +61,7 @@ struct Run {
     retain: u32,
     disk_check: Instant,
     #[cfg(any(windows, target_os = "macos"))]
-    audio_game_check: Option<Instant>,
+    game_audio: game_audio::GameAudio,
     backend: &'static str,
     last_frame: u64,
     last_frame_at: Instant,
@@ -239,17 +241,7 @@ impl Capture {
                         retain: settings.replay_buffer_seconds(),
                         disk_check: Instant::now(),
                         #[cfg(any(windows, target_os = "macos"))]
-                        audio_game_check: (settings.desktop_audio
-                            == clipp_protocol::APPLICATION_AUDIO
-                            // ScreenCaptureKit already follows this exact game
-                            // window, even while the title lookup is pending.
-                            && !(cfg!(target_os = "macos")
-                                && settings.target == clipp_protocol::AUTO_GAME)
-                            && settings
-                                .preferences
-                                .as_ref()
-                                .is_some_and(|p| p.game_volume.is_some()))
-                        .then(Instant::now),
+                        game_audio: game_audio::GameAudio::new(settings),
                         backend: platform::backend(selector),
                         last_frame: 0,
                         last_frame_at: Instant::now(),
@@ -435,16 +427,8 @@ impl Capture {
         }
         let exe = self.detector.sample(run.selector);
         #[cfg(any(windows, target_os = "macos"))]
-        if let Some(next) = &mut run.audio_game_check
-            && Instant::now() >= *next
-        {
-            let game = self
-                .detector
-                .status_game(Some(run.selector))
-                .map(|(path, _)| path);
-            run.encoder.set_audio_game(game);
-            *next = Instant::now() + Duration::from_secs(1);
-        }
+        run.game_audio
+            .update(&mut self.detector, run.selector, &run.encoder);
         run.games.observe(
             run.position(),
             exe.clone(),

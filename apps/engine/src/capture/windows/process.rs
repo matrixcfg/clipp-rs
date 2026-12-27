@@ -62,6 +62,11 @@ pub(in crate::capture) struct Encoder {
 }
 
 impl Encoder {
+    pub(in crate::capture) fn needs_game_lookup(_settings: &Settings) -> bool {
+        // The WASAPI process mix follows the current recognized executable.
+        true
+    }
+
     pub fn set_audio_game(&self, exe: Option<std::path::PathBuf>) {
         if let Some(audio) = &self.audio {
             *audio.game.lock().unwrap() = exe;
