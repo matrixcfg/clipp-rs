@@ -150,6 +150,13 @@ pub(super) fn for_dashboard(
         return UpdateStatus {
             installed: true,
             install_dir: Some(location.to_owned()),
+            // A read-only installation can explain how to enable updates,
+            // but must never expose an offer from another running copy.
+            message: if status.install_dir.is_none() && !status.can_install {
+                status.message
+            } else {
+                String::new()
+            },
             ..UpdateStatus::default()
         };
     }
@@ -368,6 +375,36 @@ mod tests {
         let copied = Path::new(r"\\?\D:\Portable\clipp-dashboard.exe");
         let status = for_dashboard(UpdateStatus::default(), Some(copied), Some(directory));
         assert!(!status.installed && !status.can_install);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn read_only_install_shows_guidance_without_enabling_update_actions() {
+        let mounted = Path::new("/Volumes/Clips/clipp-rs.app");
+        let reason = "Copy clipp-rs to your Applications folder before updating";
+        let unavailable = UpdateStatus {
+            message: reason.into(),
+            ..Default::default()
+        };
+        let status = for_dashboard(unavailable, None, Some(mounted));
+        let view = update_view(&status);
+        assert_eq!(view.details, reason);
+        assert!(view.installed && !view.enabled);
+        assert!(view.action == UpdateAction::None);
+        assert!(!check_on_launch(&status));
+
+        let other = UpdateStatus {
+            installed: true,
+            install_dir: Some("/Applications/clipp-rs.app".into()),
+            can_install: true,
+            phase: UpdatePhase::Ready,
+            version: Some("0.2.0".into()),
+            message: "Ready to install".into(),
+            ..Default::default()
+        };
+        let view = update_view(&for_dashboard(other, None, Some(mounted)));
+        assert!(view.details.is_empty() && view.version.is_empty());
+        assert!(!view.enabled && view.action == UpdateAction::None);
     }
 
     #[test]
