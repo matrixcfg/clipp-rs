@@ -137,6 +137,14 @@ fn run(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
+fn check_application(bin: &Path) -> Result<()> {
+    for name in ["clipp-engine", "clipp-dashboard"] {
+        run(Command::new(bin.join(name)).arg("--check-application"))
+            .with_context(|| format!("Check {name} startup"))?;
+    }
+    Ok(())
+}
+
 fn verify_identity(installed: &Path, next: &Path) -> Result<()> {
     let installed = CString::new(installed.as_os_str().as_bytes())?;
     let next = CString::new(next.as_os_str().as_bytes())?;
@@ -266,7 +274,7 @@ impl Prepared {
         self.alive()?;
         self.replace(|app| {
             let bin = app.join("Contents/MacOS");
-            run(Command::new(bin.join("clipp-engine")).arg("--check-application"))?;
+            check_application(&bin)?;
             // The new dashboard waits for both old instance locks before
             // connecting to a recorder or showing a window.
             Command::new(bin.join("clipp-dashboard"))

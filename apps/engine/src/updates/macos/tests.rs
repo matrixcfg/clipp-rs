@@ -162,7 +162,7 @@ fn install_packaged_disk_image() -> Result<()> {
         verify_identity(&product, app)?;
         let bin = app.join("Contents/MacOS");
         run(Command::new(bin.join("clipp-engine")).arg("--update-public-key"))?;
-        run(Command::new(bin.join("clipp-engine")).arg("--check-application"))?;
+        check_application(&bin)?;
         run(Command::new(bin.join("ffmpeg")).arg("-version"))
     })?;
     assert!(check_directory(&installed, &original).is_err());

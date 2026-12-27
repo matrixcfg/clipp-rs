@@ -73,6 +73,14 @@ struct App {
 pub(crate) fn run() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
     #[cfg(target_os = "macos")]
+    if args.next_if(|arg| arg == "--check-application").is_some() {
+        ensure!(args.next().is_none(), "Unexpected startup check arguments");
+        // The previous dashboard and recorder still own their instance locks.
+        // Exercise the software fallback without showing a window or connecting.
+        let _ui = create_dashboard(false)?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
     if args.next_if(|arg| arg == "--login").is_some() {
         ensure!(args.next().is_none(), "Unexpected login arguments");
         if clipp_protocol::scope()? == "app" && !clipp_protocol::installation_in_progress() {
@@ -155,6 +163,16 @@ fn launch_dashboard(
     retry_software()
 }
 
+fn create_dashboard(accelerated: bool) -> Result<Dashboard> {
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name(if accelerated { "femtovg" } else { "software" }.into())
+        .select()?;
+    let ui = Dashboard::new()?;
+    crate::platform::configure(&ui);
+    Ok(ui)
+}
+
 fn run_window(
     marker: frame::InstanceMarker,
     clip: Option<String>,
@@ -162,12 +180,7 @@ fn run_window(
     accelerated: bool,
     ready: Rc<std::cell::Cell<bool>>,
 ) -> Result<()> {
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name(if accelerated { "femtovg" } else { "software" }.into())
-        .select()?;
-    let ui = Dashboard::new()?;
-    crate::platform::configure(&ui);
+    let ui = create_dashboard(accelerated)?;
     ui.global::<crate::Store>()
         .set_software_fallback(!accelerated && client.acceleration != Some(false));
     crate::diagnostics::attach(&ui);
