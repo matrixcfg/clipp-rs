@@ -1,11 +1,15 @@
 use super::{Prepared, audio};
-use crate::capture::unix::{audio::Track, encoding};
+use crate::capture::unix::encoding::{self, EncoderCommand};
 use anyhow::{Result, ensure};
 use clipp_protocol::{Settings, VideoFormat};
 use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+
+// Keep the stream mapping for native tests that stall before FFmpeg
+// reports an error. Production captures only need error diagnostics.
+const LOG_LEVEL: &str = if cfg!(test) { "verbose" } else { "error" };
 
 pub(in crate::capture) fn candidates(s: &Settings) -> Vec<&str> {
     match s.encoder.as_str() {
@@ -53,8 +57,8 @@ pub(in crate::capture) fn command(
     s: &Settings,
     name: &str,
     game: Option<PathBuf>,
-) -> Result<(Command, Vec<Track>)> {
-    let mut cmd = encoding::command(ffmpeg);
+) -> Result<EncoderCommand> {
+    let mut cmd = encoding::command(ffmpeg, LOG_LEVEL);
     let params = s.encoding.unwrap_or_default();
     let format = params.format;
     let hardware = match name {
@@ -98,7 +102,11 @@ pub(in crate::capture) fn command(
         };
         encoding::output(&mut cmd, s, filter);
     }
-    Ok((cmd, tracks))
+    Ok(EncoderCommand {
+        cmd,
+        audio: tracks,
+        compressed: hardware,
+    })
 }
 
 #[cfg(test)]
@@ -141,7 +149,7 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            let mut cmd = encoding::command(&ffmpeg);
+            let mut cmd = encoding::command(&ffmpeg, LOG_LEVEL);
             compressed_input(&mut cmd, format, fps);
             cmd.args(["-map", "0:v:0", "-an"]);
             if format.codec() == "hevc" {

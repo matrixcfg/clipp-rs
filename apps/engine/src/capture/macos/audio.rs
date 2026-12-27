@@ -178,8 +178,10 @@ pub(super) fn choices() -> Result<(Vec<Choice>, Vec<Choice>, Vec<Choice>)> {
 }
 
 impl Input {
-    pub(in crate::capture) fn finish_audio(&self) {
+    pub(in crate::capture) fn begin_audio_drain(&self) -> bool {
+        // Bound both PCM queues to the same final sample before stopping video.
         self.clock.end.store(now(), Ordering::Release);
+        true
     }
 
     fn set_game(&self, game: Option<PathBuf>) {
@@ -221,6 +223,8 @@ pub(super) fn configure(
     let microphone = (!settings.microphone.is_empty()).then_some(input);
     audio::configure(cmd, settings, output, microphone, |cmd, name, source| {
         let input = Arc::clone(source);
+        // The bundled FFmpeg treats thread_queue_size as a muxer option.
+        // Bound the input backlog in the PCM writer instead.
         Track::attach(cmd, name, "f32le", move |mut writer, stopping| {
             writer.set_nonblocking(true)?;
             let mut pending = VecDeque::new();

@@ -1,8 +1,8 @@
 use super::{Prepared, audio};
-use crate::capture::unix::{audio::Track, encoding};
+use crate::capture::unix::encoding::{self, EncoderCommand};
 use anyhow::{Result, ensure};
 use clipp_protocol::Settings;
-use std::{path::Path, process::Command};
+use std::path::Path;
 
 pub(in crate::capture) fn candidates(settings: &Settings) -> Vec<&str> {
     if settings.encoder != "auto" {
@@ -31,7 +31,7 @@ pub(in crate::capture) fn command(
     s: &Settings,
     name: &str,
     _game: Option<std::path::PathBuf>,
-) -> Result<(Command, Vec<Track>)> {
+) -> Result<EncoderCommand> {
     let frame = prepared.video.snapshot();
     let encoding = s.encoding.unwrap_or_default();
     let format = encoding.format;
@@ -39,7 +39,7 @@ pub(in crate::capture) fn command(
         !format.hdr(),
         "This Linux source provides SDR video. Choose an SDR format"
     );
-    let mut cmd = encoding::command(ffmpeg);
+    let mut cmd = encoding::command(ffmpeg, "error");
     if name == "vaapi" {
         let node =
             render_node().ok_or_else(|| anyhow::anyhow!("No VA-API render node available"))?;
@@ -75,5 +75,9 @@ pub(in crate::capture) fn command(
         _ => anyhow::bail!("Choose Automatic, NVENC, VA-API or Software on Linux"),
     }
     encoding::output(&mut cmd, s, &filter);
-    Ok((cmd, tracks))
+    Ok(EncoderCommand {
+        cmd,
+        audio: tracks,
+        compressed: false,
+    })
 }

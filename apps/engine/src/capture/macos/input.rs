@@ -12,10 +12,7 @@ use std::{
     path::Path,
     process::ChildStdin,
     ptr::NonNull,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Mutex,
 };
 
 unsafe extern "C" {
@@ -45,7 +42,6 @@ pub(in crate::capture) struct Input {
     pub(super) clock: super::audio::Clock,
     #[cfg(test)]
     pub(super) fixture_audio: Option<Box<super::audio::FixtureAudio>>,
-    compressed: AtomicBool,
 }
 
 // SAFETY: the retained Objective-C owner uses atomic snapshots and synchronized
@@ -91,7 +87,6 @@ impl Input {
             clock: Default::default(),
             #[cfg(test)]
             fixture_audio: None,
-            compressed: AtomicBool::new(false),
         })
     }
 
@@ -130,13 +125,8 @@ impl Input {
             "{}",
             detail(&error)
         );
-        self.compressed.store(hardware, Ordering::Relaxed);
         self.clock.reset();
         Ok(())
-    }
-
-    pub(in crate::capture) fn compressed(&self) -> bool {
-        self.compressed.load(Ordering::Relaxed)
     }
 
     pub(in crate::capture) fn write_frame(&self, pipe: &mut ChildStdin, first: bool) -> Result<()> {

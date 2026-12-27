@@ -2,20 +2,20 @@
 use clipp_protocol::{Settings, VideoFormat};
 use std::{path::Path, process::Command};
 
-pub(in crate::capture) fn command(ffmpeg: &Path) -> Command {
+pub(in crate::capture) struct EncoderCommand {
+    pub cmd: Command,
+    pub audio: Vec<super::audio::Track>,
+    /// Compressed input needs a complete access unit on every frame deadline.
+    pub compressed: bool,
+}
+
+pub(in crate::capture) fn command(ffmpeg: &Path, log_level: &str) -> Command {
     let mut cmd = clipp_protocol::media::media_command(ffmpeg);
-    // Keep the stream mapping for native tests that stall before FFmpeg
-    // reports an error. Production captures only need error diagnostics.
-    let level = if cfg!(all(test, target_os = "macos")) {
-        "verbose"
-    } else {
-        "error"
-    };
     cmd.args([
         "-hide_banner",
         "-nostdin",
         "-loglevel",
-        level,
+        log_level,
         "-nostats",
         "-stats_period",
         "0.1",

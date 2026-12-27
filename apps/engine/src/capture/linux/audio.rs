@@ -10,6 +10,14 @@ mod stream;
 use crate::capture::unix::audio::Track;
 pub(super) use devices::{Inputs, choices};
 
+impl super::Input {
+    pub(in crate::capture) fn begin_audio_drain(&self) -> bool {
+        // PulseAudio writes directly to the socket. Dropping each track
+        // cancels its reader without a separate queue to drain.
+        false
+    }
+}
+
 pub(super) fn prepare(settings: &Settings) -> Result<Inputs> {
     ensure!(
         settings.desktop_audio != clipp_protocol::APPLICATION_AUDIO,
@@ -37,6 +45,7 @@ pub(super) fn configure(
         devices.microphone.as_ref(),
         |cmd, name, source| {
             let source = source.clone();
+            cmd.args(["-thread_queue_size", "64"]);
             Track::attach(cmd, name, "s16le", move |pipe, stop| {
                 stream::record(name, &source, pipe, stop)
             })
