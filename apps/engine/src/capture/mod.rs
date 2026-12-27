@@ -74,7 +74,7 @@ impl Run {
         )
     }
 }
-type Export = thread::JoinHandle<Result<(PathBuf, String)>>;
+type Export = thread::JoinHandle<Result<(PathBuf, String, std::io::Result<()>)>>;
 const MAX_JOBS: usize = 8;
 
 pub(crate) struct CaptureState {
@@ -360,6 +360,11 @@ impl Capture {
                 protect = true;
                 continue;
             }
+            // Ready jobs have pinned their entire range. The exporter may
+            // already be removing their files while we finish the run.
+            if job.ready() {
+                continue;
+            }
             let end = job
                 .intent
                 .end
@@ -445,7 +450,7 @@ impl Capture {
         for job in self
             .jobs
             .iter_mut()
-            .filter(|j| !j.failed && j.intent.run == run.id)
+            .filter(|j| !j.failed && j.intent.run == run.id && !j.ready())
         {
             job.pin(&run.dir, run.closed)?;
         }
@@ -465,10 +470,10 @@ impl Capture {
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Export worker stopped")))
             {
-                Ok((path, kind)) => {
+                Ok((path, kind, cleanup)) => {
                     self.events.push(CaptureEvent::Completed { path, kind });
                     self.jobs.retain(|j| j.dir != dir);
-                    if let Err(e) = fs::remove_dir_all(dir) {
+                    if let Err(e) = cleanup {
                         self.events.push(CaptureEvent::Error(format!(
                             "Cleaning completed export: {e}"
                         )));
@@ -489,7 +494,10 @@ impl Capture {
             let (dir, tools, media) = (j.dir.clone(), self.tools.clone(), self.media.clone());
             self.exporter = Some((
                 dir.clone(),
-                thread::spawn(move || spool::export(&dir, &tools, &media)),
+                thread::spawn(move || {
+                    let (path, kind) = spool::export(&dir, &tools, &media)?;
+                    Ok((path, kind, fs::remove_dir_all(dir)))
+                }),
             ));
         }
     }
@@ -530,11 +538,17 @@ impl Capture {
         );
         for entry in fs::read_dir(self.spool.join("jobs"))? {
             let entry = entry?;
+            let path = entry.path();
+            // The worker can remove this entry before file_type looks it up.
+            // The drained check inspects any leftovers after the worker joins.
+            if !drained && self.exporter.as_ref().is_some_and(|(dir, _)| *dir == path) {
+                continue;
+            }
             if entry.file_type()?.is_dir()
                 && spool::managed_job(&entry.file_name().to_string_lossy())
             {
                 ensure!(
-                    !drained && self.jobs.iter().any(|job| job.dir == entry.path()),
+                    !drained && self.jobs.iter().any(|job| job.dir == path),
                     "A saved recording still needs recovery. The update was stopped"
                 );
             }
@@ -608,9 +622,100 @@ impl Capture {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn queue_export(capture: &mut Capture) -> Result<PathBuf> {
+        let run = spool::id();
+        let input = capture.spool.join("runs").join(&run);
+        fs::create_dir(&input)?;
+        fs::write(input.join(Segments::Transport.part(0)), b"segment")?;
+        let mut job = Job::create(&capture.spool.join("jobs"), "Clip", run, 0, Some(1.), None)?;
+        job.pin(&input, 1)?;
+        fs::remove_dir_all(input)?;
+        let dir = job.dir.clone();
+        capture.jobs.push(job);
+        Ok(dir)
+    }
+
+    #[test]
+    fn worker_removes_published_export_before_controller_collects_it() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut capture = Capture::new(root.path().into(), root.path().into())?;
+        let dir = queue_export(&mut capture)?;
+        let published = capture
+            .media
+            .join(dir.file_name().unwrap())
+            .with_extension("mp4");
+        fs::write(&published, b"published")?;
+
+        capture.advance_exports();
+        let (_, worker) = capture.exporter.as_ref().unwrap();
+        let start = Instant::now();
+        while !worker.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!dir.exists());
+        assert_eq!(capture.state().pending_exports, 1);
+        capture.check_update_exports(false)?;
+        assert!(capture.check_update_exports(true).is_err());
+        capture.stop()?;
+        capture.check_update_exports(true)?;
+        assert!(matches!(capture.poll().as_slice(),
+            [CaptureEvent::Completed { path, kind }] if path == &published && kind == "clip"
+        ));
+        assert_eq!(fs::read(published)?, b"published");
+        Ok(())
+    }
+
+    #[test]
+    fn failed_export_keeps_pinned_data_for_recovery() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut capture = Capture::new(root.path().into(), root.path().into())?;
+        let dir = queue_export(&mut capture)?;
+        // Make playlist creation fail before launching a media process.
+        fs::create_dir(dir.join("inputs.m3u8"))?;
+        capture.stop()?;
+        assert!(matches!(capture.poll().as_slice(),
+            [CaptureEvent::Error(message)] if message.starts_with("Saving recording:")
+        ));
+        assert!(capture.jobs[0].failed);
+        assert!(capture.check_update_exports(false).is_err());
+        assert!(capture.check_update_exports(true).is_err());
+        assert_eq!(Job::load(dir.clone())?.intent.end, Some(1.));
+        assert_eq!(fs::read(dir.join(Segments::Transport.part(0)))?, b"segment");
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_error_follows_completion_and_leftovers_block_updates() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut capture = Capture::new(root.path().into(), root.path().into())?;
+        let dir = queue_export(&mut capture)?;
+        capture.exporter = Some((
+            dir,
+            thread::spawn(|| {
+                Ok((
+                    "saved.mp4".into(),
+                    "clip".into(),
+                    Err(std::io::Error::other("busy")),
+                ))
+            }),
+        ));
+        capture.check_update_exports(false)?;
+        capture.stop()?;
+        assert!(matches!(capture.poll().as_slice(),
+            [CaptureEvent::Completed { .. }, CaptureEvent::Error(message)]
+            if message == "Cleaning completed export: busy"
+        ));
+        assert!(capture.jobs.is_empty());
+        assert!(capture.check_update_exports(true).is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
     #[test]
     fn active_capture_keeps_its_monitor_when_display_index_changes() {
         let target = "display:4294967295";
