@@ -96,7 +96,7 @@ pub fn serve(
                     Ok(Err(e)) => Err(e.to_string()),
                     Err(_) => return,
                 };
-                let _ = timeout(Duration::from_secs(3), write(&mut peer, result)).await;
+                let _ = timeout(Duration::from_secs(3), frame::reply(&mut peer, &result)).await;
             });
         }
         // Release the endpoint before draining admitted replies, including
