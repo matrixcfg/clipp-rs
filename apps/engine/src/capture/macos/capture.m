@@ -278,6 +278,11 @@ void *clipp_capture_fixture(const char *json) {
         BOOL hdr = [screen.settings[@"hdr"] boolValue];
         OSType format = hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
                             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+#if defined(__arm64__)
+        // Exercise the same full-range 4:4:4 to video-range 4:2:0 transfer
+        // as a canonical HDR stream. Intel only tests software P010 input.
+        if (hdr) format = kCVPixelFormatType_444YpCbCr10BiPlanarFullRange;
+#endif
         size_t width = [screen.settings[@"width"] unsignedIntegerValue];
         size_t height = [screen.settings[@"height"] unsignedIntegerValue];
         NSDictionary *attributes = @{
@@ -288,12 +293,24 @@ void *clipp_capture_fixture(const char *json) {
         if (CVPixelBufferCreate(NULL, width, height, format,
             (__bridge CFDictionaryRef)attributes, &image)) return NULL;
         screen.latest = CFBridgingRelease(image);
+        if (hdr) {
+            CVBufferSetAttachment(image, kCVImageBufferColorPrimariesKey,
+                                  kCVImageBufferColorPrimaries_ITU_R_2020,
+                                  kCVAttachmentMode_ShouldPropagate);
+            CVBufferSetAttachment(image, kCVImageBufferTransferFunctionKey,
+                                  kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+                                  kCVAttachmentMode_ShouldPropagate);
+            CVBufferSetAttachment(image, kCVImageBufferYCbCrMatrixKey,
+                                  kCVImageBufferYCbCrMatrix_ITU_R_2020,
+                                  kCVAttachmentMode_ShouldPropagate);
+        }
         if (CVPixelBufferLockBaseAddress(image, 0)) return NULL;
         for (size_t plane = 0; plane < 2; ++plane) {
             uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(image, plane);
             size_t stride = CVPixelBufferGetBytesPerRowOfPlane(image, plane);
+            size_t samples = CVPixelBufferGetWidthOfPlane(image, plane) * (plane ? 2 : 1);
             for (size_t y = 0; y < CVPixelBufferGetHeightOfPlane(image, plane); ++y) {
-                for (size_t x = 0; x < width; ++x) {
+                for (size_t x = 0; x < samples; ++x) {
                     uint8_t value = plane ? 128 : (x < width / 2 ? 48 : 192);
                     if (hdr) ((uint16_t *)base)[x] = (uint16_t)value << 8;
                     else base[x] = value;

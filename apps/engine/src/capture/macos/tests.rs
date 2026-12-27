@@ -304,6 +304,15 @@ fn round_trip(format: VideoFormat, encoder: &str) -> Result<()> {
             row[30] < 100 && row[280] > 140,
             "Plane padding leaked into the image"
         );
+        if format.hdr() && cfg!(target_arch = "aarch64") {
+            // ffmpeg expands limited-range Y back to full-range gray.
+            ensure!(
+                row[30].abs_diff(48) < 9 && row[280].abs_diff(192) < 9,
+                "Unexpected HDR levels after range conversion: {}, {}",
+                row[30],
+                row[280]
+            );
+        }
     }
     eprintln!("{format:?} {encoder} recovered and decoded with three audio tracks");
     Ok(())
