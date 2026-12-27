@@ -23,9 +23,25 @@ fn lockfile(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-pub fn wait_for_exit() -> Result<()> {
+fn wait_for_recorder(pid: u32, deadline: Instant) -> Result<()> {
+    // The recorder can still own the library after its IPC socket closes.
+    // Check our actual parent so a reused PID cannot delay the handoff.
+    while std::os::unix::process::parent_id() == pid {
+        ensure!(
+            Instant::now() < deadline,
+            "Previous recorder is still closing"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+pub fn wait_for_exit(recorder: Option<u32>) -> Result<()> {
     let dir = clipp_protocol::runtime_dir()?;
     let deadline = Instant::now() + Duration::from_secs(30);
+    if let Some(pid) = recorder {
+        wait_for_recorder(pid, deadline)?;
+    }
     for name in [
         format!("engine-v{}.lock", clipp_protocol::VERSION),
         "dashboard.lock".into(),
@@ -43,6 +59,13 @@ pub fn wait_for_exit() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn updater_waits_only_for_its_own_recorder_parent() {
+    let parent = std::os::unix::process::parent_id();
+    assert!(wait_for_recorder(parent, Instant::now()).is_err());
+    wait_for_recorder(std::process::id(), Instant::now()).unwrap();
 }
 
 pub fn acquire_instance(marker: &Path, clip: Option<&str>) -> Result<Option<File>> {

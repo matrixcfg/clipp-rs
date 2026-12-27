@@ -293,8 +293,11 @@ def exercise(bin_dir, home):
         assert recorder.wait(timeout=30) == 0
         print("Replay advanced after the dashboard exited and the independent recorder drained")
 
-        app = sp.Popen([engine, "--background"], env=env)
-        wait(lambda: (runtime / "engine-v1.sock").is_socket(), "Library did not reopen")
+        # Also cover a replacement dashboard scheduled after its parent
+        # has already exited. The old PID must not delay the new recorder.
+        app = sp.Popen([dashboard, "--after-update", str(recorder.pid),
+                        "--software-rendering"], env=env)
+        assert wait(ready, "Library did not reopen")["pid"] != recorder.pid
         saved_ids = {session["id"], short["saved"], clips["clip"]["id"]}
         rows = command("list", trashed=False, offset=0, limit=8)
         created = {row["kind"]: row for row in rows if row["id"] not in saved_ids}
@@ -306,6 +309,7 @@ def exercise(bin_dir, home):
         assert 0 < mark < recorded["duration_ms"]
         command("quit")
         assert app.wait(timeout=20) == 0
+        wait(lambda: not (runtime / "engine-v1.sock").exists(), "Updated recorder still active")
         print("Packaged engine reopened the generated replay and bookmarked recording")
     finally:
         if (runtime / "engine-v1.sock").is_socket():

@@ -275,10 +275,11 @@ impl Prepared {
         self.replace(|app| {
             let bin = app.join("Contents/MacOS");
             check_application(&bin)?;
-            // The new dashboard waits for both old instance locks before
-            // connecting to a recorder or showing a window.
+            // The command server releases its lock before the recorder has
+            // finished closing the library. Wait for this process as well.
             Command::new(bin.join("clipp-dashboard"))
                 .arg("--after-update")
+                .arg(std::process::id().to_string())
                 .spawn()
                 .context("Reopen the updated dashboard")?;
             Ok(())

@@ -91,7 +91,13 @@ pub(crate) fn run() -> Result<()> {
     }
     #[cfg(unix)]
     if args.next_if(|arg| arg == "--after-update").is_some() {
-        frame::wait_for_exit()?;
+        // Existing launchers pass only the flag. A recorder that starts
+        // the replacement directly can also identify itself as the parent.
+        let recorder = args
+            .next_if(|arg| !arg.starts_with("--"))
+            .map(|pid| pid.parse())
+            .transpose()?;
+        frame::wait_for_exit(recorder)?;
     }
     let software = args.next_if(|arg| arg == "--software-rendering").is_some();
     let clip = match args.next().as_deref() {
