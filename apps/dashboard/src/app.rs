@@ -73,7 +73,13 @@ struct App {
 pub(crate) fn run() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
     #[cfg(target_os = "linux")]
-    if args.next_if(|arg| arg == "--after-update").is_some() {
+    if args
+        .next_if(|arg| arg == "--after-update-mounted")
+        .is_some()
+    {
+        clipp_protocol::installation::accept_update_handoff()?;
+        frame::wait_for_exit()?;
+    } else if args.next_if(|arg| arg == "--after-update").is_some() {
         frame::wait_for_exit()?;
     }
     let software = args.next_if(|arg| arg == "--software-rendering").is_some();

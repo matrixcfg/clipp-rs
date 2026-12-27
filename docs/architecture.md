@@ -246,10 +246,13 @@ in `latest-v2.json`, verifies its exact URL and platform-specific signature,
 and budgets the installation copy against the destination filesystem's free
 space before stopping capture. It verifies that copy again before installation.
 For a user-owned AppImage, the engine checks both file identities around an
-atomic exchange and launches the verified file. If launch fails, it exchanges
-the files back when both identities still match. If rollback fails, it skips
-backup cleanup and reports the recovery path. For Debian it opens the
-verified package in the system installer.
+atomic exchange. The runtime mounts a private hard link to the verified file
+with FUSE. The dashboard acknowledges startup over a private socket and waits
+for the engine to confirm the installed and backup identities before taking
+over. On failure the engine reaps the child and exchanges the files back if
+both names still match. If rollback fails, it keeps the backup and reports
+its path only when the file can be identified. For Debian the engine opens
+the verified package in the system installer.
 
 On Windows the NSIS wizard runs as the current user. Its native plugin validates the destination
 and calls Windows Installer directly with the embedded per-user package. The MSI owns the

@@ -60,6 +60,23 @@ pub fn installation_in_progress() -> bool {
     false
 }
 
+// Only the mounted update launch inherits this private socket on stdin.
+// If the old engine rejects the exchange or exits, do not start a dashboard.
+pub fn accept_update_handoff() -> Result<()> {
+    use std::{
+        io::{Read, Write},
+        os::{fd::AsFd, unix::net::UnixStream},
+        time::Duration,
+    };
+    let mut socket = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    socket.set_read_timeout(Some(Duration::from_secs(30)))?;
+    socket.write_all(b"R")?;
+    let mut reply = [0];
+    socket.read_exact(&mut reply)?;
+    ensure!(reply == *b"C", "AppImage update cancelled");
+    Ok(())
+}
+
 // Give each process its own AppImage mount. Closing the dashboard can
 // unmount its copy while the recorder and its tray are still running.
 pub fn engine_command() -> Result<std::process::Command> {
@@ -74,7 +91,10 @@ fn sibling(file: &str) -> Result<std::process::Command> {
     use std::process::Command;
     if let Ok(Package::AppImage(image)) = Package::running() {
         let mut command = Command::new(image);
-        command.env_remove("APPDIR").env_remove("APPIMAGE");
+        command
+            .env_remove("APPDIR")
+            .env_remove("APPIMAGE")
+            .env_remove("TARGET_APPIMAGE");
         if file == "clipp-engine" {
             command.arg("--engine");
         }

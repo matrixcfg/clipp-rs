@@ -1,6 +1,12 @@
 #!/bin/sh
 set -eu
 bin="$APPDIR/usr/lib/clipp-rs"
+if [ "$#" -eq 1 ] && [ "$1" = --after-update-mounted ]; then
+    # The updater mounts a private hard link. Use the installed name for
+    # subsequent launches only when it still refers to the same image.
+    [ "$APPIMAGE" -ef "$ARGV0" ] || exit 1
+    export APPIMAGE="$ARGV0"
+fi
 if [ "$#" -gt 0 ] && [ "$1" = --engine ]; then
     shift
     exec "$bin/clipp-engine" "$@"
