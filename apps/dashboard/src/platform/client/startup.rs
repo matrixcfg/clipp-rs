@@ -44,24 +44,48 @@ fn wait_for_recorder<T>(
     timeout: Duration,
     mut poll: impl FnMut() -> Result<Option<T>>,
 ) -> Result<T> {
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
     loop {
         if let Some(ready) = poll()? {
             return Ok(ready);
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let elapsed = started.elapsed();
+        let remaining = timeout.saturating_sub(elapsed);
         ensure!(!remaining.is_zero(), "The recorder did not become ready");
-        let delay = remaining.min(Duration::from_millis(150));
+        let delay = remaining.min(retry_delay(elapsed));
         if closing.recv_timeout(delay) != Err(RecvTimeoutError::Timeout) {
             anyhow::bail!("Dashboard closed during recorder startup");
         }
     }
 }
 
+fn retry_delay(elapsed: Duration) -> Duration {
+    // The first status gates window creation. Check more often for the first
+    // two 150 ms intervals, skipping any checks a slow request already passed.
+    for millis in [15, 30, 60, 90, 120, 150, 200, 250, 300] {
+        let at = Duration::from_millis(millis);
+        if elapsed < at {
+            return at - elapsed;
+        }
+    }
+    Duration::from_millis(150)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn early_retries_skip_missed_checks_and_settle_at_the_normal_interval() {
+        let ms = Duration::from_millis;
+        assert_eq!(retry_delay(Duration::ZERO), ms(15));
+        assert_eq!(retry_delay(ms(30)), ms(30));
+        assert_eq!(retry_delay(ms(135)), ms(15));
+        assert_eq!(retry_delay(ms(260)), ms(40));
+        assert_eq!(retry_delay(ms(300)), ms(150));
+        assert_eq!(retry_delay(ms(6_000)), ms(150));
+    }
 
     #[test]
     fn pending_launch_retries_status_until_ready() -> Result<()> {
