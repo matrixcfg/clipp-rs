@@ -32,13 +32,13 @@ fn pause(root: &Path, settings: &mut Settings) -> Result<()> {
 pub(super) fn pause_after_interruption(
     root: &Path,
     settings: &mut Settings,
-    _selection: Option<&crate::capture::Binding>,
+    selection: Option<&crate::capture::Binding>,
 ) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    let game_ended = _selection.is_some_and(crate::capture::Binding::game_ended);
-    #[cfg(not(target_os = "macos"))]
-    let game_ended = true;
-    interrupted(root, settings, game_ended)
+    interrupted(
+        root,
+        settings,
+        crate::capture::can_resume_auto_game(selection),
+    )
 }
 
 fn interrupted(root: &Path, settings: &mut Settings, game_ended: bool) -> Result<()> {

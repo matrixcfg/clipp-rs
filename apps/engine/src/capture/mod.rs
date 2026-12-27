@@ -3,6 +3,8 @@ pub(crate) mod games;
 mod linux;
 #[cfg(target_os = "linux")]
 use linux as platform;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::display;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -15,7 +17,8 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 pub(crate) use platform::{
-    Binding, GameFinder, Selector, WindowOffers, available_space, replay_policy, screenshot,
+    Binding, GameFinder, Selector, WindowOffers, available_space, can_resume_auto_game,
+    replay_policy, screenshot,
 };
 #[cfg(windows)]
 use windows as platform;
@@ -92,6 +95,8 @@ pub(crate) struct CaptureState {
 pub(crate) struct ReplayPolicy {
     pub pause_on_source_loss: bool,
     pub requires_grant: bool,
+    /// Persist new video and audio choices before resolving them, even when replay is idle.
+    pub retain_input_selection: bool,
 }
 
 pub struct Capture {

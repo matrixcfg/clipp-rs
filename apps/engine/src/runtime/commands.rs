@@ -38,7 +38,7 @@ impl Engine {
             if let Some(enabled) = crate::linux::autostart::enabled() {
                 capture["start_at_login"] = enabled.into();
             }
-            capture["remembered_display"] = crate::linux::display::remembered(&self.root).into();
+            capture["remembered_display"] = crate::capture::display::remembered(&self.root).into();
         }
         #[cfg(target_os = "macos")]
         if let Some(enabled) = tray::autostart::enabled() {
@@ -158,19 +158,16 @@ impl Engine {
         if let Some(window) = &self.selected_window {
             window.normalize(&mut next.target);
         }
-        let switching_source = next.target != self.settings.target
-            || next.desktop_audio != self.settings.desktop_audio
-            || next.microphone != self.settings.microphone;
-        let changing_target = cfg!(target_os = "macos") && next.target != self.settings.target;
-        let changing_audio = cfg!(target_os = "macos")
-            && super::capture_settings::audio_changed(
-                &self.settings,
-                &next,
-                self.selected_window
-                    .as_ref()
-                    .and_then(|w| w.executable.as_deref()),
-            );
-        if changing_target || changing_audio || (switching_source && self.settings.replay_enabled) {
+        let exe = self
+            .selected_window
+            .as_ref()
+            .and_then(|w| w.executable.as_deref());
+        if let Some(change) = super::capture_settings::source_switch(
+            &self.settings,
+            &next,
+            exe,
+            crate::capture::replay_policy().retain_input_selection,
+        ) {
             ensure!(
                 !self.capture.state().recording,
                 "Stop the current session before changing capture settings"
@@ -180,30 +177,21 @@ impl Engine {
             self.settings.replay_enabled = false;
             let stopped = self.capture.stop_input();
             self.collect();
-            if changing_audio {
-                if self.settings.game_presets != next.game_presets {
-                    self.capture.set_presets(&next.game_presets);
-                    self.game_finder = Default::default();
-                }
-                super::capture_settings::keep_audio_selection(&mut self.settings, &next);
+            if change.retain_audio && self.settings.game_presets != next.game_presets {
+                self.capture.set_presets(&next.game_presets);
+                self.game_finder = Default::default();
             }
-            if changing_target {
-                // Retire the display before resolving a window offer. Even a
-                // hotkey immediately after a rejected switch must fail closed.
-                self.settings.target = if next.target.starts_with("window:") {
-                    "window:0".into()
-                } else {
-                    next.target.clone()
-                };
+            if change.retire_target {
                 self.selected_window = None;
                 self.game_finder = Default::default();
             }
+            change.retain_selection(&mut self.settings, &next);
             store_settings(&self.root, &self.settings)
                 .context("Replay stopped, but could not save the change")?;
             stopped?;
             return self
                 .apply_capture_settings(next)
-                .context(if changing_audio {
+                .context(if change.retain_audio {
                     "Replay paused. Audio choices saved, but capture could not switch sources"
                 } else {
                     "Replay paused. Could not switch capture sources"
@@ -352,7 +340,7 @@ impl Engine {
             #[cfg(unix)]
             Command::Quit => unreachable!("Quit is handled by the engine loop"),
             #[cfg(target_os = "linux")]
-            Command::ForgetDisplay => crate::linux::display::forget(&self.root)?,
+            Command::ForgetDisplay => crate::capture::display::forget(&self.root)?,
             #[cfg(target_os = "linux")]
             Command::SetStartAtLogin { enabled } => crate::linux::autostart::set(enabled)?,
             #[cfg(target_os = "macos")]

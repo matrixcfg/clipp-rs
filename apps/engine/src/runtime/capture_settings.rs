@@ -1,14 +1,51 @@
 //! Compare effective settings after applying the selected game's preset.
 use clipp_protocol::{Preferences, Settings};
 
-// On macOS, a failed input change must not leave the previous system mix
-// or ungated microphone available to the next session shortcut. Keep other
-// settings transactional until the replacement stream has actually opened.
-pub(super) fn audio_changed(
+/// A switch that must stop replay before trying to open the next source.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct SourceSwitch {
+    pub retire_target: bool,
+    pub retain_audio: bool,
+}
+
+pub(super) fn source_switch(
     current: &Settings,
     next: &Settings,
     exe: Option<&std::path::Path>,
-) -> bool {
+    retain_input_selection: bool,
+) -> Option<SourceSwitch> {
+    let target_changed = current.target != next.target;
+    let device_changed =
+        current.desktop_audio != next.desktop_audio || current.microphone != next.microphone;
+    let retire_target = retain_input_selection && target_changed;
+    let retain_audio = retain_input_selection && audio_changed(current, next, exe);
+    (retire_target
+        || retain_audio
+        || (current.replay_enabled && (target_changed || device_changed)))
+        .then_some(SourceSwitch {
+            retire_target,
+            retain_audio,
+        })
+}
+
+impl SourceSwitch {
+    // Keep unrelated settings transactional. A rejected switch must never
+    // leave the previous display or ungated microphone armed for a shortcut.
+    pub fn retain_selection(&self, current: &mut Settings, next: &Settings) {
+        if self.retain_audio {
+            keep_audio_selection(current, next);
+        }
+        if self.retire_target {
+            current.target = if next.target.starts_with("window:") {
+                "window:0".into()
+            } else {
+                next.target.clone()
+            };
+        }
+    }
+}
+
+fn audio_changed(current: &Settings, next: &Settings, exe: Option<&std::path::Path>) -> bool {
     let defaults = Preferences::default();
     let a = current.preferences.as_ref().unwrap_or(&defaults);
     let b = next.preferences.as_ref().unwrap_or(&defaults);
@@ -37,7 +74,7 @@ pub(super) fn audio_changed(
         || (current.game_presets != next.game_presets && preset(current) != preset(next))
 }
 
-pub(super) fn keep_audio_selection(current: &mut Settings, next: &Settings) {
+fn keep_audio_selection(current: &mut Settings, next: &Settings) {
     current.desktop_audio.clone_from(&next.desktop_audio);
     current.microphone.clone_from(&next.microphone);
     current.game_presets.clone_from(&next.game_presets);
@@ -82,6 +119,46 @@ pub(super) fn same_stream(current: &Settings, next: &Settings) -> bool {
 mod tests {
     use super::*;
     use clipp_protocol::{Encoding, RecordingOptions, VideoFormat};
+
+    #[test]
+    fn a_rejected_window_offer_leaves_no_display_or_old_audio_to_reopen() {
+        let mut current = Settings {
+            target: "display:1".into(),
+            microphone: "prior".into(),
+            replay_enabled: false,
+            ..Default::default()
+        };
+        let next = Settings {
+            target: "window:123".into(),
+            microphone: "next".into(),
+            fps: 30,
+            ..current.clone()
+        };
+        let change = source_switch(&current, &next, None, true).unwrap();
+        change.retain_selection(&mut current, &next);
+        assert_eq!(current.target, "window:0");
+        assert_eq!(current.microphone, "next");
+        assert_ne!(current.fps, next.fps);
+    }
+
+    #[test]
+    fn transactional_switch_stops_only_armed_replay_and_keeps_saved_choices() {
+        let mut current = Settings {
+            replay_enabled: false,
+            ..Default::default()
+        };
+        let next = Settings {
+            target: "window:123".into(),
+            ..current.clone()
+        };
+        assert!(source_switch(&current, &next, None, false).is_none());
+        current.replay_enabled = true;
+        let mut saved = current.clone();
+        let change = source_switch(&current, &next, None, false).unwrap();
+        change.retain_selection(&mut saved, &next);
+        assert_eq!(saved, current);
+        assert!(source_switch(&current, &current, None, true).is_none());
+    }
 
     #[test]
     fn playback_shortcuts_and_notifications_leave_the_stream_alone() {
