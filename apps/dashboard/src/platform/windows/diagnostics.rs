@@ -39,7 +39,7 @@ fn label(buffer: &[u16]) -> String {
         .replace(char::is_control, " ")
 }
 
-pub(super) fn append_to(report: &mut String) {
+pub(crate) fn append_to(report: &mut String) {
     let version = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
     let build =
         machine_string(version, w!("CurrentBuildNumber")).unwrap_or_else(|| "unknown".into());

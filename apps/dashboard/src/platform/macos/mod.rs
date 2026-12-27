@@ -1,4 +1,5 @@
 mod appearance;
+pub(crate) mod diagnostics;
 pub(crate) mod microphone;
 pub(crate) mod player;
 
@@ -7,11 +8,11 @@ pub(crate) use appearance::configure;
 use clipp_protocol::VideoFormat;
 use std::{
     ffi::{CString, OsStr, c_char},
-    fmt::Write,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
+pub(crate) const REQUIRE_WINDOW_SELECTION: bool = true;
 pub(crate) const ENCODERS: [&str; 3] = ["auto", "videotoolbox", "software"];
 #[cfg(target_arch = "aarch64")]
 pub(crate) const FORMATS: [VideoFormat; 5] = [
@@ -29,7 +30,6 @@ unsafe extern "C" {
     fn clipp_clipboard_sequence() -> u32;
     fn clipp_reduced_motion() -> bool;
     fn clipp_bundle_executable(path: *const c_char, buffer: *mut u8, capacity: usize) -> usize;
-    fn clipp_macos_version(version: *mut i32);
 }
 
 pub(crate) fn clipboard_sequence() -> u32 {
@@ -38,14 +38,6 @@ pub(crate) fn clipboard_sequence() -> u32 {
 
 pub(crate) fn reduced_motion() -> bool {
     unsafe { clipp_reduced_motion() }
-}
-
-pub(crate) fn append_to(report: &mut String) {
-    let mut version = [0; 3];
-    unsafe { clipp_macos_version(version.as_mut_ptr()) };
-    let [major, minor, patch] = version;
-    let arch = std::env::consts::ARCH;
-    let _ = writeln!(report, "macOS {major}.{minor}.{patch} · {arch}");
 }
 
 // The native picker treats .app packages as a single file. Match the same

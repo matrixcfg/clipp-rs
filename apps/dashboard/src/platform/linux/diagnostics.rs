@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-pub(super) fn append_to(report: &mut String) {
+pub(crate) fn append_to(report: &mut String) {
     // Whitelist facts only. Never print environment values or device paths.
     let session = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         "Wayland"

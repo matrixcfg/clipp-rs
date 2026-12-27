@@ -2,28 +2,34 @@ pub(crate) mod client;
 pub(crate) mod clipboard;
 pub(crate) mod filmstrip;
 
-#[cfg(unix)]
-mod unix;
-#[cfg(unix)]
-pub(crate) use unix::{dialogs, frame, preview};
-
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{ENCODERS, FORMATS, configure, microphone, player};
+use linux as native;
 #[cfg(target_os = "macos")]
-pub(crate) mod macos;
-#[cfg(target_os = "macos")]
-pub(crate) use macos::{ENCODERS, FORMATS, configure, microphone, player};
+use macos as native;
+#[cfg(windows)]
+use windows as native;
+
+pub(crate) use native::{
+    ENCODERS, FORMATS, REQUIRE_WINDOW_SELECTION, configure, diagnostics, microphone, player,
+    reduced_motion,
+};
+#[cfg(unix)]
+pub(crate) use unix::{dialogs, frame, preview};
+#[cfg(windows)]
+pub(crate) use windows::{ComApartment, dialogs, frame, preview};
+
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/appearance.rs"]
 mod macos_appearance;
-#[cfg(windows)]
-mod windows;
-#[cfg(windows)]
-pub(crate) use windows::{
-    ComApartment, ENCODERS, FORMATS, configure, dialogs, frame, microphone, player, preview,
-};
 
 #[derive(Clone, Copy)]
 pub(crate) struct PreviewPosition {
