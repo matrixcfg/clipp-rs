@@ -45,30 +45,35 @@ fn wait_for_recorder<T>(
     mut poll: impl FnMut() -> Result<Option<T>>,
 ) -> Result<T> {
     let started = Instant::now();
+    let mut regular = Duration::ZERO;
     loop {
+        let before = started.elapsed();
         if let Some(ready) = poll()? {
             return Ok(ready);
         }
         let elapsed = started.elapsed();
         let remaining = timeout.saturating_sub(elapsed);
         ensure!(!remaining.is_zero(), "The recorder did not become ready");
-        let delay = remaining.min(retry_delay(elapsed));
+        let delay = remaining.min(retry_delay(before, elapsed, &mut regular));
         if closing.recv_timeout(delay) != Err(RecvTimeoutError::Timeout) {
             anyhow::bail!("Dashboard closed during recorder startup");
         }
     }
 }
 
-fn retry_delay(elapsed: Duration) -> Duration {
-    // The first status gates window creation. Check more often for the first
-    // two 150 ms intervals, skipping any checks a slow request already passed.
-    for millis in [15, 30, 60, 90, 120, 150, 200, 250, 300] {
+fn retry_delay(before: Duration, elapsed: Duration, regular: &mut Duration) -> Duration {
+    // Keep the normal 150 ms retries anchored to the end of each regular poll.
+    // Extra checks must not shift a later poll past the renderer deadline.
+    if before >= *regular {
+        *regular = elapsed + Duration::from_millis(150);
+    }
+    for millis in [15, 30, 60, 90, 120, 200, 250] {
         let at = Duration::from_millis(millis);
-        if elapsed < at {
+        if elapsed < at && at < *regular {
             return at - elapsed;
         }
     }
-    Duration::from_millis(150)
+    regular.saturating_sub(elapsed)
 }
 
 #[cfg(test)]
@@ -79,12 +84,32 @@ mod tests {
     #[test]
     fn early_retries_skip_missed_checks_and_settle_at_the_normal_interval() {
         let ms = Duration::from_millis;
-        assert_eq!(retry_delay(Duration::ZERO), ms(15));
-        assert_eq!(retry_delay(ms(30)), ms(30));
-        assert_eq!(retry_delay(ms(135)), ms(15));
-        assert_eq!(retry_delay(ms(260)), ms(40));
-        assert_eq!(retry_delay(ms(300)), ms(150));
-        assert_eq!(retry_delay(ms(6_000)), ms(150));
+        let mut regular = Duration::ZERO;
+        let mut delay = |start, end| retry_delay(ms(start), ms(end), &mut regular);
+        assert_eq!(delay(0, 0), ms(15));
+        assert_eq!(delay(15, 30), ms(30));
+        assert_eq!(delay(60, 135), ms(15));
+        assert_eq!(delay(150, 150), ms(50));
+        assert_eq!(delay(200, 201), ms(49));
+        // A slow extra request ran through the 300 ms poll. Retry immediately.
+        assert_eq!(delay(250, 305), ms(0));
+        assert_eq!(delay(305, 306), ms(150));
+        assert_eq!(delay(6_000, 6_001), ms(150));
+    }
+
+    #[test]
+    fn extra_checks_preserve_the_last_poll_before_renderer_selection() {
+        // A 10 ms launch and 1 ms per request put the last regular poll at
+        // 1,973 ms. Restarting the cadence at 300 ms can miss that reply.
+        let ms = Duration::from_millis;
+        let mut regular = Duration::ZERO;
+        let mut elapsed = Duration::ZERO;
+        while ms(10) + elapsed < ms(1962) {
+            let before = elapsed;
+            elapsed += ms(1);
+            elapsed += retry_delay(before, elapsed, &mut regular);
+        }
+        assert_eq!(ms(10) + elapsed + ms(1), ms(1974));
     }
 
     #[test]
