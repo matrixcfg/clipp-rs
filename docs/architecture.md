@@ -16,18 +16,33 @@ The workspace builds the same two executables on Windows, Linux and macOS. Rust
 selects native modules at compile time. Keep decisions about when to record,
 which segments to retain and how to recover a save in the shared controller.
 
+Organize native code by the feature that uses it. A small backend can live in
+`windows.rs`, `linux.rs` or `macos.rs`. When it owns several modules, use a
+directory with a `mod.rs` entry point. The feature exposes the selected
+implementation to its callers. Keep code common to Linux and macOS in
+`unix.rs` or `unix/` when both systems use the same mechanism.
+
 | Boundary | Shared code | Windows | Linux | macOS |
 | --- | --- | --- | --- | --- |
 | [Capture](../apps/engine/src/capture/mod.rs) | Source selection, run lifecycle, game timeline, spool and export | [Windows Graphics Capture and DXGI](../apps/engine/src/capture/windows/mod.rs) | [ScreenCast, PipeWire and X11](../apps/engine/src/capture/linux/mod.rs) | [ScreenCaptureKit and VideoToolbox](../apps/engine/src/capture/macos/mod.rs) |
 | [Tray](../apps/engine/src/tray.rs) | Shortcut validation and recorder events | [Win32](../apps/engine/src/tray/windows/mod.rs) | [StatusNotifierItem, portal and X11](../apps/engine/src/tray/linux/mod.rs) | [AppKit, Carbon and ServiceManagement](../apps/engine/src/tray/macos/mod.rs) |
+| [Library files](../apps/engine/src/storage/files.rs) | Names, test scopes and staged copies | [Windows file handles and moves](../apps/engine/src/storage/files/windows.rs) | [XDG data and Unix files](../apps/engine/src/storage/files/unix.rs) | [Application Support and Unix files](../apps/engine/src/storage/files/unix.rs) |
 | [Dashboard](../apps/dashboard/src/platform/mod.rs) | Slint views, commands, editing and playback state | [Win32 and Media Foundation](../apps/dashboard/src/platform/windows/mod.rs) | [winit, desktop dialogs and GStreamer](../apps/dashboard/src/platform/linux/mod.rs) | [AppKit and AVFoundation](../apps/dashboard/src/platform/macos/mod.rs) |
-| [Transport](../crates/protocol/src/pipe.rs) | Framing, connection limits and deadlines | [Named pipes](../crates/protocol/src/pipe/windows.rs) | [Unix sockets](../crates/protocol/src/pipe/unix.rs) | Same Unix transport with local peer credentials |
+| [Transport](../crates/protocol/src/pipe.rs) | Framing, connection limits and deadlines | [Named pipes](../crates/protocol/src/pipe/windows/mod.rs) | [Unix sockets](../crates/protocol/src/pipe/unix.rs) | Same Unix transport with local peer credentials |
 | [Updates](../apps/engine/src/updates/mod.rs) | Release eligibility, downloads, verification and drain | [Setup helper](../apps/engine/src/updates/windows/helper.rs) | [AppImage replacement and Debian handoff](../apps/engine/src/updates/linux/helper.rs) | [Verified disk image and bundle exchange](../apps/engine/src/updates/macos/helper.rs) |
 
 Linux and macOS share the [Unix encoder process](../apps/engine/src/capture/unix/process.rs),
 including pipe ownership, progress, timeouts and shutdown. Each backend
-chooses the video input format and produces its own audio samples. The
-dashboard publishes platform capabilities and labels to the Slint models.
+chooses the video input format and how to drain its audio samples. Windows
+and macOS share [game audio tracking](../apps/engine/src/capture/game_audio.rs)
+when the encoder needs to follow a changing game process.
+
+Platform-specific commands and settings are conditional parts of the
+[protocol](../crates/protocol/src/model.rs). The dashboard exposes supported
+choices to Slint. The recorder [applies source changes](../apps/engine/src/runtime/capture_settings.rs)
+using the backend's replay policy. For example, on macOS a new window
+selection retires the previous display before attempting to open the window.
+If the switch fails, the saved target remains unarmed.
 
 ## Process lifetime
 
@@ -179,7 +194,7 @@ can identify a bundle or its executable. A preset or custom registration
 can name an otherwise unknown application. Automatic detection waits for a
 game window and can resume waiting after a game exits.
 
-On Windows, [Epic recognition](../apps/engine/src/capture/games/epic.rs)
+On Windows, [Epic recognition](../apps/engine/src/capture/games/windows/epic.rs)
 checks for an `.egstore` directory and matches a complete Windows installation
 in `%LOCALAPPDATA%/com.epicgames.eglv2/installations.jsonl` to a game in
 `cache/prod/catalog-cache.json` by item ID and namespace. Older launchers
