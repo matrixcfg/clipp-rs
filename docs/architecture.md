@@ -243,9 +243,13 @@ On Linux the dashboard and recorder launch independent instances of the
 same AppImage so either process can exit first. A Debian installation keeps
 both binaries in `/usr/lib/clipp-rs`. The engine selects the running package
 in `latest-v2.json`, verifies its exact URL and platform-specific signature,
-and checks the staged copy again before installation. It replaces a user-owned
-AppImage by atomic rename and restores the previous file if spawning fails.
-For Debian it opens the verified package in the system installer.
+and budgets the installation copy against the destination filesystem's free
+space before stopping capture. It verifies that copy again before installation.
+For a user-owned AppImage, the engine checks both file identities around an
+atomic exchange and launches the verified file. If launch fails, it exchanges
+the files back when both identities still match. If rollback fails, it skips
+backup cleanup and reports the recovery path. For Debian it opens the
+verified package in the system installer.
 
 On Windows the NSIS wizard runs as the current user. Its native plugin validates the destination
 and calls Windows Installer directly with the embedded per-user package. The MSI owns the
