@@ -43,6 +43,8 @@ pub(in crate::capture) struct Input {
     context: NonNull<c_void>,
     writer: Mutex<()>,
     pub(super) clock: super::audio::Clock,
+    #[cfg(test)]
+    pub(super) fixture_audio: Option<Box<super::audio::FixtureAudio>>,
     compressed: AtomicBool,
 }
 
@@ -87,6 +89,8 @@ impl Input {
             context: NonNull::new(context).with_context(|| detail(error))?,
             writer: Mutex::new(()),
             clock: Default::default(),
+            #[cfg(test)]
+            fixture_audio: None,
             compressed: AtomicBool::new(false),
         })
     }

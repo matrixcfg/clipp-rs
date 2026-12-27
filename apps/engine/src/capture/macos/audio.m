@@ -1,5 +1,6 @@
 #import "capture.h"
 #import <AppKit/AppKit.h>
+#include <math.h>
 
 extern bool clipp_record_talk_pressed(uint16_t key);
 
@@ -598,13 +599,18 @@ bool clipp_talk_fixture(void) {
 }
 
 // Use a real CoreMedia packet and converter, without touching any device.
-bool clipp_pcm_fixture(float *output, bool allowed, bool late, bool resample) {
+bool clipp_pcm_fixture(float *output, bool allowed, bool late, bool resample, unsigned cycles) {
     @autoreleasepool {
         enum { Frames = 480 };
         float samples[Frames * 2];
         for (size_t i = 0; i < Frames; ++i) {
-            samples[2 * i] = 0.5;
-            samples[2 * i + 1] = -0.25;
+            if (cycles) {
+                float tone = 0.5 * sin(2 * M_PI * cycles * i / Frames);
+                samples[2 * i] = samples[2 * i + 1] = tone;
+            } else {
+                samples[2 * i] = 0.5;
+                samples[2 * i + 1] = -0.25;
+            }
         }
         AudioStreamBasicDescription asbd = {
             .mSampleRate = resample ? 44100 : Rate, .mFormatID = kAudioFormatLinearPCM,

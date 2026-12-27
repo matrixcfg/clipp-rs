@@ -42,6 +42,9 @@ const RATE: i64 = 48_000;
 const FRAMES: usize = 480;
 const JITTER: i64 = RATE / 20;
 
+#[cfg(test)]
+pub(super) type FixtureAudio = [[f32; FRAMES * 2]; 2];
+
 #[derive(Default)]
 pub(super) struct Clock {
     epoch: AtomicI64,
@@ -242,6 +245,12 @@ pub(super) fn configure(
                         count,
                     )
                 };
+                // A fixture has no SCStream. Loop its two converted 10 ms
+                // packets through the same clock, sockets and FFmpeg graph.
+                #[cfg(test)]
+                if let Some(packets) = &input.fixture_audio {
+                    stereo = packets[usize::from(name == "mic")];
+                }
                 // SAFETY: both macOS targets are little-endian. All bytes of
                 // the initialized f32 samples are valid for the duration of write_all.
                 let bytes = unsafe {

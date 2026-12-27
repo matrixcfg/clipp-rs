@@ -8,6 +8,7 @@ use serde_json::Value;
 use std::{
     fs,
     os::fd::AsRawFd,
+    path::Path,
     process::Command,
     sync::{Arc, Mutex},
     thread,
@@ -15,7 +16,13 @@ use std::{
 };
 
 unsafe extern "C" {
-    fn clipp_pcm_fixture(output: *mut f32, allowed: bool, late: bool, resample: bool) -> bool;
+    fn clipp_pcm_fixture(
+        output: *mut f32,
+        allowed: bool,
+        late: bool,
+        resample: bool,
+        cycles: u32,
+    ) -> bool;
     fn clipp_talk_fixture() -> bool;
     fn clipp_audio_start_fixture() -> bool;
     fn clipp_png_fixture(fd: i32) -> bool;
@@ -46,14 +53,16 @@ fn push_to_talk_rejects_bursts_before_each_press_and_untrusted_times() {
     assert!(unsafe { clipp_talk_fixture() });
 }
 
+fn packet(allowed: bool, late: bool, resample: bool, cycles: u32) -> [f32; 480 * 2] {
+    let mut output = [0f32; 480 * 2];
+    // SAFETY: the fixture writes exactly 480 stereo samples.
+    assert!(unsafe { clipp_pcm_fixture(output.as_mut_ptr(), allowed, late, resample, cycles) });
+    output
+}
+
 #[test]
 fn microphone_gate_levels_and_expired_audio_slots() {
-    let mix = |allowed, late, resample| {
-        let mut output = [0f32; 480 * 2];
-        // SAFETY: the fixture writes exactly 480 stereo samples.
-        assert!(unsafe { clipp_pcm_fixture(output.as_mut_ptr(), allowed, late, resample) });
-        output
-    };
+    let mix = |allowed, late, resample| packet(allowed, late, resample, 0);
     assert!(
         mix(true, false, false)
             .chunks_exact(2)
@@ -83,6 +92,80 @@ fn image_io_writes_png_to_the_owned_file_descriptor() -> Result<()> {
     let image = reader.next_frame(&mut pixels)?;
     assert_eq!((image.width, image.height), (2, 1));
     assert_eq!(pixels, [255, 0, 0, 255, 0, 0, 255, 255]);
+    Ok(())
+}
+
+// A segment cut can shift the AAC phase. Measure both quadratures to
+// distinguish the two sources without depending on the cut position.
+fn amplitude(pcm: &[u8], hz: f64) -> f64 {
+    let (mut sine, mut cosine) = (0., 0.);
+    for (i, chunk) in pcm.chunks_exact(4).enumerate() {
+        let sample = f64::from(f32::from_le_bytes(chunk.try_into().unwrap()));
+        let (s, c) = (std::f64::consts::TAU * hz * i as f64 / 48_000.).sin_cos();
+        sine += sample * s;
+        cosine += sample * c;
+    }
+    2. * sine.hypot(cosine) / (pcm.len() / 4) as f64
+}
+
+fn check_audio(tools: &Path, path: &Path, tracks: &[Value]) -> Result<()> {
+    let time = |track: &Value, key: &str| -> Result<f64> {
+        Ok(track[key]
+            .as_str()
+            .context("Missing stream time")?
+            .parse()?)
+    };
+    let video = time(&tracks[0], "duration")?;
+    let start = time(&tracks[0], "start_time")?;
+    ensure!(
+        (video - 1.).abs() < 0.09,
+        "Unexpected video duration {video}"
+    );
+    for (index, track) in tracks[1..].iter().enumerate() {
+        assert_eq!(track["codec_name"], "aac");
+        assert_eq!(track["sample_rate"], "48000");
+        let duration = time(track, "duration")?;
+        let delay = time(track, "start_time")? - start;
+        ensure!(
+            delay.abs() < 0.05 && (duration - video).abs() < 0.05,
+            "Audio {index} starts {delay}s from video and lasts {duration}s vs {video}s"
+        );
+        let decoded = Command::new(tools.join("ffmpeg"))
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(path)
+            .args([
+                "-map",
+                &format!("0:a:{index}"),
+                "-ac",
+                "1",
+                "-f",
+                "f32le",
+                "pipe:1",
+            ])
+            .output()?;
+        ensure!(
+            decoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let pcm = &decoded.stdout;
+        let seconds = pcm.len() as f64 / (4. * 48_000.);
+        ensure!(
+            (seconds - video).abs() < 0.05,
+            "Audio {index} decoded {seconds}s vs {video}s"
+        );
+        let system = amplitude(pcm, 500.);
+        let mic = amplitude(pcm, 1300.);
+        let valid = match index {
+            0 => system > 0.1 && mic > 0.1,
+            1 => system > 0.1 && mic < 0.01,
+            _ => mic > 0.1 && system < 0.01,
+        };
+        ensure!(
+            valid,
+            "Audio {index} has system amplitude {system} and microphone amplitude {mic}"
+        );
+    }
     Ok(())
 }
 
@@ -116,8 +199,15 @@ fn round_trip(format: VideoFormat, encoder: &str) -> Result<()> {
         }),
         ..Default::default()
     };
+    let mut video = Input::fixture(&settings)?;
+    // Five and thirteen complete cycles per packet produce continuous
+    // 500 Hz system and 1300 Hz microphone tones without a device.
+    video.fixture_audio = Some(Box::new([
+        packet(true, false, false, 5),
+        packet(true, false, false, 13),
+    ]));
     let prepared = Prepared {
-        video: Arc::new(Input::fixture(&settings)?),
+        video: Arc::new(video),
     };
     if encoder == "videotoolbox"
         && let Err(error) = prepared.video.encode(true)
@@ -187,10 +277,7 @@ fn round_trip(format: VideoFormat, encoder: &str) -> Result<()> {
         assert_eq!(tracks[0]["color_primaries"], "bt709");
         assert_eq!(tracks[0]["color_space"], "bt709");
     }
-    for track in &tracks[1..] {
-        assert_eq!(track["codec_name"], "aac");
-        assert_eq!(track["sample_rate"], "48000");
-    }
+    check_audio(&tools, &path, tracks)?;
     let decoded = Command::new(tools.join("ffmpeg"))
         .args(["-v", "error", "-xerror", "-i"])
         .arg(&path)
