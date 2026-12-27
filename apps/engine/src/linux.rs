@@ -1,5 +1,4 @@
 //! Desktop services share one D-Bus event loop for the lifetime of the engine.
-pub mod autostart;
 mod desktop;
 
 pub(crate) use desktop::Desktop;

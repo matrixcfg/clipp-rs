@@ -35,12 +35,9 @@ impl Engine {
             .into();
         #[cfg(target_os = "linux")]
         {
-            if let Some(enabled) = crate::linux::autostart::enabled() {
-                capture["start_at_login"] = enabled.into();
-            }
             capture["remembered_display"] = crate::capture::display::remembered(&self.root).into();
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         if let Some(enabled) = tray::autostart::enabled() {
             capture["start_at_login"] = enabled.into();
         }
@@ -258,10 +255,7 @@ impl Engine {
             Ok(())
         })();
         if let Err(e) = apply {
-            #[cfg(target_os = "macos")]
-            let _ = self.tray.bind_initial(&self.settings);
-            #[cfg(not(target_os = "macos"))]
-            let _ = self.tray.bind(&self.settings);
+            let _ = self.tray.bind_saved(&self.settings);
             if !restart {
                 return Err(e);
             }
@@ -341,9 +335,7 @@ impl Engine {
             Command::Quit => unreachable!("Quit is handled by the engine loop"),
             #[cfg(target_os = "linux")]
             Command::ForgetDisplay => crate::capture::display::forget(&self.root)?,
-            #[cfg(target_os = "linux")]
-            Command::SetStartAtLogin { enabled } => crate::linux::autostart::set(enabled)?,
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             Command::SetStartAtLogin { enabled } => tray::autostart::set(enabled)?,
             #[cfg(target_os = "macos")]
             Command::RequestCaptureAccess => crate::capture::Selector::request_access()?,
