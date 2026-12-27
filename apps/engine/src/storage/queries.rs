@@ -111,28 +111,43 @@ impl Library {
         if query.len() > 256 || !(1..=64).contains(&limit) {
             return Err("Invalid games query".into());
         }
-        let filter = "ready=1 AND trashed=0 AND kind!='screenshot' AND game IS NOT NULL AND game!='' AND instr(lower(game), lower(?1))>0";
-        let tx = checked(self.db.unchecked_transaction())?;
-        let total = checked(tx.query_row(
-            &format!("SELECT COUNT(DISTINCT game) FROM clips WHERE {filter}"),
-            [query],
-            |r| get_u64(r, 0),
+        // Group once in a single snapshot. The left join keeps the total for empty pages.
+        // Pin thumbnail lookups to clips_game to avoid scanning clips_listing for each game.
+        let mut stmt = checked(self.db.prepare_cached(
+            "WITH counts AS MATERIALIZED (
+                 SELECT game, COUNT(*) AS videos FROM clips
+                 WHERE ready=1 AND trashed=0 AND game IS NOT NULL AND game!=''
+                   AND (?1='' OR instr(lower(game), lower(?1))>0) AND kind!='screenshot'
+                 GROUP BY game
+             ), page AS (
+                 SELECT game, videos FROM counts
+                 ORDER BY game COLLATE NOCASE, game LIMIT ?2 OFFSET ?3
+             )
+             SELECT total, page.game, page.videos,
+                    (SELECT id FROM clips INDEXED BY clips_game
+                     WHERE ready=1 AND trashed=0 AND game=page.game AND kind!='screenshot'
+                     ORDER BY created_ms DESC, id DESC LIMIT 1)
+             FROM (SELECT COUNT(*) AS total FROM counts)
+             LEFT JOIN page ON TRUE
+             ORDER BY page.game COLLATE NOCASE, page.game",
         ))?;
-        let mut stmt = checked(tx.prepare(&format!("SELECT game, COUNT(*), (SELECT id FROM clips c WHERE c.game=clips.game AND c.ready=1 AND c.trashed=0 AND c.kind!='screenshot' ORDER BY c.created_ms DESC, c.id DESC LIMIT 1) FROM clips WHERE {filter} GROUP BY game ORDER BY game COLLATE NOCASE,game LIMIT ?2 OFFSET ?3")))?;
-        let rows = checked(stmt.query_map(params![query, limit, offset], |r| {
-            let name: String = r.get(0)?;
+        let mut rows = checked(stmt.query(params![query, limit, offset]))?;
+        let mut games = Vec::new();
+        let mut total = 0;
+        while let Some(row) = checked(rows.next())? {
+            total = checked(get_u64(row, 0))?;
+            let Some(name) = checked(row.get::<_, Option<String>>(1))? else {
+                break;
+            };
             let icon = crate::capture::games::icon_path(&self.root, &name);
-            let thumbnail = self.thumbnail_path(&r.get::<_, String>(2)?);
-            Ok(clipp_protocol::GameSummary {
+            let thumbnail = self.thumbnail_path(&checked(row.get::<_, String>(3))?);
+            games.push(clipp_protocol::GameSummary {
                 name,
-                count: get_u64(r, 1)?,
+                count: checked(get_u64(row, 2))?,
                 icon: icon.is_file().then_some(icon),
                 thumbnail: thumbnail.is_file().then_some(thumbnail),
-            })
-        }))?;
-        let games = checked(rows.collect())?;
-        drop(stmt);
-        checked(tx.commit())?;
+            });
+        }
         Ok((total, games))
     }
 

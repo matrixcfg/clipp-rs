@@ -95,6 +95,58 @@ fn game_filter_counts_before_paging_and_preserves_older_libraries() {
 }
 
 #[test]
+fn games_page_counts_visible_videos_and_uses_the_latest_thumbnail() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+    for (id, kind, created, ready, trashed, game) in [
+        ("Session-z", "session", 1, 1, 0, Some("Arena")),
+        ("Session-b", "session", 2, 1, 0, Some("Arena")),
+        ("Clip-a", "clip", 2, 1, 0, Some("Arena")),
+        ("Screenshot-c", "screenshot", 3, 1, 0, Some("Arena")),
+        ("Clip-d", "clip", 4, 1, 1, Some("Arena")),
+        ("Clip-e", "clip", 5, 0, 0, Some("Arena")),
+        ("Import-f", "import", 6, 1, 0, Some("arena")),
+        ("Clip-g", "clip", 7, 1, 0, Some("Zone 100%")),
+        ("Clip-h", "clip", 8, 1, 2, Some("Deleted")),
+        ("Screenshot-i", "screenshot", 9, 1, 0, Some("Photo")),
+        ("Clip-j", "clip", 10, 1, 0, Some("")),
+        ("Clip-k", "clip", 11, 1, 0, None),
+        ("Clip-l", "clip", 12, 0, 0, Some("Pending")),
+    ] {
+        lib.db
+            .execute(
+                "INSERT INTO clips (id,title,filename,kind,duration_ms,created_ms,bytes,ready,trashed,game)
+                 VALUES (?1,'Test',?1||'.mp4',?2,10,?3,1,?4,?5,?6)",
+                rusqlite::params![id, kind, created, ready, trashed, game],
+            )
+            .unwrap();
+    }
+    let thumbnail = lib.thumbnail_path("Session-b");
+    fs::write(&thumbnail, b"jpg").unwrap();
+    let catalog = Library::open_catalog(dir.path().into()).unwrap();
+    let (total, games) = catalog.games("", 0, 2).unwrap();
+    assert_eq!(total, 3);
+    assert_eq!(games.len(), 2);
+    assert_eq!(games[0].name, "Arena");
+    assert_eq!(games[0].count, 3);
+    assert_eq!(games[0].thumbnail, Some(thumbnail));
+    assert_eq!(games[1].name, "arena");
+    assert_eq!(games[1].count, 1);
+    assert!(games[1].thumbnail.is_none());
+
+    let (total, page) = catalog.games("rEN", 1, 1).unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(page, games[1..]);
+    assert_eq!(catalog.games("rEN", 2, 1).unwrap(), (2, Vec::new()));
+    assert_eq!(catalog.games("missing", 0, 1).unwrap(), (0, Vec::new()));
+    let (total, page) = catalog.games("%", 0, 1).unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(page[0].name, "Zone 100%");
+    lib.trash("Clip-g").unwrap();
+    assert_eq!(catalog.games("%", 0, 1).unwrap(), (0, Vec::new()));
+}
+
+#[test]
 fn pending_import_and_trash_survive_restart() {
     let root = std::env::temp_dir().join(format!("clipp-library-{}", unique_suffix()));
     let open = || Library::open(root.clone(), PathBuf::new(), PathBuf::new()).unwrap();
