@@ -56,6 +56,7 @@ struct Manifest {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct Artifact {
     url: String,
     signature: String,
