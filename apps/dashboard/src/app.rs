@@ -82,11 +82,7 @@ pub(crate) fn run() -> Result<()> {
     #[cfg(target_os = "macos")]
     if args.next_if(|arg| arg == "--login").is_some() {
         ensure!(args.next().is_none(), "Unexpected login arguments");
-        if clipp_protocol::scope()? == "app" && !clipp_protocol::installation_in_progress() {
-            clipp_protocol::installed_directory()?;
-            let _recorder = client::start_recorder()?;
-        }
-        return Ok(());
+        return crate::platform::start_at_login();
     }
     #[cfg(unix)]
     if args.next_if(|arg| arg == "--after-update").is_some() {

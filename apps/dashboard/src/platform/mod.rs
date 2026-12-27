@@ -29,6 +29,8 @@ pub(crate) use windows::{ComApartment, dialogs, frame, installation, preview};
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::uses_package_installer;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::start_at_login;
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn uses_package_installer(_: &clipp_protocol::UpdateStatus) -> bool {
     false

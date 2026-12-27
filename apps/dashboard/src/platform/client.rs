@@ -1,6 +1,6 @@
 mod startup;
 #[cfg(target_os = "macos")]
-pub(crate) use startup::start_recorder;
+pub(super) use startup::start_recorder;
 
 use crate::{AppPage, Dashboard, Shortcuts};
 use anyhow::{Context, Result};

@@ -32,6 +32,14 @@ unsafe extern "C" {
     fn clipp_bundle_executable(path: *const c_char, buffer: *mut u8, capacity: usize) -> usize;
 }
 
+pub(crate) fn start_at_login() -> Result<()> {
+    if clipp_protocol::scope()? == "app" && !clipp_protocol::installation_in_progress() {
+        clipp_protocol::installed_directory()?;
+        let _recorder = super::client::start_recorder()?;
+    }
+    Ok(())
+}
+
 pub(crate) fn reduced_motion() -> bool {
     unsafe { clipp_reduced_motion() }
 }
