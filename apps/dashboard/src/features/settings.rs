@@ -279,7 +279,7 @@ pub(crate) fn update_sources(
     ui.set_capture_source(capture_source(&settings.target, &current.targets).into());
     populate_sources(ui, current, &target, &desktop, &mic);
     if let Some(mode) = pending_mode {
-        source_mode(ui, current, mode, None);
+        source_mode(ui, current, mode);
     }
     active_sources(ui, settings, current);
 }
@@ -441,7 +441,7 @@ pub(crate) fn confirmed_target(ui: &Dashboard, sources: &Sources, target: &str) 
             })
 }
 
-pub(crate) fn source_mode(ui: &Dashboard, sources: &Sources, selected: i32, current: Option<i32>) {
+pub(crate) fn source_mode(ui: &Dashboard, sources: &Sources, selected: i32) {
     let store = ui.global::<Store>();
     let (indices, labels): (Vec<i32>, Vec<SharedString>) = sources
         .targets
@@ -455,8 +455,17 @@ pub(crate) fn source_mode(ui: &Dashboard, sources: &Sources, selected: i32, curr
             )
         })
         .unzip();
-    let index = current
-        .and_then(|v| indices.iter().position(|&i| i == v))
+    // Reselecting a mode keeps its current target. Entering Window must
+    // prefer the disarmed choice over whichever window happens to be first.
+    let current = ui.get_target_index();
+    let index = indices
+        .iter()
+        .position(|&i| i == current)
+        .or_else(|| {
+            indices
+                .iter()
+                .position(|&i| sources.targets[i as usize].id == UNBOUND_WINDOW)
+        })
         .unwrap_or_default();
     ui.set_target_index(indices.get(index).copied().unwrap_or(-1));
     store.set_source_mode(selected);
@@ -478,10 +487,12 @@ fn populate_sources(ui: &Dashboard, sources: &mut Sources, target: &str, desktop
             label: "Automatically detect a game".into(),
         });
     }
-    // Before permission is granted (or with no eligible windows), Window
-    // still needs a saveable, disarmed selection. Keep it selected on refresh.
+    // On Mac, changing mode immediately saves the new source, even if replay
+    // was active. Require an explicit window choice before it can record.
     if !portal
-        && (target == UNBOUND_WINDOW || !sources.targets.iter().any(|c| mode(c) == 2))
+        && (cfg!(target_os = "macos")
+            || target == UNBOUND_WINDOW
+            || !sources.targets.iter().any(|c| mode(c) == 2))
         && !sources.targets.iter().any(|c| c.id == UNBOUND_WINDOW)
     {
         sources.targets.push(Choice {
@@ -492,12 +503,7 @@ fn populate_sources(ui: &Dashboard, sources: &mut Sources, target: &str, desktop
     let (index, options) = source_options(&mut sources.targets, target, "Current target");
     ui.set_target_options(options);
     ui.set_target_index(index);
-    source_mode(
-        ui,
-        sources,
-        mode(&sources.targets[index as usize]),
-        Some(index),
-    );
+    source_mode(ui, sources, mode(&sources.targets[index as usize]));
     let (index, options) =
         source_options(&mut sources.desktop_audio, desktop, "Current system audio");
     ui.set_system_options(options);
@@ -618,6 +624,40 @@ fn source_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn entering_window_mode_never_arms_the_first_available_window() -> anyhow::Result<()> {
+        let ui = crate::test_dashboard()?;
+        let desktop = Settings {
+            target: "display:0".into(),
+            replay_enabled: true,
+            ..Default::default()
+        };
+        let mut sources = Sources {
+            targets: [("window:10", "First"), ("window:20", "Second")]
+                .map(|(id, label)| Choice {
+                    id: id.into(),
+                    label: label.into(),
+                })
+                .into(),
+            ..Default::default()
+        };
+        let choices = populate(&ui, &desktop, &mut sources);
+        source_mode(&ui, &sources, 2);
+        let pending = read(&ui, desktop, &sources, &choices);
+        assert_eq!(pending.target, UNBOUND_WINDOW);
+        assert!(!pending.replay_enabled);
+        assert!(!confirmed_target(&ui, &sources, UNBOUND_WINDOW));
+
+        ui.set_target_index(1);
+        source_mode(&ui, &sources, 2);
+        assert!(confirmed_target(&ui, &sources, "window:20"));
+        let selected = read(&ui, pending, &sources, &choices);
+        assert_eq!(selected.target, "window:20");
+        assert!(!selected.replay_enabled);
+        Ok(())
+    }
 
     #[test]
     fn a_queued_replay_toggle_cannot_enable_the_previous_display() {

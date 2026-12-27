@@ -198,7 +198,7 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
     let state = Rc::downgrade(app);
     ui.global::<crate::Store>().on_select_mode(move |mode| {
         if let (Some(ui), Some(app)) = (weak.upgrade(), state.upgrade()) {
-            crate::features::settings::source_mode(&ui, &app.borrow().sources, mode, None);
+            crate::features::settings::source_mode(&ui, &app.borrow().sources, mode);
         }
     });
     let store = ui.global::<crate::Store>();
