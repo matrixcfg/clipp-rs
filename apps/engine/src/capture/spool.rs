@@ -69,22 +69,36 @@ pub(super) fn managed_job(name: &str) -> bool {
         .or_else(|| name.strip_prefix("Session-"))
         .is_some_and(valid_id)
 }
-pub(super) fn range_on_disk(dir: &Path) -> Result<Option<(u32, u32)>> {
-    let segments = Segments::on_disk(dir);
-    let mut bounds: Option<(u32, u32)> = None;
+fn segment_end(dir: &Path) -> Result<u32> {
+    scan_segments(dir, Segments::on_disk(dir), |_, _| {})
+}
+
+fn scan_segments(
+    dir: &Path,
+    segments: Segments,
+    mut visit: impl FnMut(u32, &fs::DirEntry),
+) -> Result<u32> {
+    let mut end = 0;
     for entry in fs::read_dir(dir)? {
-        let name = entry?.file_name();
-        let Some(n) = name
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(digits) = name
             .to_str()
             .and_then(|s| s.strip_prefix('p')?.strip_suffix(segments.extension()))
             .filter(|s| s.len() == 9)
-            .and_then(|s| s.parse::<u32>().ok())
         else {
             continue;
         };
-        bounds = Some(bounds.map_or((n, n + 1), |(a, b)| (a.min(n), b.max(n + 1))));
+        if let Ok(n) = digits.parse::<u32>() {
+            end = end.max(n + 1);
+            // Parsing also accepts a leading '+'. Keep the old bounds, but
+            // only the exact name produced by part() can prove a pin.
+            if !digits.starts_with('+') {
+                visit(n, &entry);
+            }
+        }
     }
-    Ok(bounds)
+    Ok(end)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -186,6 +200,39 @@ impl Job {
             failed: false,
         })
     }
+    pub fn recover(&mut self, run: &Path) -> Result<()> {
+        let linked = segment_end(&self.dir)?;
+        let in_run = if run.is_dir() { segment_end(run)? } else { 0 };
+        self.finish_recovery(run, linked.max(in_run))
+    }
+
+    fn finish_recovery(&mut self, run: &Path, closed: u32) -> Result<()> {
+        let start = self.intent.start;
+        let end = self.intent.end.unwrap_or(closed as f64).min(closed as f64);
+        ensure!(end > start as f64, "No completed GOP survived");
+        self.finish_at(end)?;
+
+        // A pin can disappear during the durable write. Check the job afresh
+        // and use the same format for both the prefix and any missing parts.
+        let segments = self.pin_format(run)?;
+        // Entries can arrive in any order. Cap the cache at one day of
+        // one-second segments, regardless of the highest index on disk.
+        let limit = end.ceil() as u32;
+        let mut pinned = vec![false; (limit - start).min(24 * 60 * 60) as usize];
+        let scan = scan_segments(&self.dir, segments, |n, entry| {
+            if let Some(i) = n.checked_sub(start)
+                && let Some(slot) = pinned.get_mut(i as usize)
+                && entry.file_type().is_ok_and(|t| t.is_file())
+            {
+                *slot = true;
+            }
+        });
+
+        if scan.is_ok() {
+            self.next = start + pinned.iter().take_while(|&&present| present).count() as u32;
+        }
+        self.pin_parts(run, segments, limit)
+    }
     pub fn finish_at(&mut self, time: f64) -> Result<()> {
         let end = self.intent.end.replace(time);
         if let Err(e) = persist(&self.dir, &self.intent) {
@@ -226,12 +273,20 @@ impl Job {
         if self.next >= limit {
             return Ok(());
         }
+        let segments = self.pin_format(run)?;
+        self.pin_parts(run, segments, limit)
+    }
+
+    fn pin_format(&self, run: &Path) -> Result<Segments> {
         // Pin decoder configuration before any fragment, including on a
         // nonzero replay cut. Recovery can then operate without the live run.
         if run.join(INIT).is_file() {
             pin_file(run, &self.dir, INIT)?;
         }
-        let segments = Segments::on_disk(&self.dir);
+        Ok(Segments::on_disk(&self.dir))
+    }
+
+    fn pin_parts(&mut self, run: &Path, segments: Segments, limit: u32) -> Result<()> {
         while self.next < limit {
             pin_file(run, &self.dir, &segments.part(self.next))?;
             self.next += 1;
@@ -475,18 +530,80 @@ mod tests {
         fs::write(run.join(INIT), b"decoder configuration")?;
         fs::write(run.join(Segments::Fragmented.part(8)), b"fragment")?;
         fs::write(run.join("p000000009.m4s.tmp"), b"in progress")?;
-        assert_eq!(range_on_disk(&run)?, Some((8, 9)));
+        assert_eq!(segment_end(&run)?, 9);
         let mut job = Job::create(parent.path(), "Clip", id(), 8, Some(8.5), None)?;
         job.pin(&run, 9)?;
         fs::remove_dir_all(&run)?;
 
         let mut saved = Job::load(job.dir)?;
-        saved.pin(&run, 9)?;
+        saved.recover(&run)?;
         assert!(saved.ready());
         assert_eq!(fs::read(saved.dir.join(INIT))?, b"decoder configuration");
         let _ = export_with_capacity(&saved.dir, parent.path(), parent.path(), 0).unwrap_err();
         let list = fs::read_to_string(saved.dir.join("inputs.m3u8"))?;
         assert!(list.contains("#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1.0,\np000000008.m4s"));
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_restores_a_pin_lost_after_the_initial_scan() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let run = parent.path().join("input");
+        fs::create_dir(&run)?;
+        let mut job = Job::create(parent.path(), "Session", id(), 7, None, None)?;
+        let part = "p000000007.ts";
+        fs::write(run.join(part), b"surviving source")?;
+        fs::write(job.dir.join(part), b"initial pin")?;
+        let closed = segment_end(&job.dir)?.max(segment_end(&run)?);
+        fs::remove_file(job.dir.join(part))?;
+        job.finish_recovery(&run, closed)?;
+        fs::remove_dir_all(run)?;
+        assert!(job.ready());
+        assert_eq!(fs::read(job.dir.join(part))?, b"surviving source");
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_uses_the_runs_decoder_config_before_trusting_pins() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let run = parent.path().join("input");
+        fs::create_dir(&run)?;
+        let mut job = Job::create(parent.path(), "Clip", id(), 8, None, None)?;
+        fs::write(job.dir.join("p000000008.ts"), b"wrong format")?;
+        fs::write(run.join(INIT), b"decoder configuration")?;
+        fs::write(run.join("p000000008.m4s"), b"fragment")?;
+        job.recover(&run)?;
+        assert!(job.ready());
+        assert_eq!(fs::read(job.dir.join(INIT))?, b"decoder configuration");
+        assert_eq!(fs::read(job.dir.join("p000000008.m4s"))?, b"fragment");
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_does_not_skip_non_files_or_infer_pins_from_sparse_bounds() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let run = parent.path().join("missing");
+        let mut job = Job::create(parent.path(), "Session", id(), 0, None, None)?;
+        fs::write(job.dir.join("p999999999.ts"), b"far away")?;
+        fs::create_dir(job.dir.join("p000000001.ts"))?;
+        fs::write(job.dir.join("p000000000.ts"), b"first")?;
+        assert!(job.recover(&run).is_err());
+        assert_eq!(job.next, 1);
+        assert_eq!(job.intent.end, Some(1_000_000_000.0));
+        assert!(!job.ready());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_checks_the_target_of_a_symlink() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let run = parent.path().join("missing");
+        let mut job = Job::create(parent.path(), "Session", id(), 0, None, None)?;
+        std::os::unix::fs::symlink("missing", job.dir.join("p000000000.ts"))?;
+        assert!(job.recover(&run).is_err());
+        assert_eq!(job.next, 0);
+        assert!(!job.ready());
         Ok(())
     }
 
