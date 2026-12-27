@@ -16,6 +16,39 @@ pub(crate) fn stage(root: &Path) -> PathBuf {
         .join(format!("Screenshot-{}.part", unique_suffix()))
 }
 
+#[cfg(windows)]
+fn no_staged_screenshots(media: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, GetLastError, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW},
+    };
+
+    // Include both .tmp variants. Any match or unexpected error needs the full scan.
+    for pattern in ["Screenshot-*.part*", "Screenshot-*.capture*"] {
+        let query: Vec<u16> = media
+            .join(pattern)
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        let mut data = WIN32_FIND_DATAW::default();
+        // SAFETY: The query is NUL-terminated and data is writable for the call.
+        // Close each successful search exactly once without using the matched path.
+        unsafe {
+            let handle = FindFirstFileW(query.as_ptr(), &mut data);
+            if handle != INVALID_HANDLE_VALUE {
+                FindClose(handle);
+                return false;
+            }
+            if GetLastError() != ERROR_FILE_NOT_FOUND {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 impl Library {
     pub(crate) fn save_screenshot(
         &self,
@@ -72,6 +105,10 @@ impl Library {
     pub(super) fn recover_screenshot_staging(&self) -> Result<(), String> {
         // Only startup scans before any capture worker can write a new stage.
         let media = self.managed_dir("media")?;
+        #[cfg(windows)]
+        if no_staged_screenshots(&media) {
+            return Ok(());
+        }
         for entry in checked(fs::read_dir(media))? {
             let entry = checked(entry)?;
             let name = entry.file_name();
@@ -107,6 +144,45 @@ mod tests {
     use super::*;
     use crate::media_process::{invoke, media_command};
     use std::time::Duration;
+
+    #[cfg(windows)]
+    #[test]
+    fn staging_probe_requires_a_definite_miss_for_every_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("映像".repeat(70)).join("é".repeat(120));
+        fs::create_dir_all(&media).unwrap();
+        let media = fs::canonicalize(media).unwrap();
+        fs::write(media.join("Screenshot-a.png"), b"published").unwrap();
+        fs::write(media.join("Clip-b.part"), b"video").unwrap();
+        assert!(no_staged_screenshots(&media));
+        assert!(!no_staged_screenshots(&media.join("missing")));
+
+        for suffix in [".part", ".part.tmp", ".capture", ".capture.tmp"] {
+            let path = media.join(format!("Screenshot-1a-f-0{suffix}"));
+            fs::write(&path, b"staged").unwrap();
+            assert!(!no_staged_screenshots(&media), "{suffix}");
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn startup_only_removes_managed_screenshot_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        fs::create_dir(&media).unwrap();
+        let folder = media.join("Screenshot-1.capture");
+        let foreign = media.join("Screenshot-unmanaged.part.tmp");
+        let partial = media.join("Screenshot-2.capture.tmp");
+        fs::create_dir(&folder).unwrap();
+        fs::write(&foreign, b"keep").unwrap();
+        fs::write(&partial, b"unverified").unwrap();
+
+        let library = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+        assert!(!partial.exists());
+        assert!(!library.has_clip("Screenshot-2").unwrap());
+        assert!(folder.is_dir());
+        assert_eq!(fs::read(foreign).unwrap(), b"keep");
+    }
 
     #[test]
     fn screenshot_lifecycle_preserves_recordings_and_original_bytes() {
