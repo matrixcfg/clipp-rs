@@ -149,7 +149,16 @@ fi
 
 ln -s /Applications "$work/image/Applications"
 dmg="$work/clipp-rs-$version-macos-$arch.dmg"
-hdiutil create -quiet -volname clipp-rs -srcfolder "$work/image" -fs HFS+ -format UDZO "$dmg"
+# DiskImages can report a busy device while it detaches the temporary
+# volume. Keep its diagnostics and retry only inside this private build.
+for attempt in 1 2 3; do
+    if hdiutil create -ov -volname clipp-rs -srcfolder "$work/image" -fs HFS+ -format UDZO "$dmg"; then
+        break
+    fi
+    echo "Disk image creation failed on attempt $attempt" >&2
+    if [[ $attempt == 3 ]]; then exit 1; fi
+    sleep "$((attempt * 3))"
+done
 if [[ $identity != - ]]; then
     codesign "${image_sign[@]}" --identifier "$id.dmg" "$dmg"
     codesign --verify --strict "$dmg"
