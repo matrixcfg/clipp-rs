@@ -118,12 +118,14 @@ Keep the dashboard and recorder together. Do not start a development build
 against an existing library.
 
 On a **disposable graphical Mac** run the native and packaged checks. The
-window test shares one of two generated windows owned by the test. The
-playback test generates its files, and package QA uses a temporary home.
+window test shares one of two generated windows owned by the test. The menu
+test invokes the recorder's own items without registering global shortcuts.
+The playback test generates its files, and package QA uses a temporary home.
 No step should ask for permission to record the desktop or microphone.
 
 ```sh
 bash scripts/test-macos-window.sh
+bash scripts/test-macos-menu.sh
 bash scripts/test-macos-playback.sh
 bash scripts/package-macos.sh
 python3 scripts/qa/macos.py
@@ -135,9 +137,11 @@ CLIPP_TEST_MACOS_DMG="$PWD/$1" cargo test --locked -p clipp-engine install_packa
 Package QA checks duplicate launches, missing sources, bookmark recovery,
 trimming, export across dashboard exit, reconnection and bundle replacement.
 It also starts a Rust test executable that feeds generated frames to the
-recorder. The test closes the packaged dashboard during a session, then
-reopens the saved replay and session with the packaged engine. Only the test
-executable accepts the synthetic source. [Release signing](releases.md#mac-signing)
+recorder. The test closes the packaged dashboard during a session and
+measures CPU time and resident memory over five seconds without a client.
+These numbers describe a 640 × 360 software recording of a static fixture.
+The packaged engine then reopens the saved replay and session. Only the
+test executable accepts the synthetic source. [Release signing](releases.md#mac-signing)
 is optional for these checks.
 
 #### Checks on real Macs

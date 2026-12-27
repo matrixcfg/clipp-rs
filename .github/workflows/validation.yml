@@ -216,6 +216,9 @@ jobs:
           key: ${{ steps.media-cache.outputs.cache-primary-key }}
       - name: Test AVFoundation playback with synthetic media
         run: bash scripts/test-macos-playback.sh
+      - name: Test recorder menu actions and AppKit shutdown
+        if: "!cancelled() && steps.media.outcome == 'success'"
+        run: bash scripts/test-macos-menu.sh
       - name: Test ScreenCaptureKit video and screenshot isolation
         if: "!cancelled() && steps.media.outcome == 'success'"
         run: bash scripts/test-macos-window.sh
