@@ -137,13 +137,6 @@ impl Binding {
 #[derive(Default)]
 pub(crate) struct WindowOffers(Mutex<Vec<Ticket>>);
 
-fn title(root: &Path, settings: &Settings, exe: &Path) -> Option<String> {
-    settings
-        .preset_for(Some(exe))
-        .map(|p| p.name.clone())
-        .or_else(|| games::recognize(root, exe))
-}
-
 pub(super) fn targets(
     offers: &WindowOffers,
     root: &Path,
@@ -179,10 +172,14 @@ pub(super) fn targets(
         id: AUTO_GAME.into(),
         label: "Automatically detect a game".into(),
     });
+    let mut game_title = games::source_titles(|exe| {
+        settings
+            .preset_for(Some(exe))
+            .map(|p| p.name.clone())
+            .or_else(|| games::recognize(root, exe))
+    });
     for (ticket, name) in windows {
-        let game = x
-            .executable(ticket.xid)
-            .and_then(|path| title(root, settings, &path));
+        let game = x.executable(ticket.xid).and_then(&mut game_title);
         offered.push(ticket);
         targets.push(Choice {
             id: format!("window:{}", ticket.id),
