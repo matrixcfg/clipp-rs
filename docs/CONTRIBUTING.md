@@ -233,8 +233,9 @@ changelog also run the release tool tests. Main and manual runs also lint,
 package and test installation.
 Dispatch Validation on the branch for full checks before merging. The
 `macos_only` input runs both native Mac jobs with ad hoc signing and package
-tests. It cannot produce a release proof. The full workflow checks Intel
-and Apple silicon on their respective runners.
+tests. Use it on feature branches. A focused run cannot produce a release
+proof and supersedes any previous Validation run for the same commit when
+selecting release artifacts on `main`. Run full Validation for a release.
 
 [Website](../.github/workflows/website.yml) checks the site and its browser
 demo when their sources, shared dashboard UI, assets, license or Rust toolchain

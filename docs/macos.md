@@ -134,9 +134,9 @@ Footage left only in the rolling buffer is temporary.
 **Settings → Updates** checks for a signed disk image for the installed
 architecture. Finish recording before installing. The updater verifies
 the download, stages the new app beside the old copy and swaps them. If
-the new recorder fails its startup checks or the dashboard cannot be
-launched, it attempts to restore the previous app. To reinstall manually,
-quit the recorder and replace only the app in Finder.
+either app component fails its startup checks or the new dashboard process
+cannot start, the updater attempts to restore the previous app. If a problem
+appears later, quit the recorder and replace only the app in Finder.
 
 To uninstall, turn off startup at sign-in, choose **Quit clipp-rs** and
 move the app to Trash. The library remains in place. Check your backup

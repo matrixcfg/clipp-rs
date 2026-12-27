@@ -301,9 +301,12 @@ On macOS both executables and the pinned media tools live in the app
 bundle. The engine selects the signed disk image for its build architecture.
 It mounts a verified copy read-only, checks the staged app and prepares it on
 the installation volume. After draining, the updater rechecks identity and
-content and atomically exchanges the two bundles. If the startup probe or
-dashboard launch fails, it attempts the reverse exchange. A failed restore
-preserves the backup and reports its path.
+content and atomically exchanges the two bundles. The new engine verifies
+its bundle and permissions metadata. A separate dashboard probe creates the
+Slint component tree without opening a window or connecting to the library.
+If either probe fails or the new dashboard process cannot start, the updater
+attempts the reverse exchange. A failed restore preserves the backup and
+reports its path. Automatic rollback ends when the dashboard process starts.
 
 On Windows the NSIS wizard runs as the current user. Its native plugin validates the destination
 and calls Windows Installer directly with the embedded per-user package. The MSI owns the
