@@ -95,12 +95,13 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           ./scripts/test-deployment.ps1 -ArtifactDirectory dist
       - name: Stage the tested installer
-        if: github.repository == 'ohne-b/clipp-rs' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: github.repository == 'ohne-b/clipp-rs' && github.event_name != 'pull_request'
         run: node scripts/release.mjs stage target/validated ${{ github.sha }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: github.repository == 'ohne-b/clipp-rs' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: github.repository == 'ohne-b/clipp-rs' && github.event_name != 'pull_request'
         with:
           name: windows-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: ${{ github.ref != 'refs/heads/main' && 1 || 0 }}
           path: target/validated/
           if-no-files-found: error
           compression-level: 0
@@ -148,9 +149,10 @@ jobs:
           scripts/test-linux.sh target/deb/usr/lib/clipp-rs
           APPIMAGE_EXTRACT_AND_RUN=1 scripts/test-linux.sh target/release target/validated-linux/*.AppImage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: github.repository == 'ohne-b/clipp-rs' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: github.repository == 'ohne-b/clipp-rs' && github.event_name != 'pull_request'
         with:
           name: linux-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: ${{ github.ref != 'refs/heads/main' && 1 || 0 }}
           path: target/validated-linux/
           if-no-files-found: error
           compression-level: 0
@@ -336,10 +338,10 @@ jobs:
   desktop:
     needs: [windows, linux, macos, sign-macos]
     if: >-
-      !cancelled() && github.repository == 'ohne-b/clipp-rs' && github.ref == 'refs/heads/main' &&
+      !cancelled() && github.repository == 'ohne-b/clipp-rs' &&
       github.event_name != 'pull_request' && !inputs.macos_only &&
       needs.windows.result == 'success' && needs.linux.result == 'success' && needs.macos.result == 'success' &&
-      (vars.CLIPP_SIGN_MACOS != 'true' || needs.sign-macos.result == 'success')
+      (github.ref != 'refs/heads/main' || vars.CLIPP_SIGN_MACOS != 'true' || needs.sign-macos.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -367,6 +369,7 @@ jobs:
       - name: Bind all packages to the same validation attempt
         run: node scripts/release.mjs combine target/validated target/linux "${{ github.sha }}" target/macos
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.ref == 'refs/heads/main'
         with:
           name: desktop-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/validated/

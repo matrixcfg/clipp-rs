@@ -231,8 +231,11 @@ or workspace tests. The Linux job also lints and runs the private desktop test.
 Changes to scripts, workflows, release resources or the
 changelog also run the release tool tests. Main and manual runs also lint,
 package and test installation.
-Dispatch Validation on the branch for full checks before merging. The
-`macos_only` input runs both native Mac jobs with ad hoc signing and package
+Dispatch Validation on the branch for full checks before merging. In the
+upstream repository this also checks the five packages together against the
+same build record. Only `main` can upload a combined release artifact.
+
+The `macos_only` input runs both native Mac jobs with ad hoc signing and package
 tests. Use it on feature branches. A focused run cannot produce a release
 proof and supersedes any previous Validation run for the same commit when
 selecting release artifacts on `main`. Run full Validation for a release.

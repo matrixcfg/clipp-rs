@@ -109,6 +109,7 @@ test('the validated run, build-time commit and compiled key bind the staged inst
     path: '.github/workflows/validation.yml', event: 'push', status: 'completed', conclusion: 'success', id: 44, run_number: 1, run_attempt: 2 };
   const expected = validateRun(run, gitSha);
   for (const change of [{ conclusion: 'failure' }, { status: 'in_progress' }, { head_sha: 'b'.repeat(40) }, { head_repository: { full_name: 'fork/clipp-rs' } },
+    { event: 'workflow_dispatch', head_branch: 'feat/example' },
     { event: 'pull_request' }, { path: '.github/workflows/publish-release.yml' }, { id: 45 }, { run_attempt: 3 }])
     assert.throws(() => validateRun({ ...run, ...change }, gitSha, expected));
   const source = { version: '0.1.0', commit: gitSha, setup: 'setup.exe', sha256: '1'.repeat(64), publicKey: 'key' };
