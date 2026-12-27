@@ -1,4 +1,12 @@
-use anyhow::{Context, Result, ensure};
+#[cfg(target_os = "linux")]
+mod linux;
+
+#[cfg(target_os = "linux")]
+use linux::{decode, encode};
+#[cfg(not(target_os = "linux"))]
+use serde_json::to_vec_pretty as encode;
+
+use anyhow::{Result, ensure};
 use clipp_protocol::Settings;
 use std::{
     fs,
@@ -6,15 +14,12 @@ use std::{
     path::Path,
 };
 
-// Store the desktop alongside its settings in the same atomic replacement.
-// The v1 settings on the command socket keep their existing strict schema.
-#[cfg(target_os = "linux")]
-#[derive(serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-struct Saved<T> {
-    capture_desktop: Option<crate::linux::Desktop>,
-    #[serde(flatten)]
-    settings: T,
+#[cfg(not(target_os = "linux"))]
+fn decode(json: &str) -> Result<(Settings, Option<&'static str>)> {
+    use anyhow::Context;
+    let settings: Settings = serde_json::from_str(json).context("Invalid settings.json")?;
+    settings.validate()?;
+    Ok((settings, None))
 }
 
 pub(crate) fn restore_settings(root: &Path) -> Result<(Settings, Option<&'static str>)> {
@@ -28,22 +33,7 @@ pub(crate) fn restore_settings(root: &Path) -> Result<(Settings, Option<&'static
             let mut s = String::new();
             file.take(64 * 1024).read_to_string(&mut s)?;
             let json = s.strip_prefix('\u{feff}').unwrap_or(&s);
-            #[cfg(target_os = "linux")]
-            {
-                let mut saved: Saved<Settings> =
-                    serde_json::from_str(json).context("Invalid settings.json")?;
-                saved.settings.validate()?;
-                let notice = crate::linux::Desktop::current()
-                    .restore(saved.capture_desktop, &mut saved.settings);
-                Ok((saved.settings, notice))
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let settings: Settings =
-                    serde_json::from_str(json).context("Invalid settings.json")?;
-                settings.validate()?;
-                Ok((settings, None))
-            }
+            decode(json)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Settings::default(), None)),
         Err(e) => Err(e.into()),
@@ -57,12 +47,7 @@ pub(crate) fn load_settings(root: &Path) -> Result<Settings> {
 
 pub(crate) fn store_settings(root: &Path, settings: &Settings) -> Result<()> {
     let tmp = root.join("settings.tmp");
-    #[cfg(target_os = "linux")]
-    let settings = &Saved {
-        capture_desktop: Some(crate::linux::Desktop::current()),
-        settings,
-    };
-    let bytes = serde_json::to_vec_pretty(settings)?;
+    let bytes = encode(settings)?;
     ensure!(
         bytes.len() < 64 * 1024,
         "Recording settings are too large to save"
