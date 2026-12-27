@@ -129,8 +129,10 @@ def exercise(bin_dir, home):
                 raise AssertionError(f"{op} accepted a stale window")
         assert command("status")["settings"]["target"] == missing
         assert not (library / "media/Screenshot-1-2-6.capture").exists()
+        new_source = dict(target="window:987654321", desktop_audio="clipp:apps",
+                          microphone="missing-device", preferences={"talk_key": 0xA3})
         for op, payload in [("screenshot", {}), ("start_session", {}),
-                            ("configure", {"settings": {"target": "window:987654321"}})]:
+                            ("configure", {"settings": new_source})]:
             try:
                 command(op, expected_target=missing, **payload)
             except RuntimeError as error:
@@ -141,6 +143,9 @@ def exercise(bin_dir, home):
         assert command("status")["settings"]["target"] == "window:0"
         persisted = json.loads((library / "settings.json").read_text())
         assert persisted["target"] == "window:0" and not persisted["replay_enabled"]
+        assert persisted["desktop_audio"] == "clipp:apps"
+        assert persisted["microphone"] == "missing-device"
+        assert persisted["preferences"]["talk_key"] == 0xA3
         for op in ("start_session", "screenshot"):
             try:
                 command(op, expected_target="window:0")

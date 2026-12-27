@@ -162,7 +162,15 @@ impl Engine {
             || next.desktop_audio != self.settings.desktop_audio
             || next.microphone != self.settings.microphone;
         let changing_target = cfg!(target_os = "macos") && next.target != self.settings.target;
-        if switching_source && (self.settings.replay_enabled || changing_target) {
+        let changing_audio = cfg!(target_os = "macos")
+            && super::capture_settings::audio_changed(
+                &self.settings,
+                &next,
+                self.selected_window
+                    .as_ref()
+                    .and_then(|w| w.executable.as_deref()),
+            );
+        if changing_target || changing_audio || (switching_source && self.settings.replay_enabled) {
             ensure!(
                 !self.capture.state().recording,
                 "Stop the current session before changing capture settings"
@@ -172,6 +180,13 @@ impl Engine {
             self.settings.replay_enabled = false;
             let stopped = self.capture.stop_input();
             self.collect();
+            if changing_audio {
+                if self.settings.game_presets != next.game_presets {
+                    self.capture.set_presets(&next.game_presets);
+                    self.game_finder = Default::default();
+                }
+                super::capture_settings::keep_audio_selection(&mut self.settings, &next);
+            }
             if changing_target {
                 // Retire the display before resolving a window offer. Even a
                 // hotkey immediately after a rejected switch must fail closed.
@@ -188,7 +203,11 @@ impl Engine {
             stopped?;
             return self
                 .apply_capture_settings(next)
-                .context("Replay paused. Could not switch capture sources");
+                .context(if changing_audio {
+                    "Replay paused. Audio choices saved, but capture could not switch sources"
+                } else {
+                    "Replay paused. Could not switch capture sources"
+                });
         }
         self.apply_capture_settings(next)
     }

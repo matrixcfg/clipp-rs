@@ -44,6 +44,8 @@ from Apple's checks.
 Opening the library does not request screen access. Starting capture or
 taking a screenshot can request it. Changing permissions can pause Replay.
 After restoring access, check the source and turn Replay back on.
+If switching sources fails, Replay pauses and the new audio choices stay
+saved. Check them before using a shortcut to start a new session.
 
 ### Keep the right window in the recording
 
