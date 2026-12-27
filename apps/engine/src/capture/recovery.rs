@@ -68,6 +68,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_pins_cannot_shadow_the_last_run_segment() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let jobs = root.path().join("spool/jobs");
+        let id = spool::id();
+        let run = root.path().join("spool/runs").join(&id);
+        fs::create_dir_all(&jobs)?;
+        fs::create_dir_all(&run)?;
+        let job = Job::create(&jobs, "Session", id, 0, None, None)?;
+        for n in 0..4 {
+            fs::write(job.dir.join(format!("p{n:09}.ts")), b"pinned")?;
+        }
+        let tail = "p000000004.ts";
+        fs::write(job.dir.join(tail), b"")?;
+        fs::write(run.join(tail), b"")?;
+        let restart = || Capture::new(root.path().to_owned(), root.path().to_owned());
+        let capture = restart()?;
+        assert!(capture.jobs[0].failed);
+        assert!(run.exists());
+        drop(capture);
+        fs::write(run.join(tail), b"last segment")?;
+        let capture = restart()?;
+        assert!(capture.jobs[0].ready());
+        assert_eq!(capture.jobs[0].intent.end, Some(5.));
+        assert_eq!(fs::read(job.dir.join(tail))?, b"last segment");
+        assert!(!run.exists());
+        Ok(())
+    }
+
+    #[test]
     fn uncertain_run_format_preserves_the_open_session_and_unpinned_tail() -> Result<()> {
         let root = tempfile::tempdir()?;
         let jobs = root.path().join("spool/jobs");
