@@ -105,6 +105,7 @@ static int stream_for(Writer *w, AVCodecContext *encoder, AVStream **stream) {
 }
 
 static void close_converter(Writer *w) {
+  av_frame_free(&w->hdr.converted);
   avfilter_graph_free(&w->hdr.graph);
   av_frame_free(&w->hdr.linear);
   av_buffer_unref(&w->readback_pool);
@@ -377,17 +378,24 @@ static int emit(Writer *w, AVCodecContext *encoder, AVStream *stream,
       w->video_started = 1;
   }
 }
-API int media_video(Writer *w, AVFrame *sample, int64_t index) {
-  AVFrame *f = w->processor || w->hdr.graph ? av_frame_alloc() : av_frame_clone(sample);
+static int submit_video(Writer *w, AVFrame *f, int64_t index) {
+  f->pts = index;
+  f->duration = 1;
+  f->time_base = w->video->time_base;
+  f->pict_type = index % w->video->gop_size == 0 ? AV_PICTURE_TYPE_I
+                                                 : AV_PICTURE_TYPE_NONE;
+  return emit(w, w->video, w->vstream, f);
+}
+static int write_video(Writer *w, AVFrame *sample, int64_t index, uint64_t sequence) {
+  if (w->hdr.graph) {
+    TRY(convert_hdr(&w->hdr, sample, index, sequence));
+    // avcodec_send_frame can retain the buffers but never writes to the frame.
+    return submit_video(w, w->hdr.converted, index);
+  }
+  AVFrame *f = w->processor ? av_frame_alloc() : av_frame_clone(sample);
   if (!f)
     return AVERROR(ENOMEM);
-  if (w->hdr.graph) {
-    int result = convert_hdr(&w->hdr, sample, f, index);
-    if (result < 0) {
-      av_frame_free(&f);
-      return result;
-    }
-  } else if (w->processor) {
+  if (w->processor) {
     int result = convert_nv12(w, sample, f);
     if (result >= 0 && w->readback_pool) {
       AVFrame *host = av_frame_alloc();
@@ -402,18 +410,20 @@ API int media_video(Writer *w, AVFrame *sample, int64_t index) {
       return result;
     }
   }
-  f->pts = index;
-  f->duration = 1;
-  f->time_base = w->video->time_base;
-  f->pict_type = index % w->video->gop_size == 0 ? AV_PICTURE_TYPE_I
-                                                 : AV_PICTURE_TYPE_NONE;
-  int result = emit(w, w->video, w->vstream, f);
+  int result = submit_video(w, f, index);
   av_frame_free(&f);
   return result;
 }
-API int media_video_written(Writer *w, AVFrame *sample, int64_t index) {
-  int result = media_video(w, sample, index);
+API int media_video(Writer *w, AVFrame *sample, int64_t index) {
+  return write_video(w, sample, index, 0);
+}
+API int media_video_written_v2(Writer *w, AVFrame *sample, int64_t index,
+                               uint64_t sequence) {
+  int result = write_video(w, sample, index, sequence);
   return result < 0 ? result : w->video_started;
+}
+API int media_video_written(Writer *w, AVFrame *sample, int64_t index) {
+  return media_video_written_v2(w, sample, index, 0);
 }
 API int media_audio_tracks(Writer *w, const int16_t *pcm, int64_t index) {
   for (int t = 0; t < w->tracks; ++t) {
