@@ -193,7 +193,10 @@ impl Selector {
         }
     }
 
-    pub(crate) fn check(self) -> Result<()> {
+    // The first display capture can request consent after validating the
+    // source. Once sharing starts, permission loss must end the run even
+    // if ScreenCaptureKit has not delivered its stop callback yet.
+    pub(super) fn before_capture(self) -> Result<()> {
         match self {
             #[cfg(test)]
             Self::Fixture => {}
@@ -205,6 +208,17 @@ impl Selector {
                 unsafe { clipp_display_matches(d.id, d.uuid.as_ptr()) },
                 "The selected display disconnected. Choose a display again"
             ),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check(self) -> Result<()> {
+        self.before_capture()?;
+        if matches!(self, Self::Display(_)) {
+            ensure!(
+                unsafe { clipp_screen_access() },
+                "Display sharing stopped. Check Screen & System Audio Recording in System Settings"
+            );
         }
         Ok(())
     }
@@ -408,6 +422,20 @@ impl GameFinder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_valid_display_still_needs_permission_to_continue_sharing() {
+        let Some(display) = displays().first().copied() else {
+            return;
+        };
+        let selector = Selector::Display(display);
+        selector.before_capture().unwrap();
+        // Preflight only. The test must never open the system permission dialog.
+        assert_eq!(selector.check().is_ok(), unsafe { clipp_screen_access() });
+        let mut stale = display;
+        stale.uuid[0] ^= 1;
+        assert!(Selector::Display(stale).before_capture().is_err());
+    }
 
     #[test]
     fn reordering_or_reusing_display_ids_never_redirects_capture() {

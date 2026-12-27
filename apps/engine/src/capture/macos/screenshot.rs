@@ -23,7 +23,7 @@ pub(in crate::capture) fn prepare(
     selector: Selector,
     _active: Option<&Encoder>,
 ) -> Result<Screenshot> {
-    selector.check()?;
+    selector.before_capture()?;
     Ok(Screenshot(selector))
 }
 
@@ -36,7 +36,7 @@ fn save(selector: Selector, path: &Path) -> Result<()> {
     let pending = path.with_extension("capture");
     let file = fs::File::create_new(&pending)?;
     let result = (|| {
-        selector.check()?;
+        selector.before_capture()?;
         let (source, owner) = selector.native();
         let mut error = [0; 512];
         // SAFETY: only synchronous ImageIO finalization receives this descriptor.

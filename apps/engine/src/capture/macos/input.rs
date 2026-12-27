@@ -93,7 +93,7 @@ impl Input {
 
     pub(super) fn open(selector: Selector, s: &Settings, game: Option<&Path>) -> Result<Self> {
         let options = options(s, game)?;
-        selector.check()?;
+        selector.before_capture()?;
         let (source, owner) = selector.native();
         let mut error = [0; 512];
         // SAFETY: the bridge copies its arguments before returning a retained source.
