@@ -132,9 +132,12 @@ test "$#" = 1 && test -f "$1" &&
 CLIPP_TEST_MACOS_DMG="$PWD/$1" cargo test --locked -p clipp-engine install_packaged_disk_image -- --ignored
 ```
 
-The packaged tests exercise duplicate launches, incomplete captures,
-missing sources, bookmark recovery, trimming, export across dashboard exit,
-reconnection and bundle replacement. [Release signing](releases.md#mac-signing)
+Package QA checks duplicate launches, missing sources, bookmark recovery,
+trimming, export across dashboard exit, reconnection and bundle replacement.
+It also starts a Rust test executable that feeds generated frames to the
+recorder. The test closes the packaged dashboard during a session, then
+reopens the saved replay and session with the packaged engine. Only the test
+executable accepts the synthetic source. [Release signing](releases.md#mac-signing)
 is optional for these checks.
 
 #### Checks on real Macs

@@ -169,7 +169,7 @@ def exercise(bin_dir, home):
         assert command("status")["game_presets"][0]["executable"] == game
 
         def recovered():
-            clips = command("list", trashed=False, offset=0, limit=8)["clips"]
+            clips = command("list", trashed=False, offset=0, limit=8)
             return {clip["kind"]: clip for clip in clips} if len(clips) == 2 else None
 
         clips = wait(recovered, "Lost the requested replay or interrupted session")
@@ -267,7 +267,7 @@ def exercise(bin_dir, home):
         app = sp.Popen([engine, "--background"], env=env)
         wait(lambda: (runtime / "engine-v1.sock").is_socket(), "Library did not reopen")
         saved_ids = {session["id"], short["saved"], clips["clip"]["id"]}
-        rows = command("list", trashed=False, offset=0, limit=8)["clips"]
+        rows = command("list", trashed=False, offset=0, limit=8)
         created = {row["kind"]: row for row in rows if row["id"] not in saved_ids}
         assert set(created) == {"clip", "session"}, created
         assert created["clip"]["duration_ms"] >= 1000
