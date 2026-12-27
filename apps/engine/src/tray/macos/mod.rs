@@ -31,7 +31,7 @@ unsafe extern "C" {
     fn clipp_menu_keys(keys: *const u32) -> i32;
     fn clipp_menu_notice(text: *const std::ffi::c_char);
     fn clipp_menu_sound();
-    fn clipp_talk_pressed(key: u16) -> bool;
+    fn clipp_talk_events(key: u16) -> u32;
 }
 
 pub(crate) fn run(controller: fn() -> Result<()>) -> Result<()> {
@@ -238,11 +238,13 @@ pub(crate) fn recording_sound() {
     }
 }
 
-pub(crate) fn talk_pressed(key: u16) -> bool {
+pub(crate) fn talk_events(key: u16) -> u32 {
     static LIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    key == 0
-        || (*LIVE.get_or_init(|| clipp_protocol::scope().is_ok_and(|s| s == "app"))
-            && unsafe { clipp_talk_pressed(key) })
+    if !*LIVE.get_or_init(|| clipp_protocol::scope().is_ok_and(|s| s == "app")) {
+        return 0;
+    }
+    // SAFETY: reads only the selected input state and its Quartz event count.
+    unsafe { clipp_talk_events(key) }
 }
 
 #[cfg(test)]
@@ -290,7 +292,7 @@ mod tests {
         assert_eq!(encoded("Cmd+5"), 0x835);
         assert_eq!(encoded("Super+Alt+A"), encoded("Command+Option+a"));
         assert!(crate::tray::chord("F21").is_err());
-        assert!(talk_pressed(0));
-        assert!(!talk_pressed(12345));
+        assert_eq!(talk_events(0), 0);
+        assert_eq!(talk_events(12345), 0);
     }
 }

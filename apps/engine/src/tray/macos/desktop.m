@@ -157,14 +157,23 @@ int clipp_menu_keys(const uint32_t *keys) {
     return result;
 }
 
-bool clipp_talk_pressed(uint16_t key) {
+// Return the session counter only while the selected input is held. Bracket
+// the state read so a transition racing it cannot straddle two observations.
+uint32_t clipp_talk_events(uint16_t key) {
     CGEventSourceStateID session = kCGEventSourceStateCombinedSessionState;
+    CGEventType type = kCGEventFlagsChanged;
+    CGKeyCode code = 0;
     switch (key) {
-        case 0xa3: return CGEventSourceKeyState(session, kVK_RightControl);
-        case 0xa5: return CGEventSourceKeyState(session, kVK_RightOption);
-        case 4: return CGEventSourceButtonState(session, kCGMouseButtonCenter);
-        default: return false;
+        case 0xa3: code = kVK_RightControl; break;
+        case 0xa5: code = kVK_RightOption; break;
+        case 4: type = kCGEventOtherMouseDown; break;
+        default: return 0;
     }
+    uint32_t before = CGEventSourceCounterForEventType(session, type);
+    bool down = type == kCGEventFlagsChanged
+        ? CGEventSourceKeyState(session, code)
+        : CGEventSourceButtonState(session, kCGMouseButtonCenter);
+    return down && before == CGEventSourceCounterForEventType(session, type) ? before : 0;
 }
 
 void clipp_menu_open(SendEvent callback, const void *events) {

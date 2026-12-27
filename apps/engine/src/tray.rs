@@ -16,7 +16,7 @@ use windows as platform;
 pub(crate) use platform::autostart;
 pub(crate) use platform::{Tray, recording_sound, spawn};
 #[cfg(target_os = "macos")]
-pub(crate) use platform::{check_application, run, talk_pressed};
+pub(crate) use platform::{check_application, run, talk_events};
 
 use anyhow::{Context, Result, bail, ensure};
 
