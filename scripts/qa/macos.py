@@ -66,6 +66,33 @@ def test_recorder(bin_dir, home):
     return shutil.copy(binary, target / "fixture-engine")
 
 
+def measure_background_recording(recorder, encoder):
+    # Leave the recorder completely alone during the sample. Measure CPU
+    # time across the interval, excluding startup and earlier library work.
+    def usage():
+        rows = sp.check_output(
+            ["/bin/ps", "-p", f"{recorder},{encoder}", "-o", "pid=", "-o", "time=", "-o", "rss="],
+            env=dict(os.environ, LC_ALL="C"), text=True, timeout=5)
+        counters = {}
+        for line in rows.splitlines():
+            pid, cpu, rss = line.split()
+            seconds = 0.0
+            for value in cpu.split(":"):
+                seconds = 60 * seconds + float(value)
+            counters[int(pid)] = (seconds, int(rss) / 1024)
+        return counters
+
+    before = usage()
+    start = time.monotonic()
+    time.sleep(5)
+    after = usage()
+    elapsed = time.monotonic() - start
+    print(f"Generated 640x360 at 24 fps, software H.264, no audio, {elapsed:.1f}s without IPC")
+    for pid, role in [(recorder, "Rust test recorder"), (encoder, "Packaged FFmpeg")]:
+        cpu = (after[pid][0] - before[pid][0]) / elapsed
+        print(f"{role} used {cpu:.1%} of one CPU core and ended at {after[pid][1]:.1f} MiB RSS")
+
+
 def exercise(bin_dir, home):
     scope = "recording-test-" + secrets.token_hex(8)
     env = dict(os.environ, HOME=str(home), CLIPP_SCOPE=scope)
@@ -254,9 +281,11 @@ def exercise(bin_dir, home):
         assert app.wait(timeout=15) == 0
         baseline = buffered()
         wait(lambda: buffered() > baseline, "No new frames after closing the dashboard")
-        assert command("status")["capture"]["recording"]
+        recording = command("status")["capture"]
+        assert recording["recording"] and recording["encoder"] == "software"
         command("bookmark")
-        wait(lambda: buffered() >= baseline + 3, "Recording did not continue after a bookmark")
+        measure_background_recording(recorder.pid, recording["encoder_pid"])
+        assert buffered() >= baseline + 4, "Recording stalled without a dashboard"
         command("stop_session")
         settings["replay_enabled"] = False
         command("configure", expected_target=source, settings=settings)
