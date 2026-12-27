@@ -235,7 +235,7 @@ impl Library {
                 || "scale=ceil(iw/2)*2:ceil(ih/2)*2".into(),
                 |h| format!("scale=-2:min({h}\\,ceil(ih/2)*2)"),
             );
-            command.args(["-vf", &scale]);
+            command.args(["-vf", &super::video::share_filter(&scale)]);
             if let Some((_, rate)) = budget {
                 // Leave headroom for the initial VBV burst, container and encoder delay.
                 command.args([

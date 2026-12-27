@@ -516,6 +516,86 @@ fn edits_keep_sources_and_only_publish_verified_outputs() {
     assert_eq!(fs::read(&original).unwrap(), original_bytes);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn hdr_recordings_keep_the_original_and_produce_sdr_posters_and_shares() {
+    use clipp_protocol::{ClipEdit, EditOutput, Quality, RenderState};
+    let (ffmpeg, ffprobe) = media_tools().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().into(), ffmpeg.clone(), ffprobe.clone()).unwrap();
+    let path = dir.path().join("media/Clip-a.mp4");
+    let run = |cmd: &mut std::process::Command| invoke(cmd, "HDR fixture", QUICK_JOB).unwrap();
+    // A neutral HLG ramp exposes both unconverted midtones and clipped whites.
+    run(media_command(&ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "nullsrc=size=320x90:rate=5:duration=1,format=yuv420p10le,\
+             geq=lum='64+876*X/W':cb='512':cr='512',\
+             setparams=range=tv:color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc",
+            "-c:v",
+            "libaom-av1",
+            "-cpu-used",
+            "8",
+        ])
+        .arg(&path));
+    let bytes = fs::read(&path).unwrap();
+    lib.ingest_recording(&path, "clip").unwrap();
+    let share = dir.path().join("Share.mp4");
+    let edit = ClipEdit {
+        id: "Clip-a".into(),
+        start_us: 0,
+        end_us: 1_000_000,
+        audio: None,
+        quality: Quality::High,
+        limit_mb: None,
+        output: EditOutput::Export {
+            path: share.clone(),
+        },
+    };
+    assert_eq!(
+        lib.render(&edit, &crate::work::Render::default()).unwrap(),
+        RenderState::Exported
+    );
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    let transfer = run(media_command(&ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=color_transfer",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&share));
+    assert_eq!(std::str::from_utf8(&transfer).unwrap().trim(), "bt709");
+    for file in [lib.thumbnail_path("Clip-a"), share] {
+        let gray = run(media_command(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(file)
+            .args([
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "pipe:1",
+            ]));
+        assert!(
+            (148..=174).contains(&gray[230]),
+            "HLG midtone {}",
+            gray[230]
+        );
+        assert!(gray[260] < gray[280] && gray[280] < gray[300]);
+    }
+}
+
 #[test]
 fn trash_batches_span_pages_and_keep_live_and_unfinished_media() {
     use clipp_protocol::TrashAction;

@@ -85,7 +85,7 @@ your bitrate. If recording stutters, try **Performance**.
 | Sharing across devices | H.264 |
 | Fast motion or higher resolution | Raise the bitrate up to 100 Mbps |
 | More detail at the same size | HEVC or AV1. Check playback support first. |
-| HDR | HEVC or AV1 with 10-bit HDR. Enable Windows HDR and test a short clip on an HDR display. |
+| HDR | Use 10-bit HEVC or AV1 on Windows with HDR enabled or on [Apple silicon](macos.md#video-and-playback). Check a short recording on an HDR display. |
 
 **Automatic** tries hardware first, then software for the same codec.
 Software AV1 can use a lot of CPU. Windows may need the HEVC or AV1 extension.

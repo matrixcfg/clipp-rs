@@ -96,8 +96,9 @@ encoding. Reduce frame rate or resolution if encoding falls behind.
 
 Apple silicon also offers 10-bit HEVC HDR and AV1 HDR for HDR sources.
 HEVC hardware encoding depends on the Mac. Intel capture is SDR. The
-dashboard previews HDR in SDR. Check the saved file on an HDR-capable
-display and player when judging color.
+dashboard previews HDR in SDR. Edited copies use SDR H.264. To keep the
+original HDR video, export the whole recording without editing it. Check
+the saved file on an HDR-capable display and player when judging color.
 
 Hover over a clip to preview it. Open it for playback, scrubbing and
 bookmarks. The dashboard uses AVFoundation and can decode unsupported
