@@ -270,6 +270,9 @@ impl Engine {
             Ok(())
         })();
         if let Err(e) = apply {
+            #[cfg(target_os = "macos")]
+            let _ = self.tray.bind_initial(&self.settings);
+            #[cfg(not(target_os = "macos"))]
             let _ = self.tray.bind(&self.settings);
             if !restart {
                 return Err(e);

@@ -112,6 +112,34 @@ pub fn validate(save: &str, session: &str, bookmark: &str, screenshot: &str) -> 
     }
 }
 
+// At startup preserve legacy shortcuts when the new screenshot default
+// conflicts. Carbon can also report individual OS conflicts after parsing.
+pub(crate) fn bind_initial(tray: &Tray, settings: &mut clipp_protocol::Settings) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let bind = Tray::bind_initial;
+    #[cfg(not(target_os = "macos"))]
+    let bind = Tray::bind;
+    let result = bind(tray, settings);
+    if result.is_err()
+        && (!cfg!(target_os = "macos") || bindings(settings).is_err())
+        && settings
+            .screenshot_hotkey
+            .as_ref()
+            .is_some_and(|key| !key.is_empty())
+    {
+        let screenshot = settings.screenshot_hotkey.replace(String::new());
+        if bindings(settings).is_err() {
+            settings.screenshot_hotkey = screenshot;
+        } else if let Err(error) = bind(tray, settings) {
+            if !cfg!(target_os = "macos") {
+                settings.screenshot_hotkey = screenshot;
+            }
+            return Err(error);
+        }
+    }
+    result
+}
+
 fn bindings(settings: &clipp_protocol::Settings) -> Result<Keys> {
     let mut keys = validate(
         &settings.save_hotkey,
