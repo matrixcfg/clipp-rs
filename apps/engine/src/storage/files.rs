@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind},
@@ -117,6 +118,53 @@ pub(super) fn media_exists(path: &Path, bytes: u64) -> io::Result<bool> {
     Ok(true)
 }
 
+// Fingerprint the actual output, which may have been remuxed or encoded.
+// Only staged library saves need this evidence, never recordings or exports.
+pub(super) fn media_digest(path: &Path, bytes: u64) -> io::Result<[u8; 32]> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ);
+    }
+    let mut file = options.open(path)?;
+    let meta = file.metadata()?;
+    check_media_file(&meta)?;
+    let mut hash = Sha256::new();
+    if meta.len() != bytes || io::copy(&mut file, &mut hash)? != bytes {
+        return Err(io::Error::other("Library media changed size"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !media_file(path)?.is_some_and(|current| {
+            (
+                current.dev(),
+                current.ino(),
+                current.mtime(),
+                current.mtime_nsec(),
+            ) == (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec())
+        }) {
+            return Err(io::Error::other(
+                "Library media changed during verification",
+            ));
+        }
+    }
+    Ok(hash.finalize().into())
+}
+
 fn media_file(path: &Path) -> io::Result<Option<fs::Metadata>> {
     let meta = match path.symlink_metadata() {
         Ok(meta) => meta,
@@ -148,8 +196,8 @@ pub(super) fn delete_managed(path: &Path) -> io::Result<()> {
 
 // Before marking a save ready or purging it, finish any interrupted Unix
 // link/unlink. A different .part must neither be deleted nor lose its row.
-pub(super) fn remove_staging_alias(media: &Path) -> io::Result<()> {
-    delete_entry(&media.with_extension("part"), Some(media))
+pub(super) fn remove_staging_alias(staging: &Path, media: &Path) -> io::Result<()> {
+    delete_entry(staging, Some(media))
 }
 
 // Unlike an external export, a journaled save can retry either half of the
@@ -158,10 +206,10 @@ pub(super) fn publish_staged(staging: &Path, media: &Path) -> io::Result<()> {
     #[cfg(windows)]
     return publish_new(staging, media);
     #[cfg(unix)]
-    {
+    publish_or_link(rename_exclusive(staging, media), || {
         fs::hard_link(staging, media)?;
-        delete_entry(staging, Some(media))
-    }
+        remove_staging_alias(staging, media)
+    })
 }
 
 #[cfg(windows)]
@@ -274,9 +322,82 @@ pub(crate) fn publish_new(source: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn rename_exclusive(source: &Path, target: &Path) -> rustix::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, source, CWD, target, RenameFlags::NOREPLACE)
+}
+
+#[cfg(unix)]
+fn publish_or_link(
+    rename: rustix::io::Result<()>,
+    link: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    use rustix::io::Errno;
+    match rename {
+        Ok(()) => Ok(()),
+        // Never retry conflicts or permission failures with a replacing rename.
+        Err(e) if [Errno::NOSYS, Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&e) => {
+            link()
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn publish_new(source: &Path, target: &Path) -> io::Result<()> {
-    fs::hard_link(source, target)?;
-    let _ = fs::remove_file(source);
-    Ok(())
+    publish_or_link(rename_exclusive(source, target), || {
+        fs::hard_link(source, target)?;
+        let _ = fs::remove_file(source);
+        Ok(())
+    })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use rustix::io::Errno;
+
+    #[test]
+    fn exclusive_rename_does_not_need_links_or_replace_a_late_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("stage");
+        let target = dir.path().join("target");
+        fs::write(&stage, b"saved").unwrap();
+        publish_or_link(rename_exclusive(&stage, &target), || {
+            panic!("exclusive rename should not need a hard link")
+        })
+        .unwrap();
+        assert!(!stage.exists());
+        fs::write(&stage, b"next").unwrap();
+        assert!(publish_new(&stage, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"saved");
+        fs::remove_file(&target).unwrap();
+        fs::create_dir(&target).unwrap();
+        assert!(publish_staged(&stage, &target).is_err());
+        fs::remove_dir(&target).unwrap();
+        std::os::unix::fs::symlink("missing", &target).unwrap();
+        assert!(publish_new(&stage, &target).is_err());
+        assert!(target.is_symlink());
+        assert_eq!(fs::read(&stage).unwrap(), b"next");
+    }
+
+    #[test]
+    fn only_unsupported_renames_fall_back_to_an_exclusive_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("stage");
+        let target = dir.path().join("target");
+        fs::write(&stage, b"saved").unwrap();
+        let link = || fs::hard_link(&stage, &target);
+        for error in [Errno::ACCESS, Errno::EXIST, Errno::IO, Errno::XDEV] {
+            assert!(publish_or_link(Err(error), link).is_err());
+            assert!(!target.exists());
+        }
+        publish_or_link(Err(Errno::NOTSUP), link).unwrap();
+        fs::remove_file(&stage).unwrap();
+        fs::write(&stage, b"other").unwrap();
+        assert!(publish_or_link(Err(Errno::NOSYS), link).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"saved");
+        assert_eq!(fs::read(&stage).unwrap(), b"other");
+    }
 }

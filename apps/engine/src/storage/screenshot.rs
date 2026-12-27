@@ -13,7 +13,7 @@ use std::{
 
 pub(crate) fn stage(root: &Path) -> PathBuf {
     root.join("media")
-        .join(format!("Screenshot-{}.part", unique_suffix()))
+        .join(format!("Screenshot-{}.part2", unique_suffix()))
 }
 
 #[cfg(windows)]
@@ -97,7 +97,7 @@ impl Library {
             game,
             game_icon: None,
         };
-        self.insert(&clip, &filename, false, None)?;
+        self.insert(&clip, &filename, Some(staging), None)?;
         Ok(clip)
     }
 
@@ -114,17 +114,19 @@ impl Library {
             if checked(entry.file_type())?.is_file()
                 && let Some(name) = name.to_str()
                 && let Some(id) = name
-                    .strip_suffix(".part")
+                    .strip_suffix(".part2")
+                    .or_else(|| name.strip_suffix(".part2.tmp"))
                     .or_else(|| name.strip_suffix(".part.tmp"))
                     .or_else(|| name.strip_suffix(".capture"))
                     .or_else(|| name.strip_suffix(".capture.tmp"))
                 && id.starts_with("Screenshot-")
                 && valid_media_name(id, &format!("{id}.png"))
             {
-                let result = if !name.ends_with(".part") {
+                let result = if !name.ends_with(".part2") {
                     checked(delete_managed(&entry.path()))
-                } else if !self.has_clip(id)? {
-                    // The PNG encoder atomically renames a complete frame to .part.
+                } else if !self.has_stage_owner(id)? {
+                    // Legacy .part files without a row could also be aliases
+                    // left by an old purge. Only new captures use .part2.
                     self.journal_screenshot(&entry.path(), None).map(|_| ())
                 } else {
                     Ok(())
@@ -156,7 +158,14 @@ mod tests {
         assert!(no_staged_screenshots(&media));
         assert!(!no_staged_screenshots(&media.join("missing")));
 
-        for suffix in [".part", ".part.tmp", ".capture", ".capture.tmp"] {
+        for suffix in [
+            ".part",
+            ".part2",
+            ".part2.tmp",
+            ".part.tmp",
+            ".capture",
+            ".capture.tmp",
+        ] {
             let path = media.join(format!("Screenshot-1a-f-0{suffix}"));
             fs::write(&path, b"staged").unwrap();
             assert!(!no_staged_screenshots(&media), "{suffix}");
@@ -311,18 +320,86 @@ mod tests {
         assert!(!unindexed.exists());
     }
 
-    #[test]
-    fn interrupted_screenshot_links_do_not_survive_publication_or_purge() {
-        let dir = tempfile::tempdir().unwrap();
-        let open = || Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
-        let lib = open();
-        let staging = stage(dir.path());
+    fn test_png() -> Vec<u8> {
         let mut png = Vec::new();
         png::Encoder::new(&mut png, 1, 1)
             .write_header()
             .unwrap()
             .write_image_data(&[42])
             .unwrap();
+        png
+    }
+
+    #[test]
+    fn unjournaled_legacy_screenshots_cannot_be_distinguished_from_purged_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+        let lib = open();
+        let media = dir.path().join("media");
+        let purged = media.join("Screenshot-a.part");
+        let interrupted = media.join("Screenshot-b.part");
+        let fresh = stage(dir.path());
+        let png = test_png();
+        fs::write(&purged, &png).unwrap();
+        let final_name = purged.with_extension("png");
+        fs::hard_link(&purged, &final_name).unwrap();
+        fs::remove_file(&final_name).unwrap();
+        fs::write(&interrupted, &png).unwrap();
+        fs::write(&fresh, &png).unwrap();
+        let fresh_id = fresh.file_stem().unwrap().to_str().unwrap();
+        fs::write(lib.thumbnail_path(fresh_id), b"jpg").unwrap();
+        drop(lib);
+        for _ in 0..2 {
+            let lib = open();
+            lib.recover().unwrap();
+            assert_eq!(fs::read(lib.detail(fresh_id).unwrap().path).unwrap(), png);
+            for path in [&purged, &interrupted] {
+                assert_eq!(fs::read(path).unwrap(), png);
+                assert!(!path.with_extension("png").exists());
+                assert!(
+                    !lib.has_clip(path.file_stem().unwrap().to_str().unwrap())
+                        .unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn same_size_replacements_remain_pending_before_and_after_the_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+        let lib = open();
+        let staging = stage(dir.path());
+        let png = test_png();
+        fs::write(&staging, &png).unwrap();
+        let clip = lib.journal_screenshot(&staging, None).unwrap();
+        fs::write(lib.thumbnail_path(&clip.id), b"jpg").unwrap();
+        drop(lib);
+        let other = vec![0; png.len()];
+        fs::write(&staging, &other).unwrap();
+        for path in [&staging, &clip.path] {
+            if path == &clip.path {
+                fs::rename(&staging, path).unwrap();
+            }
+            let lib = open();
+            lib.recover().unwrap();
+            assert!(lib.has_clip(&clip.id).unwrap());
+            assert!(lib.detail(&clip.id).is_err());
+            assert_eq!(fs::read(path).unwrap(), other);
+        }
+        fs::write(&clip.path, png).unwrap();
+        let lib = open();
+        lib.recover().unwrap();
+        assert!(lib.detail(&clip.id).is_ok());
+    }
+
+    #[test]
+    fn interrupted_screenshot_links_do_not_survive_publication_or_purge() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+        let lib = open();
+        let staging = stage(dir.path());
+        let png = test_png();
         fs::write(&staging, &png).unwrap();
         let clip = lib.journal_screenshot(&staging, None).unwrap();
         fs::write(lib.thumbnail_path(&clip.id), b"jpg").unwrap();
@@ -373,6 +450,14 @@ mod tests {
              VALUES('Screenshot-a','Screenshot','Screenshot-a.png','screenshot',0,1,5,1,1)",
             [],
         ).unwrap();
+        // A pre-upgrade deletion already in progress has no trusted digest.
+        let legacy = path.with_file_name("Screenshot-b.png");
+        fs::write(&legacy, b"other").unwrap();
+        lib.db.execute(
+            "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready,trashed)
+             VALUES('Screenshot-b','Screenshot','Screenshot-b.png','screenshot',0,1,5,1,2)",
+            [],
+        ).unwrap();
         assert!(lib.purge("Screenshot-a").is_err());
         drop(lib);
         let lib = open();
@@ -386,10 +471,10 @@ mod tests {
         assert!(lib.has_clip("Screenshot-a").unwrap());
         assert_eq!(fs::read(&stage).unwrap(), b"other");
         fs::remove_file(&stage).unwrap();
-        fs::write(&path, b"changed").unwrap();
+        fs::write(&path, b"other").unwrap();
         lib.recover().unwrap();
         assert!(lib.has_clip("Screenshot-a").unwrap());
-        assert_eq!(fs::read(&path).unwrap(), b"changed");
+        assert_eq!(fs::read(&path).unwrap(), b"other");
         fs::write(&path, b"saved").unwrap();
         fs::hard_link(&path, &stage).unwrap();
         drop(lib);
@@ -398,6 +483,8 @@ mod tests {
         lib.recover().unwrap();
         assert!(!lib.has_clip("Screenshot-a").unwrap());
         assert!(!stage.exists() && !path.exists());
+        assert!(lib.has_clip("Screenshot-b").unwrap());
+        assert_eq!(fs::read(legacy).unwrap(), b"other");
     }
 
     #[test]

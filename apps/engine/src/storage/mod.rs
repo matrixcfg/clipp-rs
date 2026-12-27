@@ -12,7 +12,7 @@ pub(crate) use files::publish_new;
 
 use anyhow::Context;
 use clipp_protocol::Clip;
-use files::{delete_managed, media_exists, remove_staging_alias, valid_media_name};
+use files::{delete_managed, media_digest, media_exists, remove_staging_alias, valid_media_name};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
     fs,
@@ -77,6 +77,7 @@ impl Library {
         ))?;
         for (name, definition) in [
             ("source_sha256", "BLOB"),
+            ("media_sha256", "BLOB"),
             ("game", "TEXT"),
             ("trashed_ms", "INTEGER"),
         ] {
@@ -134,30 +135,43 @@ impl Library {
     }
 
     pub fn used_bytes(&self) -> Result<u64, String> {
+        let (ready, pending) = self.library_bytes()?;
+        Ok(ready.saturating_add(pending))
+    }
+
+    fn library_bytes(&self) -> Result<(u64, u64), String> {
         checked(self.db.query_row(
-            "SELECT COALESCE(SUM(bytes),0) FROM clips WHERE ready=1",
+            "SELECT COALESCE(SUM(bytes) FILTER (WHERE ready=1),0),
+                    COALESCE(SUM(bytes) FILTER (WHERE ready=0 AND media_sha256 IS NOT NULL
+                        AND typeof(bytes)='integer' AND bytes>0),0)
+             FROM clips",
             [],
-            |r| r.get::<_, i64>(0),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as u64,
+                    r.get::<_, i64>(1)?.max(0) as u64,
+                ))
+            },
         ))
-        .map(|n| n.max(0) as u64)
     }
 
     pub fn enforce_budget(&self, gib: u32, newest: &str) -> Result<u64, String> {
-        let mut used = self.used_bytes()?;
+        // Report deferred saves, but never evict a recording to pay for one.
+        let (mut used, pending) = self.library_bytes()?;
         while gib > 0 && used > u64::from(gib) * (1 << 30) {
-            let item: Option<(String, i64)> = checked(
+            let item: Option<(String, i64, bool)> = checked(
                 self.db
                     .query_row(
-                        "SELECT id,bytes FROM clips
+                        "SELECT id,bytes,trashed<2 FROM clips
                  WHERE ready=1 AND id!=?1 AND kind IN ('clip','session','screenshot')
                    AND NOT EXISTS (SELECT 1 FROM favorites WHERE clip_id=clips.id)
                  ORDER BY trashed DESC,created_ms,id LIMIT 1",
                         [newest],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional(),
             )?;
-            let Some((id, size)) = item else {
+            let Some((id, size, newly_reserved)) = item else {
                 break;
             };
             // A favorite may have been set since the eviction candidate was selected.
@@ -169,10 +183,10 @@ impl Library {
             {
                 continue;
             }
-            self.purge(&id)?;
+            self.purge_item(&id, newly_reserved)?;
             used = used.saturating_sub(size.max(0) as u64);
         }
-        Ok(used)
+        Ok(used.saturating_add(pending))
     }
 
     pub fn favorite(&self, id: &str, enabled: bool) -> Result<(), String> {
@@ -293,12 +307,24 @@ impl Library {
     }
 
     pub fn purge(&self, id: &str) -> Result<(), String> {
-        let (filename, bytes): (String, u64) = checked(
+        self.purge_item(id, false)
+    }
+
+    fn purge_item(&self, id: &str, newly_reserved: bool) -> Result<(), String> {
+        let (filename, bytes, retry, mut digest) = checked(
             self.db
                 .query_row(
-                    "SELECT filename,bytes FROM clips WHERE id=?1 AND ready=1 AND trashed IN(1,2)",
+                    "SELECT filename,bytes,trashed=2,media_sha256 FROM clips
+                     WHERE id=?1 AND ready=1 AND trashed IN(1,2)",
                     [id],
-                    |row| Ok((row.get(0)?, queries::get_u64(row, 1)?)),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            queries::get_u64(row, 1)?,
+                            row.get::<_, bool>(2)?,
+                            row.get::<_, Option<[u8; 32]>>(3)?,
+                        ))
+                    },
                 )
                 .optional(),
         )?
@@ -308,15 +334,30 @@ impl Library {
         }
         let media = self.managed_dir("media")?.join(filename);
         let thumb = self.managed_dir("thumbnails")?.join(format!("{id}.jpg"));
-        checked(
-            self.db
-                .execute("UPDATE clips SET trashed=2 WHERE id=?1", [id]),
-        )?;
         let staged =
             id.starts_with("Screenshot-") || id.starts_with("Import-") || id.starts_with("Edit-");
         let remove_media = !staged || checked(media_exists(&media, bytes))?;
+        if staged && remove_media {
+            // Legacy ready rows can pin the file on the initial request, never
+            // on a retry after the original may already have been deleted.
+            if retry && !newly_reserved && digest.is_none() {
+                return Err("Cannot verify the original file for a pending deletion".into());
+            }
+            let actual = checked(media_digest(&media, bytes))?;
+            if digest.is_some_and(|expected| actual != expected) {
+                return Err("Library media changed before deletion".into());
+            }
+            digest = Some(actual);
+        }
+        checked(self.db.execute(
+            "UPDATE clips SET trashed=2,media_sha256=?2 WHERE id=?1",
+            params![id, digest],
+        ))?;
         if staged {
-            checked(remove_staging_alias(&media))?;
+            checked(remove_staging_alias(&media.with_extension("part"), &media))?;
+            if id.starts_with("Screenshot-") {
+                checked(remove_staging_alias(&media.with_extension("part2"), &media))?;
+            }
         }
         if remove_media {
             checked(delete_managed(&media))?;
@@ -359,12 +400,17 @@ impl Library {
         &self,
         clip: &Clip,
         filename: &str,
-        ready: bool,
+        staging: Option<&Path>,
         digest: Option<&[u8]>,
     ) -> Result<(), String> {
+        let output = checked(
+            staging
+                .map(|path| media_digest(path, clip.bytes))
+                .transpose(),
+        )?;
         checked(self.db.execute(
-            "INSERT INTO clips (id, title, filename, kind, duration_ms, created_ms, bytes, ready, source_sha256, game)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO clips (id, title, filename, kind, duration_ms, created_ms, bytes, ready, source_sha256, game, media_sha256)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 clip.id,
                 clip.title,
@@ -373,20 +419,25 @@ impl Library {
                 checked(i64::try_from(clip.duration_ms))?,
                 checked(i64::try_from(clip.created_ms))?,
                 checked(i64::try_from(clip.bytes))?,
-                ready,
+                staging.is_none(),
                 digest,
                 clip.game,
+                output,
             ],
         ))?;
         Ok(())
     }
 
     fn publish(&self, clip: &Clip, staging: &Path) -> Result<(), String> {
-        if !checked(media_exists(staging, clip.bytes))? {
-            return Err("Staged media disappeared before publication".into());
-        }
-        checked(files::publish_staged(staging, &clip.path))?;
-        self.finish_publish(&clip.id, &clip.path)
+        checked(media_exists(staging, clip.bytes))
+            .and_then(|present| {
+                if !present {
+                    return Err("The staging file is missing".into());
+                }
+                checked(files::publish_staged(staging, &clip.path))
+            })
+            .and_then(|()| self.finish_publish(&clip.id, &clip.path))
+            .map_err(|error| format!("Save pending. The next library scan will retry it. {error}"))
     }
 
     fn finish_publish(&self, id: &str, path: &Path) -> Result<(), String> {

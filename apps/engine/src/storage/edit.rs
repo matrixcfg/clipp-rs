@@ -116,7 +116,7 @@ impl Library {
                         game_icon: None,
                         bookmarks_ms: marks,
                     };
-                    if let Err(error) = self.insert(&clip, &filename, false, None) {
+                    if let Err(error) = self.insert(&clip, &filename, Some(&staging), None) {
                         if !clip.path.exists() && !clip.bookmarks_ms.is_empty() {
                             let _ = fs::remove_file(sidecar);
                         }

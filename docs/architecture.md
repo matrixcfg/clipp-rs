@@ -187,6 +187,12 @@ Permanent deletion journals the operation and removes only managed
 library files. Startup reconciles pending imports, captures and deletions.
 [Library](../apps/engine/src/storage/mod.rs) · [Job queues](../apps/engine/src/work.rs) · [Files and backups](data-and-privacy.md)
 
+The journal fingerprints the staged output of imports, edits and screenshots.
+Recovery checks that fingerprint before accepting a published file or retrying
+deletion. New screenshots use `.part2` until publication. A legacy screenshot
+`.part` without a journal row could be either an interrupted save or a leftover
+link to a deleted image. Startup leaves it in place without indexing it.
+
 ### Clip editing
 
 The dashboard samples the filmstrip with bounded, local FFmpeg seeks. While

@@ -17,7 +17,7 @@ pub(crate) fn take(ffmpeg: &Path, selector: Selector, path: &Path) -> Result<(),
         return Err("Screenshot staging file already exists".into());
     }
     selector.check().map_err(|e| e.to_string())?;
-    // Recovery may publish a .part file even if the engine dies before indexing it.
+    // Recovery may publish a staged frame even if the engine dies before indexing it.
     let pending = path.with_extension("capture");
     let desktop = super::desktop::select(selector).map_err(|e| e.to_string())?;
     let output = if desktop.is_some() || matches!(selector, Selector::Window(_)) {

@@ -23,21 +23,30 @@ impl Library {
         let mut digest = Sha256::new();
         checked(io::copy(&mut locked_source, &mut digest))?;
         let digest: [u8; 32] = digest.finalize().into();
-        let duplicate: Option<(bool, i64)> = checked(
+        let duplicate: Option<(bool, i64, String)> = checked(
             self.db
                 .query_row(
-                    "SELECT ready, trashed FROM clips WHERE source_sha256=?1",
+                    "SELECT ready, trashed, id FROM clips WHERE source_sha256=?1",
                     [&digest[..]],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional(),
         )?;
         match duplicate {
-            Some((true, 0)) => return Ok(false),
-            Some((_, 1)) => {
+            Some((true, 0, _)) => return Ok(false),
+            Some((_, 1, _)) => {
                 return Err("This video is already in Trash. Restore it to re-add it.".into());
             }
-            Some((_, 2)) => return Err("This video is pending permanent deletion.".into()),
+            Some((_, 2, _)) => return Err("This video is pending permanent deletion.".into()),
+            Some((false, 0, id)) => {
+                if self
+                    .recover_pending(&self.managed_dir("media")?, &id)
+                    .map_err(|e| format!("This import is still pending library recovery. {e}"))?
+                {
+                    return Ok(true);
+                }
+                return Err("The pending import's files are missing.".into());
+            }
             Some(_) => return Err("This import is pending library recovery.".into()),
             None => (),
         }
@@ -84,7 +93,7 @@ impl Library {
                 trashed: false,
                 bookmarks_ms: Vec::new(),
             };
-            self.insert(&clip, &filename, false, Some(&digest))?;
+            self.insert(&clip, &filename, Some(&staging), Some(&digest))?;
             Ok(clip)
         })();
         drop(locked_source);
@@ -145,7 +154,7 @@ impl Library {
             bookmarks_ms: Vec::new(),
         };
         self.try_thumbnail(&clip.id, &clip.path);
-        self.insert(&clip, filename, true, None)?;
+        self.insert(&clip, filename, None, None)?;
         Ok(())
     }
 
