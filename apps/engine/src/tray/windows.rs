@@ -16,7 +16,7 @@ use std::{
         Arc, Mutex,
         mpsc::{self, SyncSender},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -86,6 +86,20 @@ fn native(chord: Chord) -> (u32, u32) {
     };
     (mods, key)
 }
+fn hotkey_action(keys: &Keys, id: WPARAM, chord: LPARAM) -> u32 {
+    // A provisional registration can leave a message queued after rollback.
+    let slot = id.wrapping_sub(1);
+    let Some(Some(binding)) = keys.get(slot) else {
+        return 0;
+    };
+    let (mods, key) = native(*binding);
+    // MOD_NOREPEAT controls registration, not the physical chord in WM_HOTKEY.
+    let received = chord as u32 | MOD_NOREPEAT;
+    if received != (key << 16) | mods {
+        return 0;
+    }
+    [2, 3, 5, 6, 7, 8][slot]
+}
 fn replace(hwnd: HWND, keys: Keys) -> Result<()> {
     for i in 1..=keys.len() as i32 {
         unsafe { UnregisterHotKey(hwnd, i) };
@@ -128,10 +142,12 @@ impl Tray {
         unsafe { SetEvent(self.wake.as_raw_handle()) != 0 }
     }
     pub fn bind(&self, settings: &clipp_protocol::Settings) -> Result<()> {
+        let keys = bindings(settings)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
         self.commands
-            .bind(bindings(settings)?, Duration::from_secs(3), || {
-                self.signal()
-            })
+            .bind(keys, deadline, || self.signal())?
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?
+            .map_err(anyhow::Error::msg)
     }
     pub fn notify(&self, s: &str) {
         self.commands.notify(s, || self.signal());
@@ -203,7 +219,7 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
             let hwnd = CreateWindowExW(
                 0,
                 name.as_ptr(),
-                wide("clipp-rs Engine").as_ptr(),
+                windows_sys::w!("clipp-rs Engine"),
                 0,
                 0,
                 0,
@@ -218,7 +234,7 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
                 let _ = ready.send(Err(std::io::Error::last_os_error().to_string()));
                 return;
             }
-            let explorer = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+            let explorer = RegisterWindowMessageW(windows_sys::w!("TaskbarCreated"));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, explorer as isize);
             let mut data = NOTIFYICONDATAW {
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -287,15 +303,7 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
                 }
                 let action = match msg.message {
                     WM_QUIT => break,
-                    WM_HOTKEY => match msg.wParam {
-                        1 => 2,
-                        2 => 3,
-                        3 => 5,
-                        4 => 6,
-                        5 => 7,
-                        6 => 8,
-                        _ => 0,
-                    },
+                    WM_HOTKEY => hotkey_action(&keys, msg.wParam, msg.lParam),
                     WM_COMMAND => msg.wParam as u32 & 0xffff,
                     SHOW_MENU => {
                         let state = *current.lock().unwrap();
@@ -349,10 +357,16 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
 
 #[test]
 fn function_key_maps_to_win32_registration() {
-    assert_eq!(
-        native(super::chord("Ctrl+Alt+F8").unwrap().unwrap()),
-        (MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 119)
-    )
+    let keys = super::validate("F7", "Ctrl+Alt+F8", "", "").unwrap();
+    let mods = MOD_CONTROL | MOD_ALT;
+    assert_eq!(native(keys[1].unwrap()), (mods | MOD_NOREPEAT, 119));
+    let chord = (119 << 16) | mods as LPARAM;
+    assert_eq!(hotkey_action(&keys, 2, chord), 3);
+    assert_eq!(hotkey_action(&keys, 2, chord | MOD_NOREPEAT as LPARAM), 3);
+    assert_eq!(hotkey_action(&keys, 2, chord ^ MOD_ALT as LPARAM), 0);
+    for id in [0, 1, 3, 7, usize::MAX] {
+        assert_eq!(hotkey_action(&keys, id, chord), 0);
+    }
 }
 
 pub(crate) fn recording_sound() {

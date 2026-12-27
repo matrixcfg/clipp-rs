@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use std::{
     collections::VecDeque,
     sync::{Mutex, mpsc},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 pub(super) enum Command {
@@ -44,22 +44,19 @@ impl Commands {
     pub(super) fn bind(
         &self,
         keys: Keys,
-        timeout: Duration,
+        deadline: Instant,
         wake: impl FnOnce() -> bool,
-    ) -> Result<()> {
+    ) -> Result<mpsc::Receiver<Result<(), String>>> {
         // A zero-capacity send succeeds only if the controller accepted the
         // result. A buffered reply can race a timeout and commit a late edit.
         let (reply, result) = mpsc::sync_channel(0);
-        let deadline = Instant::now() + timeout;
         let edit = Edit {
             keys,
             deadline,
             reply,
         };
         self.push(Command::Bind(edit), wake)?;
-        result
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?
-            .map_err(anyhow::Error::msg)
+        Ok(result)
     }
 
     pub(super) fn notify(&self, text: &str, wake: impl FnOnce() -> bool) {
@@ -147,8 +144,9 @@ impl Edit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tray::validate;
-    use std::{cell::Cell, thread};
+    use crate::tray::{validate, windows::hotkey_action};
+    use std::{cell::Cell, thread, time::Duration};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F7, VK_F8};
 
     const TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -161,15 +159,15 @@ mod tests {
         active: &mut Keys,
         requested: Keys,
         replace: impl FnMut(Keys) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<(), String> {
+        let result = commands
+            .bind(requested, Instant::now() + TIMEOUT, || true)
+            .unwrap();
+        let Some(Command::Bind(edit)) = commands.next() else {
+            panic!("missing edit")
+        };
         thread::scope(|scope| {
-            let (wake, ready) = mpsc::channel();
-            let client =
-                scope.spawn(move || commands.bind(requested, TIMEOUT, || wake.send(()).is_ok()));
-            ready.recv_timeout(TIMEOUT).unwrap();
-            let Some(Command::Bind(edit)) = commands.next() else {
-                panic!("missing edit")
-            };
+            let client = scope.spawn(move || result.recv_timeout(TIMEOUT).unwrap());
             assert_eq!(edit.apply(active, replace), None);
             client.join().unwrap()
         })
@@ -179,7 +177,11 @@ mod tests {
     fn failed_wakes_leave_capacity_for_retries_and_keep_older_notices() {
         let commands = Commands::new();
         let mut active = keys("F7");
-        assert!(commands.bind(keys("F8"), TIMEOUT, || false).is_err());
+        assert!(
+            commands
+                .bind(keys("F8"), Instant::now() + TIMEOUT, || false)
+                .is_err()
+        );
         bind(&commands, &mut active, keys("F9"), |new| {
             assert_eq!(new, keys("F9"));
             Ok(())
@@ -206,7 +208,13 @@ mod tests {
     fn queued_timeout_cannot_register_or_block_a_retry() {
         let commands = Commands::new();
         let mut active = keys("F7");
-        let expire = || assert!(commands.bind(keys("F8"), Duration::ZERO, || true).is_err());
+        let expire = || {
+            let result = commands.bind(keys("F8"), Instant::now(), || true).unwrap();
+            assert_eq!(
+                result.recv_timeout(Duration::ZERO),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+        };
         expire();
         let Some(Command::Bind(edit)) = commands.next() else {
             panic!("missing edit")
@@ -221,12 +229,18 @@ mod tests {
     #[test]
     fn abandoning_an_in_flight_edit_restores_the_previous_shortcuts() {
         for restore_fails in [false, true] {
-            let (reply, result) = mpsc::sync_channel(0);
-            let edit = Edit {
-                keys: keys("F8"),
-                deadline: Instant::now() + TIMEOUT,
-                reply,
+            let commands = Commands::new();
+            let result = commands
+                .bind(keys("F8"), Instant::now() + TIMEOUT, || true)
+                .unwrap();
+            let Some(Command::Bind(edit)) = commands.next() else {
+                panic!("missing edit")
             };
+            // Until the controller receives, a successful edit cannot be acknowledged.
+            assert!(matches!(
+                edit.reply.try_send(Ok(())),
+                Err(mpsc::TrySendError::Full(_))
+            ));
             let mut receiver = Some(result);
             let mut active = keys("F7");
             let mut calls = Vec::new();
@@ -243,6 +257,7 @@ mod tests {
                 Ok(())
             });
             assert_eq!(calls, [keys("F8"), keys("F7")]);
+            assert_eq!(hotkey_action(&active, 1, (VK_F8 as isize) << 16), 0);
             assert_eq!(
                 active,
                 if restore_fails {
@@ -257,26 +272,27 @@ mod tests {
 
     #[test]
     fn registration_errors_report_failed_restoration_and_clear_inactive_keys() {
+        // F8 can already have posted a message when the second registration fails.
+        let requested = validate("F8", "F9", "", "").unwrap();
         for restore_fails in [false, true] {
             let mut active = keys("F7");
             let mut calls = Vec::new();
-            let error = bind(&Commands::new(), &mut active, keys("F8"), |new| {
+            let error = bind(&Commands::new(), &mut active, requested, |new| {
                 calls.push(new);
-                ensure!(new != keys("F8"), "busy");
+                ensure!(new != requested, "busy");
                 ensure!(!restore_fails, "restore failed");
                 Ok(())
             })
             .unwrap_err();
-            assert_eq!(calls, [keys("F8"), keys("F7")]);
+            assert_eq!(calls, [requested, keys("F7")]);
+            assert_eq!(hotkey_action(&active, 1, (VK_F8 as isize) << 16), 0);
             if restore_fails {
                 assert_eq!(active, Keys::default());
-                assert_eq!(
-                    error.to_string(),
-                    "busy; previous shortcuts could not be restored"
-                );
+                assert_eq!(error, "busy; previous shortcuts could not be restored");
             } else {
                 assert_eq!(active, keys("F7"));
-                assert_eq!(error.to_string(), "busy");
+                assert_eq!(hotkey_action(&active, 1, (VK_F7 as isize) << 16), 2);
+                assert_eq!(error, "busy");
             }
         }
     }
@@ -318,22 +334,13 @@ mod tests {
     #[test]
     fn owner_exit_releases_the_waiter_and_retires_the_window() {
         let commands = Commands::new();
-        thread::scope(|scope| {
-            let (wake, ready) = mpsc::channel();
-            let sender = &commands;
-            let client =
-                scope.spawn(move || sender.bind(keys("F8"), TIMEOUT, || wake.send(()).is_ok()));
-            ready.recv_timeout(TIMEOUT).unwrap();
-            commands.disconnect();
-            let error = client.join().unwrap().unwrap_err();
-            assert_eq!(
-                error.downcast_ref(),
-                Some(&mpsc::RecvTimeoutError::Disconnected)
-            );
-        });
+        let deadline = Instant::now() + TIMEOUT;
+        let result = commands.bind(keys("F8"), deadline, || true).unwrap();
+        commands.disconnect();
+        assert_eq!(result.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         assert!(
             commands
-                .bind(keys("F9"), TIMEOUT, || panic!("retired"))
+                .bind(keys("F9"), deadline, || panic!("retired"))
                 .is_err()
         );
         commands.stop(
