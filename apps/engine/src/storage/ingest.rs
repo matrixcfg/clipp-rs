@@ -55,7 +55,7 @@ impl Library {
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
             if mp4 && input.mov && input.h264 && input.aac {
-                checked(copy_new(&source, &staging))?;
+                checked(copy_new(&source, &staging, None))?;
             } else {
                 self.normalize(&source, &staging, &input)?;
                 checked(
@@ -181,7 +181,7 @@ impl Library {
             return Err(format!("Choose a .{extension} destination file"));
         }
         let staging = parent.join(format!(".clipp-export-{}.part", unique_suffix()));
-        checked(copy_new(&clip.path, &staging))?;
+        checked(copy_new(&clip.path, &staging, Some(&target)))?;
         let result = checked(publish_new(&staging, &target));
         if result.is_err() {
             let _ = fs::remove_file(staging);
