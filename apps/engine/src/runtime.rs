@@ -114,6 +114,8 @@ impl Engine {
     }
     fn commit_update(&mut self, handoff: updates::Prepared) -> Result<()> {
         self.capture.check_update_exports(false)?;
+        #[cfg(target_os = "macos")]
+        let check_installation = handoff.resume_guard()?;
         let prior = self.capture.state();
         let stopped = self.capture.stop();
         let saved = self.collect();
@@ -124,7 +126,15 @@ impl Engine {
             self.media.flush()?;
             handoff.commit()
         })();
-        if commit.is_err() && prior.active {
+        updates::resume_after_failure(commit, || {
+            // Even idle automatic replay could start a new encoder on the
+            // next game detection tick. Pause it if the old bundle is gone.
+            #[cfg(target_os = "macos")]
+            check_installation()
+                .map_err(|error| replay::restart_failed(&self.root, &mut self.settings, error))?;
+            if !prior.active {
+                return Ok(());
+            }
             let (settings, _) = effective(&self.settings, self.selected_window.as_deref());
             self.capture
                 .start(&settings, self.selected_window.as_deref())
@@ -132,8 +142,8 @@ impl Engine {
             if prior.recording {
                 self.capture.start_session()?;
             }
-        }
-        commit
+            Ok(())
+        })
     }
     fn note(&mut self, text: String) {
         // Keep the reason recording stopped visible after a recovered session is indexed.

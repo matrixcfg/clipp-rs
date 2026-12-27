@@ -250,6 +250,18 @@ impl Prepared {
         Ok(())
     }
 
+    // The recorder keeps paths to the old bundle's media tools. Keep its
+    // directory open across commit so a Finder replacement at the same path
+    // cannot supply those tools after an interrupted swap or failed rollback.
+    pub fn resume_guard(&self) -> Result<impl FnOnce() -> Result<()> + use<>> {
+        let installed = self.installed.clone();
+        let original = self.original.try_clone()?;
+        Ok(move || {
+            check_directory(&installed, &original)
+                .context("Reopen the original application before recording")
+        })
+    }
+
     pub fn commit(self) -> Result<()> {
         self.alive()?;
         self.replace(|app| {

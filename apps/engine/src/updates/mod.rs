@@ -114,6 +114,31 @@ pub enum Completion {
     Prepared(Prepared),
 }
 
+// Recovery may itself fail. Keep the original error first, especially when
+// it contains the only instructions for restoring a saved application.
+pub(crate) fn resume_after_failure(
+    commit: Result<()>,
+    resume: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let Err(error) = commit else { return Ok(()) };
+    if let Err(restart) = resume() {
+        return Err(restart.context(format!("{error:#}. Could not resume capture")));
+    }
+    Err(error)
+}
+
+#[test]
+fn failed_capture_restart_keeps_the_update_recovery_instructions() -> Result<()> {
+    resume_after_failure(Ok(()), || panic!("Restarted after a successful update"))?;
+    let result = resume_after_failure(Err(anyhow::anyhow!("Restore backup.app manually")), || {
+        bail!("The session could not restart")
+    });
+    let text = format!("{:#}", result.unwrap_err());
+    assert!(text.starts_with("Restore backup.app manually"));
+    assert!(text.contains("The session could not restart"));
+    Ok(())
+}
+
 #[derive(Default)]
 struct Progress {
     received: AtomicU64,

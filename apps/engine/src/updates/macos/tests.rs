@@ -31,6 +31,7 @@ fn disk_image_snapshot_is_private_and_rejects_redirects() -> Result<()> {
 fn failed_relaunch_restores_the_original_bundle() -> Result<()> {
     let root = tempfile::tempdir()?;
     let job = prepare_test(root.path())?;
+    let check_installation = job.resume_guard()?;
     let installed = job.installed.clone();
     let mut attempted = false;
     let result = job.replace(|path| {
@@ -39,6 +40,7 @@ fn failed_relaunch_restores_the_original_bundle() -> Result<()> {
         bail!("Launch failed")
     });
     assert!(attempted && result.is_err());
+    check_installation()?;
     assert_eq!(fs::read(installed.join("version"))?, b"old");
     Ok(())
 }
@@ -48,6 +50,7 @@ fn replacement_and_rollback_both_preserve_an_unrelated_application() -> Result<(
     for before_launch in [true, false] {
         let root = tempfile::tempdir()?;
         let job = prepare_test(root.path())?;
+        let check_installation = job.resume_guard()?;
         let installed = job.installed.clone();
         let backup = job.staging.path().join(BUNDLE);
         let moved = root.path().join("moved.app");
@@ -65,7 +68,15 @@ fn replacement_and_rollback_both_preserve_an_unrelated_application() -> Result<(
             substitute()?;
             bail!("Launch interrupted")
         });
-        assert!(result.is_err());
+        let result = super::super::resume_after_failure(result, || {
+            check_installation()?;
+            panic!("Started media tools in an unrelated application")
+        });
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("Reopen the original application"));
+        if !before_launch {
+            assert!(message.contains(&backup.display().to_string()));
+        }
         assert_eq!(fs::read(installed.join("version"))?, b"unrelated");
         let old = if before_launch { moved } else { backup };
         assert_eq!(fs::read(old.join("version"))?, b"old");
