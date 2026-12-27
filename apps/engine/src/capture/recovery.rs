@@ -68,6 +68,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transport_pins_cannot_replace_missing_fragments_during_recovery() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let jobs = root.path().join("spool/jobs");
+        let id = spool::id();
+        let run = root.path().join("spool/runs").join(&id);
+        fs::create_dir_all(&jobs)?;
+        fs::create_dir_all(&run)?;
+        let job = Job::create(&jobs, "Session", id, 7, None, None)?;
+        fs::write(job.dir.join("p000000007.ts"), b"wrong format")?;
+        fs::write(run.join("init.mp4"), b"decoder configuration")?;
+        fs::write(run.join("p000000008.m4s"), b"surviving fragment")?;
+
+        let capture = Capture::new(root.path().to_owned(), root.path().to_owned())?;
+        assert!(capture.jobs[0].failed);
+        assert_eq!(capture.jobs[0].next, 7);
+        assert_eq!(
+            fs::read(job.dir.join("init.mp4"))?,
+            b"decoder configuration"
+        );
+        assert_eq!(fs::read(run.join("p000000008.m4s"))?, b"surviving fragment");
+        Ok(())
+    }
+
+    #[test]
     fn recovery_protects_the_run_until_a_gap_is_repaired() -> Result<()> {
         let root = tempfile::tempdir()?;
         let spool = root.path().join("spool");

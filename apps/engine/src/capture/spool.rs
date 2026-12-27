@@ -212,9 +212,9 @@ impl Job {
         ensure!(end > start as f64, "No completed GOP survived");
         self.finish_at(end)?;
 
-        // A pin can disappear during the run scan or the durable intent write.
-        // Check the job afresh before allowing cleanup of the surviving run.
-        let segments = Segments::on_disk(&self.dir);
+        // A pin can disappear during the durable write. Check the job afresh
+        // and use the same format for both the prefix and any missing parts.
+        let segments = self.pin_format(run)?;
         // Entries can arrive in any order. Cap the cache at one day of
         // one-second segments, regardless of the highest index on disk.
         let limit = end.ceil() as u32;
@@ -228,17 +228,10 @@ impl Job {
             }
         });
 
-        // Fall back to pin() on scan errors or format changes. Pinning init.mp4
-        // from the run can switch a transport job to fragmented MP4.
-        let prefix = pinned.iter().take_while(|&&present| present).count() as u32;
-        if scan.is_ok()
-            && prefix > 0
-            && segments == Segments::on_disk(&self.dir)
-            && (segments == Segments::Fragmented || !run.join(INIT).is_file())
-        {
-            self.next = start + prefix;
+        if scan.is_ok() {
+            self.next = start + pinned.iter().take_while(|&&present| present).count() as u32;
         }
-        self.pin(run, closed)
+        self.pin_parts(run, segments, limit)
     }
     pub fn finish_at(&mut self, time: f64) -> Result<()> {
         let end = self.intent.end.replace(time);
@@ -280,12 +273,20 @@ impl Job {
         if self.next >= limit {
             return Ok(());
         }
+        let segments = self.pin_format(run)?;
+        self.pin_parts(run, segments, limit)
+    }
+
+    fn pin_format(&self, run: &Path) -> Result<Segments> {
         // Pin decoder configuration before any fragment, including on a
         // nonzero replay cut. Recovery can then operate without the live run.
         if run.join(INIT).is_file() {
             pin_file(run, &self.dir, INIT)?;
         }
-        let segments = Segments::on_disk(&self.dir);
+        Ok(Segments::on_disk(&self.dir))
+    }
+
+    fn pin_parts(&mut self, run: &Path, segments: Segments, limit: u32) -> Result<()> {
         while self.next < limit {
             pin_file(run, &self.dir, &segments.part(self.next))?;
             self.next += 1;
