@@ -54,7 +54,12 @@ pub(super) struct Prepared {
     audio: audio::Inputs,
 }
 
-pub(super) fn prepare(_tools: &Path, selector: Selector, settings: &Settings) -> Result<Prepared> {
+pub(super) fn prepare(
+    _tools: &Path,
+    selector: Selector,
+    settings: &Settings,
+    _selected: Option<&Binding>,
+) -> Result<Prepared> {
     ensure!(
         !settings.encoding.unwrap_or_default().format.hdr(),
         "Choose an SDR format for Linux capture"

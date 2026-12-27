@@ -1,14 +1,8 @@
 pub(crate) mod games;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(target_os = "linux")]
-use linux as platform;
-#[cfg(target_os = "linux")]
-pub(crate) use linux::display;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(target_os = "macos")]
-use macos as platform;
 mod progress;
 mod recovery;
 mod spool;
@@ -16,14 +10,22 @@ mod spool;
 mod unix;
 #[cfg(windows)]
 mod windows;
-pub(crate) use platform::{
-    Binding, GameFinder, Selector, WindowOffers, available_space, can_resume_auto_game,
-    replay_policy, screenshot,
-};
+
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::display;
+#[cfg(target_os = "macos")]
+use macos as platform;
 #[cfg(windows)]
 use windows as platform;
 #[cfg(windows)]
 pub use windows::worker;
+
+pub(crate) use platform::{
+    Binding, GameFinder, Selector, WindowOffers, available_space, can_resume_auto_game,
+    replay_policy, screenshot,
+};
 
 pub(crate) const FREE_SPACE_RESERVE: u64 = 256 << 20;
 
@@ -209,13 +211,7 @@ impl Capture {
             available_space(&self.spool)? > FREE_SPACE_RESERVE,
             "Capture needs at least 256 MiB free"
         );
-        let input = platform::prepare(
-            &self.tools,
-            selector,
-            settings,
-            #[cfg(target_os = "macos")]
-            selected,
-        )?;
+        let input = platform::prepare(&self.tools, selector, settings, selected)?;
         let format = settings.encoding.unwrap_or_default().format;
         let mut failures = Vec::new();
         for name in platform::candidates(settings) {
@@ -576,11 +572,7 @@ impl Capture {
 
     pub fn status_for_target(&mut self, target: &str, selected: Option<&Binding>) -> Value {
         let mut status = self.status();
-        #[cfg(any(windows, target_os = "macos"))]
-        let games = true;
-        #[cfg(target_os = "linux")]
-        let games = !crate::linux::wayland();
-        status["game_detection"] = games.into();
+        status["game_detection"] = GameFinder::available().into();
         let selector =
             Self::source(self.run.as_ref().map(|run| run.selector), target, selected).ok();
         if let Some((exe, game)) = self.detector.status_game(selector) {

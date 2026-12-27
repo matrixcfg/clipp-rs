@@ -46,7 +46,12 @@ pub(super) fn sources(
     })
 }
 
-pub(super) fn prepare(tools: &Path, selector: Selector, _settings: &Settings) -> Result<Selector> {
+pub(super) fn prepare(
+    tools: &Path,
+    selector: Selector,
+    _settings: &Settings,
+    _selected: Option<&Binding>,
+) -> Result<Selector> {
     let tool = tools.join(clipp_protocol::media::executable("ffmpeg"));
     ensure!(
         tool.is_file()

@@ -253,7 +253,7 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
-    pub(crate) fn game_ended(&self) -> bool {
+    pub(super) fn game_ended(&self) -> bool {
         // A live window with a stopped stream (Stop Sharing, a device
         // disconnect or an encoder failure) is not a normal game exit.
         !self.alive() && unsafe { clipp_screen_access() }
@@ -377,6 +377,10 @@ pub(crate) struct GameFinder {
 }
 
 impl GameFinder {
+    pub(crate) fn available() -> bool {
+        true
+    }
+
     pub fn find(
         &mut self,
         _offers: &WindowOffers,
