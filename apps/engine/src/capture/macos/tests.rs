@@ -25,6 +25,7 @@ unsafe extern "C" {
     ) -> bool;
     fn clipp_talk_fixture() -> bool;
     fn clipp_talk_gap_fixture(key: u16) -> bool;
+    fn clipp_talk_clock_fixture() -> bool;
     fn clipp_audio_start_fixture() -> bool;
     fn clipp_png_fixture(fd: i32) -> bool;
     fn clipp_frame_status_fixture(context: *mut std::ffi::c_void) -> bool;
@@ -60,6 +61,12 @@ fn push_to_talk_rejects_audio_between_unobserved_release_and_repress() {
         // SAFETY: synthetic event counts and timestamps, no desktop input.
         assert!(unsafe { clipp_talk_gap_fixture(key) }, "key {key:#x}");
     }
+}
+
+#[test]
+fn push_to_talk_checks_queued_packets_on_the_stream_clock_and_mutes_without_it() {
+    // SAFETY: a synthetic CoreMedia timebase without a device or stream.
+    assert!(unsafe { clipp_talk_clock_fixture() });
 }
 
 fn packet(allowed: bool, late: bool, resample: bool, cycles: u32) -> [f32; 480 * 2] {
