@@ -88,6 +88,11 @@ private PipeWire server and a simulated ScreenCast portal. It checks rejected
 grants, display restore tokens, window replay and source loss using a test
 pattern. Check the real permission dialog separately on your desktop.
 
+For a reproducible headless setup, use PipeWire 1.6.2 and WirePlumber 0.5.13
+(Ubuntu 26.04). On Debian 13 with PipeWire 1.4.2, the synthetic video source
+can exit when the recorder disconnects, breaking the next grant. Ubuntu 24.04's
+WirePlumber lacks the required policy profile.
+
 ```sh
 cargo build --locked -p clipp-engine
 scripts/test-wayland.sh

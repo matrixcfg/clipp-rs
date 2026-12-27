@@ -11,6 +11,23 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(super) fn media_tools() -> (PathBuf, PathBuf) {
+    #[cfg(target_os = "linux")]
+    let dir = crate::media_process::media_dir().unwrap();
+    #[cfg(not(target_os = "linux"))]
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/media");
+    let tool = |name| {
+        let path = dir.join(clipp_protocol::media::executable(name));
+        assert!(
+            path.is_file(),
+            "Missing {}. Fetch the media tools before running tests.",
+            path.display()
+        );
+        path
+    };
+    (tool("ffmpeg"), tool("ffprobe"))
+}
+
 #[test]
 fn game_filter_counts_before_paging_and_preserves_older_libraries() {
     let dir = tempfile::tempdir().unwrap();
@@ -282,23 +299,6 @@ fn original_export_conflict_does_not_hide_source_or_staging_errors() {
     let error = copy_new(&source, &missing, Some(&target)).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
     assert_eq!(fs::read(&target).unwrap(), b"keep");
-}
-
-pub(super) fn media_tools() -> (PathBuf, PathBuf) {
-    #[cfg(target_os = "linux")]
-    let dir = crate::media_process::media_dir().unwrap();
-    #[cfg(not(target_os = "linux"))]
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/media");
-    let tool = |name| {
-        let path = dir.join(clipp_protocol::media::executable(name));
-        assert!(
-            path.is_file(),
-            "Missing {}. Fetch the media tools before running tests.",
-            path.display()
-        );
-        path
-    };
-    (tool("ffmpeg"), tool("ffprobe"))
 }
 
 #[test]
