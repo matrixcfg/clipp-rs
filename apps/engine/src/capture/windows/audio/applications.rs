@@ -32,9 +32,20 @@ struct Source {
     gain: f32,
     packets: VecDeque<Packet>,
 }
-struct Apartment;
+struct Apartment(std::marker::PhantomData<*mut ()>);
+
+impl Apartment {
+    fn mta() -> Result<Self> {
+        wasapi::initialize_mta()
+            .ok()
+            .context("Initializing WASAPI multithreaded apartment")?;
+        Ok(Self(std::marker::PhantomData))
+    }
+}
+
 impl Drop for Apartment {
     fn drop(&mut self) {
+        // The guard stays on the initializing thread and outlives its audio clients.
         unsafe {
             wasapi::deinitialize();
         }
@@ -42,11 +53,7 @@ impl Drop for Apartment {
 }
 
 pub(in crate::capture) fn active_applications() -> Result<Vec<clipp_protocol::Choice>> {
-    let _apartment = if wasapi::initialize_mta().is_ok() {
-        Some(Apartment)
-    } else {
-        None
-    };
+    let _apartment = Apartment::mta().ok();
     let devices = wasapi::DeviceEnumerator::new()?.get_device_collection(Direction::Render)?;
     let mut paths = std::collections::BTreeSet::new();
     for device in (&devices).into_iter().flatten() {
@@ -98,7 +105,8 @@ pub(super) struct ProcessMix {
     epoch: u64,
     origin: Instant,
     scratch: Vec<u8>,
-    apartment: Option<Apartment>,
+    // Fields drop in declaration order. Release all sources before COM.
+    _apartment: Apartment,
 }
 impl ProcessMix {
     pub fn new(
@@ -106,18 +114,27 @@ impl ProcessMix {
         game: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
         game_volume: Option<u8>,
         origin: Instant,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let apartment = Apartment::mta()?;
+        let (mut freq, mut tick) = (0, 0);
+        ensure!(
+            unsafe { QueryPerformanceFrequency(&mut freq) } != 0
+                && unsafe { QueryPerformanceCounter(&mut tick) } != 0,
+            "Audio clock unavailable"
+        );
+        let epoch = ((tick as u128 * 10_000_000 / freq as u128) as u64)
+            .saturating_sub((origin.elapsed().as_nanos() / 100) as u64);
+        Ok(Self {
             apps,
             game,
             game_volume,
             sources: HashMap::new(),
             refresh: Instant::now(),
-            epoch: 0,
+            epoch,
             origin,
             scratch: Vec::new(),
-            apartment: None,
-        }
+            _apartment: apartment,
+        })
     }
 
     fn discover(&mut self) -> Result<()> {
@@ -230,21 +247,6 @@ impl ProcessMix {
     }
 
     pub fn mix(&mut self, start: u64, output: &mut [Stereo], level: u8) -> Result<()> {
-        if self.apps.is_empty() && self.game_volume.is_none() {
-            return Ok(());
-        }
-        if self.apartment.is_none() {
-            wasapi::initialize_mta().ok()?;
-            self.apartment = Some(Apartment);
-            let (mut freq, mut tick) = (0, 0);
-            ensure!(
-                unsafe { QueryPerformanceFrequency(&mut freq) } != 0
-                    && unsafe { QueryPerformanceCounter(&mut tick) } != 0,
-                "Audio clock unavailable"
-            );
-            self.epoch = ((tick as u128 * 10_000_000 / freq as u128) as u64)
-                .saturating_sub((self.origin.elapsed().as_nanos() / 100) as u64);
-        }
         if Instant::now() >= self.refresh {
             self.discover()?;
             self.refresh = Instant::now() + Duration::from_secs(2);

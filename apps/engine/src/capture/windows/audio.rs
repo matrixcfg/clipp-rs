@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use clipp_protocol::{Choice, Settings};
+use clipp_protocol::{APPLICATION_AUDIO, Choice, Preferences, RecordingOptions, Settings};
 use cpal::{
     Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -46,7 +46,7 @@ pub(super) fn choices(output: bool) -> Vec<Choice> {
     ];
     if output {
         list.push(Choice {
-            id: clipp_protocol::APPLICATION_AUDIO.into(),
+            id: APPLICATION_AUDIO.into(),
             label: "Specific applications".into(),
         });
     }
@@ -256,6 +256,50 @@ impl Input {
     }
 }
 
+struct MixerInputs<T> {
+    // Drop CPAL streams before the process mix releases the thread's COM apartment.
+    devices: Vec<(T, f32, bool, bool)>,
+    apps: Option<applications::ProcessMix>,
+}
+
+impl<T> MixerInputs<T> {
+    fn open(
+        desktop: &str,
+        microphone: &str,
+        options: RecordingOptions,
+        prefs: Preferences,
+        game: Arc<Mutex<Option<std::path::PathBuf>>>,
+        origin: Instant,
+        mut open_device: impl FnMut(&str, bool, u16) -> Result<T>,
+    ) -> Result<Self> {
+        let process_capture = desktop == APPLICATION_AUDIO;
+        // CPAL accepts an existing MTA, but its default STA blocks process loopback.
+        let apps =
+            if process_capture && (!prefs.applications.is_empty() || prefs.game_volume.is_some()) {
+                Some(applications::ProcessMix::new(
+                    prefs.applications,
+                    game,
+                    prefs.game_volume,
+                    origin,
+                )?)
+            } else {
+                None
+            };
+        let mut devices = Vec::new();
+        for (name, output, volume, mono) in [
+            (desktop, true, options.system_volume, false),
+            (microphone, false, options.mic_volume, options.mono_mic),
+        ] {
+            if name.is_empty() || (output && process_capture) {
+                continue;
+            }
+            let device = open_device(name, output, if output { 0 } else { prefs.talk_key })?;
+            devices.push((device, f32::from(volume) / 100.0, mono, output));
+        }
+        Ok(Self { devices, apps })
+    }
+}
+
 pub(super) struct Audio {
     pub(super) game: Arc<Mutex<Option<std::path::PathBuf>>>,
     stop: Arc<OnceLock<Instant>>,
@@ -281,36 +325,19 @@ impl Audio {
             && settings.encoding.unwrap_or_default().suppress_mic_noise;
         let game = Arc::new(Mutex::new(initial_game));
         let tracked_game = game.clone();
-        let process_capture = settings.desktop_audio == clipp_protocol::APPLICATION_AUDIO;
-        let sources = [
-            (
-                settings.desktop_audio.clone(),
-                true,
-                options.system_volume,
-                false,
-            ),
-            (
-                settings.microphone.clone(),
-                false,
-                options.mic_volume,
-                options.mono_mic,
-            ),
-        ];
+        let desktop = settings.desktop_audio.clone();
+        let microphone = settings.microphone.clone();
         let worker = thread::spawn(move || {
-            let inputs = sources
-                .into_iter()
-                .filter(|(name, output, ..)| !name.is_empty() && !(*output && process_capture))
-                .map(|(name, output, volume, mono)| {
-                    let input = Input::open(
-                        &name,
-                        output,
-                        if output { 0 } else { prefs.talk_key },
-                        origin,
-                        error.clone(),
-                    )?;
-                    Ok((input, f32::from(volume) / 100.0, mono, output))
-                })
-                .collect::<Result<Vec<_>>>();
+            let tracks = if prefs.separate_tracks { 3 } else { 1 };
+            let inputs = MixerInputs::open(
+                &desktop,
+                &microphone,
+                options,
+                prefs,
+                tracked_game,
+                origin,
+                |name, output, key| Input::open(name, output, key, origin, error.clone()),
+            );
             let mut inputs = match inputs {
                 Ok(inputs) => {
                     if ready.send(Ok(())).is_err() {
@@ -323,17 +350,6 @@ impl Audio {
                     return;
                 }
             };
-            let mut apps = if process_capture {
-                Some(applications::ProcessMix::new(
-                    prefs.applications,
-                    tracked_game,
-                    prefs.game_volume,
-                    origin,
-                ))
-            } else {
-                None
-            };
-            let tracks = if prefs.separate_tracks { 3 } else { 1 };
             let mut filter = denoise.then(denoise::MicFilter::new);
             let mut next = origin + Duration::from_millis(80);
             let mut sample_index = 0;
@@ -350,13 +366,13 @@ impl Audio {
                 }
                 let mut system = [[0.; 2]; BLOCK];
                 let mut mic = [[0.; 2]; BLOCK];
-                if let Some(apps) = &mut apps
+                if let Some(apps) = &mut inputs.apps
                     && let Err(e) = apps.mix(sample_index, &mut system, options.system_volume)
                 {
                     *error.lock().unwrap() = Some(format!("Application audio: {e:#}"));
                     break;
                 }
-                for (input, gain, mono, output) in &mut inputs {
+                for (input, gain, mono, output) in &mut inputs.devices {
                     input.queue.extend(input.receiver.try_iter());
                     while input.queue.len() > 128 {
                         input.queue.pop_front();
@@ -417,6 +433,125 @@ impl Drop for Audio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::core::HRESULT;
+
+    fn probe_mta() -> HRESULT {
+        let result = wasapi::initialize_mta();
+        if result.is_ok() {
+            unsafe { wasapi::deinitialize() };
+        }
+        result
+    }
+
+    #[test]
+    fn process_audio_owns_the_mta_before_and_through_microphone_use() {
+        // Model CPAL's STA request and its acceptance of an existing MTA without
+        // touching a device. Only a successful STA request owns a COM reference.
+        struct Microphone(HRESULT);
+        impl Drop for Microphone {
+            fn drop(&mut self) {
+                if self.0.is_ok() {
+                    unsafe { wasapi::deinitialize() };
+                } else {
+                    assert_eq!(probe_mta(), S_FALSE);
+                }
+            }
+        }
+
+        let app = Preferences {
+            applications: vec![clipp_protocol::ApplicationAudio {
+                executable: "synthetic.exe".into(),
+                volume: 100,
+            }],
+            ..Default::default()
+        };
+        let game = Preferences {
+            game_volume: Some(50),
+            ..Default::default()
+        };
+        for (desktop, mic, prefs, process_audio) in [
+            ("", "mic", app.clone(), false),
+            (APPLICATION_AUDIO, "mic", Preferences::default(), false),
+            (APPLICATION_AUDIO, "", app.clone(), true),
+            (APPLICATION_AUDIO, "mic", app, true),
+            (APPLICATION_AUDIO, "mic", game, true),
+        ] {
+            thread::spawn(move || {
+                let inputs = MixerInputs::open(
+                    desktop,
+                    mic,
+                    RecordingOptions::default(),
+                    prefs,
+                    Arc::default(),
+                    Instant::now(),
+                    |name, output, _| {
+                        assert_eq!((name, output), ("mic", false));
+                        Ok(Microphone(wasapi::initialize_sta()))
+                    },
+                )
+                .unwrap();
+                assert_eq!(inputs.apps.is_some(), process_audio);
+                assert_eq!(inputs.devices.len(), usize::from(!mic.is_empty()));
+                let expected_sta = if process_audio {
+                    RPC_E_CHANGED_MODE
+                } else {
+                    S_OK
+                };
+                let expected_mta = if process_audio {
+                    S_FALSE
+                } else {
+                    RPC_E_CHANGED_MODE
+                };
+                if let Some((device, ..)) = inputs.devices.first() {
+                    assert_eq!(device.0, expected_sta);
+                }
+                assert_eq!(probe_mta(), expected_mta);
+                drop(inputs);
+                assert_eq!(probe_mta(), S_OK);
+            })
+            .join()
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn mixer_startup_errors_preserve_the_callers_apartment() {
+        thread::spawn(|| {
+            let open = || {
+                MixerInputs::<()>::open(
+                    APPLICATION_AUDIO,
+                    "mic",
+                    RecordingOptions::default(),
+                    Preferences {
+                        game_volume: Some(100),
+                        ..Default::default()
+                    },
+                    Arc::default(),
+                    Instant::now(),
+                    |_, _, _| bail!("synthetic endpoint failure"),
+                )
+                .err()
+                .expect("mixer should fail to start")
+            };
+
+            assert_eq!(wasapi::initialize_sta(), S_OK);
+            let error = open();
+            let com_error = error.downcast_ref::<windows::core::Error>().unwrap();
+            assert_eq!(com_error.code(), RPC_E_CHANGED_MODE);
+            assert_eq!(probe_mta(), RPC_E_CHANGED_MODE);
+            unsafe { wasapi::deinitialize() };
+
+            assert_eq!(wasapi::initialize_mta(), S_OK);
+            assert_eq!(open().to_string(), "synthetic endpoint failure");
+            assert_eq!(probe_mta(), S_FALSE);
+            unsafe { wasapi::deinitialize() };
+            assert_eq!(probe_mta(), S_OK);
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn jitter_and_device_drift_keep_pcm_contiguous_but_silence_stays_silent() {
         let mut resampler = Resampler::default();
