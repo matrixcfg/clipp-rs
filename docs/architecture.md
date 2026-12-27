@@ -72,8 +72,8 @@ acknowledges admission to the media queue and reports the result in Status.
 | Protocol v1 | Contract |
 | --- | --- |
 | [Frame](../crates/protocol/src/pipe/frame.rs) | Four-byte little-endian length and UTF-8 JSON with `version` and `body`. Maximum 256 KiB and 64 clips per page. Media stays in local files. |
-| [Windows identity](../crates/protocol/src/pipe/security.rs) | Pipe name includes version, user SID and test scope. Require first-instance ownership, a user-only ACL and local clients. The client verifies the server token SID. |
-| [Unix identity](../crates/protocol/src/pipe/unix.rs) | Same Unix transport with local peer credentials | Require private, user-owned runtime directories and matching peer UIDs on both ends. Hold a lock while serving the versioned socket so only its owner can replace a stale endpoint. |
+| [Windows identity](../crates/protocol/src/pipe/windows/security.rs) | Pipe name includes version, user SID and test scope. Require first-instance ownership, a user-only ACL and local clients. The client verifies the server token SID. |
+| [Unix identity](../crates/protocol/src/pipe/unix.rs) | Require private, user-owned runtime directories and matching peer UIDs on both ends. Hold a lock while serving the versioned socket so only its owner can replace a stale endpoint. |
 | [Dispatch](../apps/engine/src/ipc.rs) | Eight connections, a 32-event engine queue and per-request deadlines. |
 
 For Configure, StartSession and Screenshot the dashboard sends the source

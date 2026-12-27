@@ -1,9 +1,9 @@
-use super::{
-    scope,
-    security::{Descriptor, sid},
-};
+mod security;
+
+use super::scope;
 use crate::VERSION;
 use anyhow::{Context, Result, ensure};
+use security::{Descriptor, sid};
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     time::Duration,
