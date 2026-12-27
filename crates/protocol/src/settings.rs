@@ -12,27 +12,47 @@ pub enum AppTheme {
 pub const AUTO_GAME: &str = "game:auto";
 pub const DEFAULT_SCREENSHOT_HOTKEY: &str = "F7";
 
+#[cfg(target_os = "macos")]
+const SESSION_HOTKEY: &str = "Option+F7";
+#[cfg(not(target_os = "macos"))]
+const SESSION_HOTKEY: &str = "Alt+F7";
+
+// Keep legacy encoder names readable when opening saved v1 settings.
+const ENCODERS: &[&str] = &[
+    "auto",
+    "nvenc",
+    "software",
+    "qsv",
+    "amf",
+    #[cfg(target_os = "linux")]
+    "vaapi",
+    #[cfg(target_os = "macos")]
+    "videotoolbox",
+];
+
 fn valid_target(target: &str) -> bool {
-    if target == AUTO_GAME || (cfg!(target_os = "linux") && target == "portal:window") {
-        return true;
+    match target {
+        AUTO_GAME => true,
+        #[cfg(target_os = "linux")]
+        "portal:window" => true,
+        #[cfg(target_os = "linux")]
+        _ if let Some(name) = target.strip_prefix("display:x11:") => {
+            (1..=1024).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }
+        #[cfg(target_os = "macos")]
+        _ if let Some(id) = target.strip_prefix("display:mac:") => {
+            id.len() == 32
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        }
+        _ => target.split_once(':').is_some_and(|(kind, id)| {
+            matches!(kind, "window" | "display") && id.parse::<u64>().is_ok()
+        }),
     }
-    if let Some(id) = target.strip_prefix("display:mac:") {
-        return cfg!(target_os = "macos")
-            && id.len() == 32
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
-    }
-    if let Some(name) = target.strip_prefix("display:x11:") {
-        return cfg!(target_os = "linux")
-            && (1..=1024).contains(&name.len())
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-    }
-    target
-        .split_once(':')
-        .is_some_and(|(kind, id)| matches!(kind, "window" | "display") && id.parse::<u64>().is_ok())
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -144,12 +164,7 @@ impl Default for Settings {
             encoding: None,
             replay_enabled: false,
             save_hotkey: "F8".into(),
-            session_hotkey: if cfg!(target_os = "macos") {
-                "Option+F7"
-            } else {
-                "Alt+F7"
-            }
-            .into(),
+            session_hotkey: SESSION_HOTKEY.into(),
             bookmark_hotkey: "F8".into(),
             screenshot_hotkey: None,
             discord_presence: None,
@@ -266,14 +281,7 @@ impl Settings {
             (1..=300).contains(&self.replay_seconds),
             "Replay length must be 1–300 seconds"
         );
-        ensure!(
-            matches!(
-                self.encoder.as_str(),
-                "auto" | "nvenc" | "software" | "qsv" | "amf"
-            ) || (cfg!(target_os = "linux") && self.encoder == "vaapi")
-                || (cfg!(target_os = "macos") && self.encoder == "videotoolbox"),
-            "Unknown encoder"
-        );
+        ensure!(ENCODERS.contains(&self.encoder.as_str()), "Unknown encoder");
         ensure!(
             valid_target(&self.target),
             "Choose a display, game or window"

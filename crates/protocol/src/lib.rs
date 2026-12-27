@@ -2,10 +2,12 @@ mod artwork;
 pub use artwork::{artwork_path, icon_path};
 pub mod media;
 mod model;
+#[cfg_attr(unix, path = "paths/unix.rs")]
+#[cfg_attr(windows, path = "paths/windows.rs")]
+mod paths;
+pub use paths::{executable_key, executable_path, local_path, normalized_path};
 mod presets;
-pub use presets::{
-    GameMode, GamePreset, executable_key, executable_path, local_path, normalized_path,
-};
+pub use presets::{GameMode, GamePreset};
 mod pipe;
 mod quality;
 pub use quality::{AudioBitrate, Encoding, VideoFormat};
