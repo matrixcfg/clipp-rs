@@ -566,7 +566,10 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
     on!(on_uninstall, |app, ui| {
         let result = dialogs::confirm_uninstall(&ui).and_then(|confirmed| {
             if confirmed {
-                app.borrow().uninstall(&ui)?;
+                crate::platform::installation::uninstall(
+                    &app.borrow().update,
+                    ui.get_update_pending() || ui.get_update().busy,
+                )?;
                 ui.set_update_error("".into());
             }
             Ok(())

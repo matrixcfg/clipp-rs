@@ -88,9 +88,7 @@ fn entries(bytes: &[u8]) -> Result<Vec<Entry>> {
                 && sku.id.len() <= 128
         });
         entry.executables.retain(|exe| {
-            ((cfg!(target_os = "macos") && exe.os == "darwin")
-                || (cfg!(target_os = "linux") && exe.os == "linux")
-                || (!cfg!(target_os = "macos") && exe.os == "win32"))
+            super::platform::CATALOG_PLATFORMS.contains(&exe.os.as_str())
                 && !exe.is_launcher
                 && exe.name.len() <= 512
         });
@@ -258,6 +256,7 @@ mod tests {
                 {"distributor":"epic","id":"9773AA1AA54F4F7B80E44BEF04986CEA"}],
             "executables":[{"os":"win32","name":"Binaries/Win64/RocketLeague.exe"},
                 {"os":"win32","name":"start.exe","is_launcher":true},
+                {"os":"linux","name":"Binaries/Linux/RocketLeague.x86_64"},
                 {"os":"darwin","name":"RocketLeague.app/Contents/MacOS/RocketLeague"},
                 {"os":"darwin","name":"start.exe","is_launcher":true},
                 {"os":"unsupported","name":"other.exe"}]
@@ -312,6 +311,10 @@ mod tests {
         let (catalog, wait) = read_cache(&path).unwrap();
         assert!(wait > RETRY);
         check_rocket_league(&catalog);
+        assert_eq!(
+            catalog.lookup(&key(None, "rocketleague.x86_64")).is_some(),
+            cfg!(target_os = "linux")
+        );
         assert!(catalog.lookup(&key(None, "start.exe")).is_none());
         assert!(catalog.lookup(&key(None, "other.exe")).is_none());
         assert_eq!(

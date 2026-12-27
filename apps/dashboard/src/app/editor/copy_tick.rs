@@ -1,29 +1,9 @@
-use crate::{Dashboard, Editor};
+use crate::{Dashboard, Editor, platform};
 use slint::{ComponentHandle, Image};
-#[cfg(windows)]
-use windows::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
-
-#[cfg(windows)]
-fn reduced_motion() -> bool {
-    let mut animate = 1i32;
-    // SPI_GETCLIENTAREAANIMATION writes a Win32 BOOL.
-    unsafe {
-        let _ = SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            Some(std::ptr::addr_of_mut!(animate).cast()),
-            Default::default(),
-        );
-    }
-    animate == 0
-}
 
 pub(super) fn play(ui: &Dashboard) {
     let editor = ui.global::<Editor>();
-    #[cfg(windows)]
-    editor.set_reduced_motion(reduced_motion());
-    #[cfg(target_os = "macos")]
-    editor.set_reduced_motion(crate::platform::macos::reduced_motion());
+    editor.set_reduced_motion(platform::reduced_motion());
     editor.set_copy_sequence(editor.get_copy_sequence().wrapping_add(1));
 }
 

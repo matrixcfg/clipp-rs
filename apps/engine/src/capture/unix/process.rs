@@ -1,4 +1,4 @@
-use super::{EncoderFailure, audio};
+use super::{EncoderFailure, audio, encoding::EncoderCommand};
 use crate::capture::platform::{self, Input, Prepared};
 use crate::capture::progress::Progress;
 use anyhow::{Context, Result, bail, ensure};
@@ -63,11 +63,13 @@ pub(in crate::capture) struct Encoder {
 // Opening audio devices and hardware codecs can block the pipe at startup.
 // Sample the latest frame on each deadline. FFmpeg uses actual arrival
 // timestamps and fills skipped intervals at the requested output rate.
-fn feed(input: Arc<Input>, mut pipe: ChildStdin, fps: u32, stop: Receiver<()>) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    let encoded = input.compressed();
-    #[cfg(target_os = "linux")]
-    let encoded = false;
+fn feed(
+    input: Arc<Input>,
+    mut pipe: ChildStdin,
+    fps: u32,
+    compressed: bool,
+    stop: Receiver<()>,
+) -> Result<()> {
     let origin = Instant::now();
     let mut index = 0u64;
     loop {
@@ -81,7 +83,7 @@ fn feed(input: Arc<Input>, mut pipe: ChildStdin, fps: u32, stop: Receiver<()>) -
         input.write_frame(&mut pipe, index == 0)?;
         let elapsed = (origin.elapsed().as_secs_f64() * f64::from(fps)) as u64;
         index += 1;
-        if encoded {
+        if compressed {
             // Compressed streams carry exactly one access unit per output
             // interval. The muxer cannot duplicate frames for us.
             if elapsed > index + u64::from(fps) {
@@ -107,7 +109,11 @@ impl Encoder {
     ) -> Result<Self> {
         let path = clipp_protocol::media::media_dir()?.join("ffmpeg");
         let input = &prepared.video;
-        let (mut cmd, audio) = platform::command(&path, prepared, settings, name, game)?;
+        let EncoderCommand {
+            mut cmd,
+            audio,
+            compressed,
+        } = platform::command(&path, prepared, settings, name, game)?;
         let mut child = cmd
             .current_dir(dir)
             .stdin(Stdio::piped())
@@ -134,7 +140,7 @@ impl Encoder {
         encoder.writer = Some(
             thread::Builder::new()
                 .name("video-input".into())
-                .spawn(move || feed(stream, pipe, fps, rx))?,
+                .spawn(move || feed(stream, pipe, fps, compressed, rx))?,
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -173,18 +179,19 @@ impl Encoder {
     }
 
     pub fn finish(&mut self) -> Result<()> {
-        #[cfg(target_os = "macos")]
-        self.input.finish_audio();
+        let drain = self.input.begin_audio_drain();
         let _ = self.stop.send(());
         // A successful muxer exit alone does not guarantee delivery of the
-        // final samples. Let the bounded Mac audio queues flush before EOF.
-        #[cfg(target_os = "macos")]
-        let drained = self.audio.iter_mut().try_for_each(audio::Track::finish);
+        // final samples. Let buffered tracks flush before EOF.
+        let drained = if drain {
+            self.audio.iter_mut().try_for_each(audio::Track::finish)
+        } else {
+            Ok(())
+        };
         self.audio.clear();
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
             if let Some(status) = self.child.try_wait()? {
-                #[cfg(target_os = "macos")]
                 if let Err(error) = drained {
                     bail!("Audio drain failed: {error:#}. {}", self.message());
                 }

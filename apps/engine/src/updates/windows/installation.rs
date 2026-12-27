@@ -194,7 +194,7 @@ pub fn clean_staging(root: &Path) {
         {
             continue;
         }
-        for file in ["setup.exe", "latest.json"] {
+        for file in [super::STAGED_FILE, super::FEED] {
             let _ = fs::remove_file(dir.join(file));
         }
         drop(guard);

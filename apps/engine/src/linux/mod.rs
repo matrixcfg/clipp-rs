@@ -1,7 +1,5 @@
 //! Desktop services share one D-Bus event loop for the lifetime of the engine.
-pub mod autostart;
 mod desktop;
-pub mod display;
 
 pub(crate) use desktop::Desktop;
 use std::sync::LazyLock;

@@ -1,7 +1,14 @@
+mod epic;
+mod icon;
+
+use super::StoreId;
+pub(super) use super::steam::matches_path as matches_launch_path;
+pub(super) use icon::cache_icon;
 use std::{
     ffi::OsString,
     os::windows::ffi::OsStringExt,
     path::{Component, Path, PathBuf, Prefix},
+    ptr,
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HWND},
@@ -10,6 +17,7 @@ use windows_sys::Win32::{
         Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow},
     },
     Storage::FileSystem::GetDriveTypeW,
+    System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
     System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     },
@@ -18,6 +26,37 @@ use windows_sys::Win32::{
         IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
     },
 };
+use windows_sys::core::w;
+
+pub(super) fn epic_game(
+    install: &Path,
+    exe: &Path,
+    exe_name: &str,
+) -> Option<(String, Option<StoreId>)> {
+    if !install.join(".egstore").is_dir() {
+        return None;
+    }
+    let (name, id) = epic::game(install, exe, exe_name)?;
+    Some((name, id.map(|id| StoreId::Epic(id.to_ascii_lowercase()))))
+}
+
+pub(super) fn steam_home() -> Option<PathBuf> {
+    let mut buf = [0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Valve\\Steam"),
+            w!("SteamPath"),
+            RRF_RT_REG_SZ,
+            ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    let path: PathBuf = OsString::from_wide(&buf[..buf.iter().position(|&w| w == 0)?]).into();
+    (status == 0 && local_drive(&path)).then_some(path)
+}
 
 // Use the very same native handle as WGC, including after monitor enumeration changes.
 pub(crate) fn executable(selector: &str) -> Option<PathBuf> {

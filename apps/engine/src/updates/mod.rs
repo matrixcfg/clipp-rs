@@ -1,20 +1,23 @@
-#[cfg_attr(windows, path = "windows/helper.rs")]
-#[cfg_attr(target_os = "linux", path = "linux/helper.rs")]
-#[cfg_attr(target_os = "macos", path = "macos/helper.rs")]
-mod helper;
-#[cfg_attr(windows, path = "windows/installation.rs")]
-#[cfg_attr(target_os = "linux", path = "linux/installation.rs")]
-#[cfg_attr(target_os = "macos", path = "macos/installation.rs")]
-mod installation;
-#[cfg(windows)]
-#[path = "windows/launcher.rs"]
-mod launcher;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 mod manifest;
 mod network;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests;
 #[cfg(unix)]
 mod unix;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
+use platform::{helper, installation};
+#[cfg(windows)]
+use windows as platform;
 
 use crate::runtime::Event;
 use anyhow::{Context, Result, bail, ensure};
@@ -114,6 +117,15 @@ pub enum Completion {
     Prepared(Prepared),
 }
 
+// Only a bundle exchange can invalidate the media tools used by the
+// running recorder. Other installers leave those tools in place on error.
+#[cfg(not(target_os = "macos"))]
+impl Prepared {
+    pub fn resume_guard(&self) -> Result<impl FnOnce() -> Result<()> + use<>> {
+        Ok(|| Ok(()))
+    }
+}
+
 // Recovery may itself fail. Keep the original error first, especially when
 // it contains the only instructions for restoring a saved application.
 pub(crate) fn resume_after_failure(
@@ -125,18 +137,6 @@ pub(crate) fn resume_after_failure(
         return Err(restart.context(format!("{error:#}. Could not resume capture")));
     }
     Err(error)
-}
-
-#[test]
-fn failed_capture_restart_keeps_the_update_recovery_instructions() -> Result<()> {
-    resume_after_failure(Ok(()), || panic!("Restarted after a successful update"))?;
-    let result = resume_after_failure(Err(anyhow::anyhow!("Restore backup.app manually")), || {
-        bail!("The session could not restart")
-    });
-    let text = format!("{:#}", result.unwrap_err());
-    assert!(text.starts_with("Restore backup.app manually"));
-    assert!(text.contains("The session could not restart"));
-    Ok(())
 }
 
 #[derive(Default)]
@@ -159,10 +159,7 @@ async fn stage(
         .prefix("job-")
         .rand_bytes(6)
         .tempdir_in(cache)?;
-    #[cfg(windows)]
-    let path = dir.path().join("setup.exe");
-    #[cfg(unix)]
-    let path = dir.path().join("package");
+    let path = dir.path().join(platform::STAGED_FILE);
     let mut file = File::create_new(&path)?;
     network::write_setup(
         response,

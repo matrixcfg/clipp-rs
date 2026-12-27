@@ -1,4 +1,13 @@
 mod catalog;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(unix)]
+use unix as platform;
+#[cfg(windows)]
+use windows as platform;
 
 use crate::capture::games::GameKey;
 use anyhow::{Result, bail, ensure};
@@ -9,15 +18,11 @@ use std::{
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-#[cfg(windows)]
-use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::watch,
     time::{Instant, sleep, sleep_until, timeout},
 };
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 
 const APP_ID: &str = "1581331849207353538";
 const IO_LIMIT: Duration = Duration::from_secs(2);
@@ -97,7 +102,7 @@ async fn run(mut changes: watch::Receiver<State>, root: &Path) {
     let mut cache = Cache::new(root);
     let mut delay = 1;
     while changes.wait_for(Option::is_some).await.is_ok() {
-        if let Ok(Ok(pipe)) = timeout(IO_LIMIT, connect()).await {
+        if let Ok(Ok(pipe)) = timeout(IO_LIMIT, platform::connect()).await {
             let result = session(pipe, &mut changes, &mut delay, &mut cache).await;
             cache.cancel();
             if result.is_ok() {
@@ -154,44 +159,6 @@ impl CaptureState {
             game,
         }
     }
-}
-
-#[cfg(unix)]
-async fn connect() -> Result<tokio::net::UnixStream> {
-    #[cfg(target_os = "linux")]
-    let directories = {
-        let base = clipp_protocol::runtime_dir()?;
-        let root = base.parent().unwrap();
-        [root.to_owned(), root.join("app/com.discordapp.Discord")]
-    };
-    #[cfg(target_os = "macos")]
-    let directories = [std::env::temp_dir(), "/tmp".into()];
-    for dir in directories {
-        for index in 0..10 {
-            if let Ok(stream) =
-                tokio::net::UnixStream::connect(dir.join(format!("discord-ipc-{index}"))).await
-                && stream.peer_cred()?.uid() == rustix::process::geteuid().as_raw()
-            {
-                return Ok(stream);
-            }
-        }
-    }
-    bail!("Discord unavailable")
-}
-
-#[cfg(windows)]
-async fn connect() -> Result<NamedPipeClient> {
-    let me = clipp_protocol::current_user_sid()?;
-    let mut options = ClientOptions::new();
-    options.security_qos_flags(SECURITY_IDENTIFICATION);
-    for index in 0..10 {
-        if let Ok(pipe) = options.open(format!(r"\\.\pipe\discord-ipc-{index}"))
-            && clipp_protocol::verify_pipe_server(&pipe, &me).is_ok()
-        {
-            return Ok(pipe);
-        }
-    }
-    bail!("Discord unavailable")
 }
 
 async fn send(out: &mut (impl AsyncWrite + Unpin), opcode: u32, body: &Value) -> Result<()> {

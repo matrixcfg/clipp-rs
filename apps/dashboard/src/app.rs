@@ -14,6 +14,7 @@ use crate::{
     platform::{
         client::{self, Browse, Job, Page, Update},
         frame,
+        installation::Installation,
         player::{PlaybackRuntime, Player},
     },
 };
@@ -22,7 +23,6 @@ use clipp_protocol::{Clip, Command, Settings, Sources, UpdateStatus};
 use navigation::{DetailRequest, History};
 use slint::{ComponentHandle, SharedString, Timer};
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 
@@ -34,8 +34,7 @@ struct App {
     settings_choices: crate::features::settings::SavedChoices,
     submitted_settings: Option<Settings>,
     pending_settings: usize,
-    executable: Option<PathBuf>,
-    registered_directory: Option<PathBuf>,
+    installation: Installation,
     update: UpdateStatus,
     checked_on_launch: bool,
     last_event: String,
@@ -83,11 +82,7 @@ pub(crate) fn run() -> Result<()> {
     #[cfg(target_os = "macos")]
     if args.next_if(|arg| arg == "--login").is_some() {
         ensure!(args.next().is_none(), "Unexpected login arguments");
-        if clipp_protocol::scope()? == "app" && !clipp_protocol::installation_in_progress() {
-            clipp_protocol::installed_directory()?;
-            let _recorder = client::start_recorder()?;
-        }
-        return Ok(());
+        return crate::platform::start_at_login();
     }
     #[cfg(unix)]
     if args.next_if(|arg| arg == "--after-update").is_some() {
@@ -259,15 +254,8 @@ fn bind_dashboard(
     jobs: SyncSender<Job>,
     updates: Receiver<Update>,
 ) -> Rc<RefCell<App>> {
-    let executable = std::env::current_exe()
-        .and_then(|path| path.canonicalize())
-        .ok();
-    let registered_directory = clipp_protocol::installed_directory().ok();
-    let update = updates::for_dashboard(
-        UpdateStatus::default(),
-        executable.as_deref(),
-        registered_directory.as_deref(),
-    );
+    let installation = Installation::new(clipp_protocol::installed_directory().ok());
+    let update = installation.update_status(UpdateStatus::default());
     ui.set_update(updates::update_view(&update));
     let app = Rc::new(RefCell::new(App {
         jobs,
@@ -277,8 +265,7 @@ fn bind_dashboard(
         settings_choices: Default::default(),
         submitted_settings: None,
         pending_settings: 0,
-        executable,
-        registered_directory,
+        installation,
         update,
         checked_on_launch: false,
         last_event: String::new(),

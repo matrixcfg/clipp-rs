@@ -24,7 +24,12 @@ pub(crate) fn replay_policy() -> super::ReplayPolicy {
     super::ReplayPolicy {
         pause_on_source_loss: false,
         requires_grant: false,
+        retain_input_selection: false,
     }
+}
+
+pub(crate) fn can_resume_auto_game(_selection: Option<&Binding>) -> bool {
+    true
 }
 
 pub(super) fn sources(
@@ -41,7 +46,12 @@ pub(super) fn sources(
     })
 }
 
-pub(super) fn prepare(tools: &Path, selector: Selector, _settings: &Settings) -> Result<Selector> {
+pub(super) fn prepare(
+    tools: &Path,
+    selector: Selector,
+    _settings: &Settings,
+    _selected: Option<&Binding>,
+) -> Result<Selector> {
     let tool = tools.join(clipp_protocol::media::executable("ffmpeg"));
     ensure!(
         tool.is_file()

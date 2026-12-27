@@ -1,4 +1,5 @@
 mod audio;
+pub(crate) mod display;
 mod encoding;
 mod frame;
 mod input;
@@ -23,7 +24,12 @@ pub(crate) fn replay_policy() -> super::ReplayPolicy {
     super::ReplayPolicy {
         pause_on_source_loss: true,
         requires_grant: crate::linux::wayland(),
+        retain_input_selection: false,
     }
+}
+
+pub(crate) fn can_resume_auto_game(_selection: Option<&Binding>) -> bool {
+    true
 }
 
 pub(super) fn sources(
@@ -48,7 +54,12 @@ pub(super) struct Prepared {
     audio: audio::Inputs,
 }
 
-pub(super) fn prepare(_tools: &Path, selector: Selector, settings: &Settings) -> Result<Prepared> {
+pub(super) fn prepare(
+    _tools: &Path,
+    selector: Selector,
+    settings: &Settings,
+    _selected: Option<&Binding>,
+) -> Result<Prepared> {
     ensure!(
         !settings.encoding.unwrap_or_default().format.hdr(),
         "Choose an SDR format for Linux capture"

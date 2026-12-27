@@ -1,45 +1,24 @@
+#[cfg(unix)]
+mod unix;
 #[cfg(windows)]
 mod windows;
-use std::{path::Path, process::Command};
+
+#[cfg(unix)]
+pub use unix::{media_command, media_dir};
 #[cfg(windows)]
-pub use windows::{media_dir, supervise};
+pub use windows::{media_command, media_dir, supervise};
+
+use std::{
+    io::{self, Read},
+    path::Path,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
 
 pub fn executable(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
-#[cfg(target_os = "linux")]
-pub fn media_dir() -> anyhow::Result<std::path::PathBuf> {
-    let paths = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&paths)
-        .find(|p| p.is_absolute() && p.join("ffmpeg").is_file() && p.join("ffprobe").is_file())
-        .ok_or_else(|| anyhow::anyhow!("Install FFmpeg and ffprobe to use the recorder"))
-}
-
-#[cfg(target_os = "macos")]
-pub fn media_dir() -> anyhow::Result<std::path::PathBuf> {
-    crate::installation::media_dir(&std::env::current_exe()?)
-}
-
-pub fn media_command(program: &Path) -> Command {
-    let command = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-        let mut command = command;
-        command.creation_flags(CREATE_NO_WINDOW);
-        command
-    }
-    #[cfg(not(windows))]
-    command
-}
-
-use std::{
-    io::{self, Read},
-    process::Stdio,
-    thread,
-    time::{Duration, Instant},
-};
 
 pub fn run_media(
     command: &mut Command,

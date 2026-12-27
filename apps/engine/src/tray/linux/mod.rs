@@ -1,3 +1,4 @@
+pub(crate) mod autostart;
 mod shortcuts;
 
 use crate::{capture::WindowOffers, runtime::Event};

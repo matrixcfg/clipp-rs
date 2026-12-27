@@ -1,6 +1,7 @@
 //! Keep the desktop's grant and restricted PipeWire connection together.
 //! A retry with a different encoder must never create a second grant.
-use crate::linux::{display, portal_runtime};
+use super::display;
+use crate::linux::portal_runtime;
 use anyhow::{Context, Result, bail, ensure};
 use ashpd::desktop::{
     PersistMode, Session,

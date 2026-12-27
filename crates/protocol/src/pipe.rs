@@ -1,16 +1,17 @@
 mod frame;
-#[cfg(windows)]
-mod security;
+#[cfg(unix)]
+mod unix;
 #[cfg(windows)]
 mod windows;
+
+#[cfg(unix)]
+use unix as transport;
+#[cfg(unix)]
+pub use unix::runtime_dir;
 #[cfg(windows)]
 use windows as transport;
 #[cfg(windows)]
 pub use windows::{current_user_sid, verify_pipe_server};
-#[cfg(unix)]
-mod unix;
-#[cfg(unix)]
-use unix as transport;
 
 use crate::Command;
 use anyhow::{Context, Result, bail, ensure};
@@ -113,6 +114,3 @@ pub fn serve(
         Ok(())
     })
 }
-
-#[cfg(unix)]
-pub use unix::runtime_dir;

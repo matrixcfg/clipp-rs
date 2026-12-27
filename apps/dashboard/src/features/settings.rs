@@ -1,4 +1,4 @@
-use crate::platform::{ENCODERS, FORMATS};
+use crate::platform::{ENCODERS, FORMATS, REQUIRE_WINDOW_SELECTION};
 use crate::{Dashboard, Shortcuts, Store};
 use clipp_protocol::{
     AUTO_GAME, AudioBitrate, Choice, DEFAULT_SCREENSHOT_HOTKEY, Settings, Sources, VideoFormat,
@@ -487,10 +487,9 @@ fn populate_sources(ui: &Dashboard, sources: &mut Sources, target: &str, desktop
             label: "Automatically detect a game".into(),
         });
     }
-    // On Mac, changing mode immediately saves the new source, even if replay
-    // was active. Require an explicit window choice before it can record.
+    // When mode changes save immediately, don't arm the first window in the list.
     if !portal
-        && (cfg!(target_os = "macos")
+        && (REQUIRE_WINDOW_SELECTION
             || target == UNBOUND_WINDOW
             || !sources.targets.iter().any(|c| mode(c) == 2))
         && !sources.targets.iter().any(|c| c.id == UNBOUND_WINDOW)

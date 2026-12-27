@@ -1,12 +1,10 @@
+#[cfg(any(windows, target_os = "macos"))]
+mod game_audio;
 pub(crate) mod games;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(target_os = "linux")]
-use linux as platform;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(target_os = "macos")]
-use macos as platform;
 mod progress;
 mod recovery;
 mod spool;
@@ -14,13 +12,22 @@ mod spool;
 mod unix;
 #[cfg(windows)]
 mod windows;
-pub(crate) use platform::{
-    Binding, GameFinder, Selector, WindowOffers, available_space, replay_policy, screenshot,
-};
+
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::display;
+#[cfg(target_os = "macos")]
+use macos as platform;
 #[cfg(windows)]
 use windows as platform;
 #[cfg(windows)]
 pub use windows::worker;
+
+pub(crate) use platform::{
+    Binding, GameFinder, Selector, WindowOffers, available_space, can_resume_auto_game,
+    replay_policy, screenshot,
+};
 
 pub(crate) const FREE_SPACE_RESERVE: u64 = 256 << 20;
 
@@ -54,7 +61,7 @@ struct Run {
     retain: u32,
     disk_check: Instant,
     #[cfg(any(windows, target_os = "macos"))]
-    audio_game_check: Option<Instant>,
+    game_audio: game_audio::GameAudio,
     backend: &'static str,
     last_frame: u64,
     last_frame_at: Instant,
@@ -92,6 +99,8 @@ pub(crate) struct CaptureState {
 pub(crate) struct ReplayPolicy {
     pub pause_on_source_loss: bool,
     pub requires_grant: bool,
+    /// Persist new video and audio choices before resolving them, even when replay is idle.
+    pub retain_input_selection: bool,
 }
 
 pub struct Capture {
@@ -204,13 +213,7 @@ impl Capture {
             available_space(&self.spool)? > FREE_SPACE_RESERVE,
             "Capture needs at least 256 MiB free"
         );
-        let input = platform::prepare(
-            &self.tools,
-            selector,
-            settings,
-            #[cfg(target_os = "macos")]
-            selected,
-        )?;
+        let input = platform::prepare(&self.tools, selector, settings, selected)?;
         let format = settings.encoding.unwrap_or_default().format;
         let mut failures = Vec::new();
         for name in platform::candidates(settings) {
@@ -238,17 +241,7 @@ impl Capture {
                         retain: settings.replay_buffer_seconds(),
                         disk_check: Instant::now(),
                         #[cfg(any(windows, target_os = "macos"))]
-                        audio_game_check: (settings.desktop_audio
-                            == clipp_protocol::APPLICATION_AUDIO
-                            // ScreenCaptureKit already follows this exact game
-                            // window, even while the title lookup is pending.
-                            && !(cfg!(target_os = "macos")
-                                && settings.target == clipp_protocol::AUTO_GAME)
-                            && settings
-                                .preferences
-                                .as_ref()
-                                .is_some_and(|p| p.game_volume.is_some()))
-                        .then(Instant::now),
+                        game_audio: game_audio::GameAudio::new(settings),
                         backend: platform::backend(selector),
                         last_frame: 0,
                         last_frame_at: Instant::now(),
@@ -434,16 +427,8 @@ impl Capture {
         }
         let exe = self.detector.sample(run.selector);
         #[cfg(any(windows, target_os = "macos"))]
-        if let Some(next) = &mut run.audio_game_check
-            && Instant::now() >= *next
-        {
-            let game = self
-                .detector
-                .status_game(Some(run.selector))
-                .map(|(path, _)| path);
-            run.encoder.set_audio_game(game);
-            *next = Instant::now() + Duration::from_secs(1);
-        }
+        run.game_audio
+            .update(&mut self.detector, run.selector, &run.encoder);
         run.games.observe(
             run.position(),
             exe.clone(),
@@ -571,11 +556,7 @@ impl Capture {
 
     pub fn status_for_target(&mut self, target: &str, selected: Option<&Binding>) -> Value {
         let mut status = self.status();
-        #[cfg(any(windows, target_os = "macos"))]
-        let games = true;
-        #[cfg(target_os = "linux")]
-        let games = !crate::linux::wayland();
-        status["game_detection"] = games.into();
+        status["game_detection"] = GameFinder::available().into();
         let selector =
             Self::source(self.run.as_ref().map(|run| run.selector), target, selected).ok();
         if let Some((exe, game)) = self.detector.status_game(selector) {

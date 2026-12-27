@@ -68,7 +68,7 @@ fn replacement_and_rollback_both_preserve_an_unrelated_application() -> Result<(
             substitute()?;
             bail!("Launch interrupted")
         });
-        let result = super::super::resume_after_failure(result, || {
+        let result = crate::updates::resume_after_failure(result, || {
             check_installation()?;
             panic!("Started media tools in an unrelated application")
         });

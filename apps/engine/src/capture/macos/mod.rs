@@ -20,7 +20,12 @@ pub(crate) fn replay_policy() -> super::ReplayPolicy {
     super::ReplayPolicy {
         pause_on_source_loss: true,
         requires_grant: true,
+        retain_input_selection: true,
     }
+}
+
+pub(crate) fn can_resume_auto_game(selection: Option<&Binding>) -> bool {
+    selection.is_some_and(Binding::game_ended)
 }
 
 pub(super) fn sources(

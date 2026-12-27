@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use std::{
     env,
-    os::unix::fs::MetadataExt,
+    os::unix::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -46,20 +46,27 @@ pub fn installation_in_progress() -> bool {
 }
 
 pub fn engine_command() -> Result<Command> {
-    sibling("clipp-engine")
+    Ok(recorder_command(&sibling("clipp-engine")?))
+}
+
+fn recorder_command(path: &Path) -> Command {
+    // The dashboard can exit at any time. SMAppService can stop the whole
+    // process group of the login launcher when startup is unregistered.
+    let mut command = Command::new(path);
+    command.process_group(0);
+    command
 }
 
 pub fn dashboard_command() -> Result<Command> {
-    sibling("clipp-dashboard")
+    Ok(Command::new(sibling("clipp-dashboard")?))
 }
 
-fn sibling(name: &str) -> Result<Command> {
+fn sibling(name: &str) -> Result<PathBuf> {
     let exe = env::current_exe()?;
-    let path = match bundle(&exe) {
+    Ok(match bundle(&exe) {
         Some(root) => binaries(root)?.join(name),
         None => exe.with_file_name(name),
-    };
-    Ok(Command::new(path))
+    })
 }
 
 pub(crate) fn media_dir(exe: &Path) -> Result<PathBuf> {
@@ -81,6 +88,22 @@ pub(crate) fn media_dir(exe: &Path) -> Result<PathBuf> {
         dir.display()
     );
     Ok(dir)
+}
+
+#[test]
+fn recorder_starts_in_its_own_process_group() -> Result<()> {
+    use rustix::process::{Pid, getpgid};
+    use std::process::Stdio;
+
+    // Keep a harmless child alive until the group check, then close its input.
+    let mut child = recorder_command(Path::new("/bin/cat"))
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let pid = Pid::from_child(&child);
+    let group = getpgid(Some(pid));
+    assert!(child.wait()?.success());
+    assert_eq!(group?, pid);
+    Ok(())
 }
 
 #[test]

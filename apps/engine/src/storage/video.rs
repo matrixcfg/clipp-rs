@@ -9,21 +9,20 @@ pub(super) const QUICK_JOB: Duration = Duration::from_secs(30);
 
 // The Mac bundle pins FFmpeg's color-managed scaler. A plain 10-to-8-bit
 // conversion would retain PQ/HLG values in an SDR share or thumbnail.
+const COLOR_MANAGED_SCALING: bool = cfg!(target_os = "macos");
+const POSTER_FILTER: &str = if COLOR_MANAGED_SCALING {
+    "scale=min(640\\,iw):min(480\\,ih):force_original_aspect_ratio=decrease:out_primaries=bt709:out_transfer=srgb:intent=perceptual"
+} else {
+    "scale=min(640\\,iw):min(480\\,ih):force_original_aspect_ratio=decrease"
+};
+
 pub(super) fn share_filter(scale: &str) -> String {
-    if cfg!(target_os = "macos") {
+    if COLOR_MANAGED_SCALING {
         format!(
             "{scale}:out_primaries=bt709:out_transfer=bt709:out_color_matrix=bt709:intent=perceptual"
         )
     } else {
         scale.into()
-    }
-}
-
-fn poster_filter() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "scale=min(640\\,iw):min(480\\,ih):force_original_aspect_ratio=decrease:out_primaries=bt709:out_transfer=srgb:intent=perceptual"
-    } else {
-        "scale=min(640\\,iw):min(480\\,ih):force_original_aspect_ratio=decrease"
     }
 }
 
@@ -161,7 +160,7 @@ impl Library {
                     "-frames:v",
                     "1",
                     "-vf",
-                    poster_filter(),
+                    POSTER_FILTER,
                     "-c:v",
                     "mjpeg",
                     "-q:v",

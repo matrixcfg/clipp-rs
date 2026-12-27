@@ -14,6 +14,14 @@ use std::{
     thread,
 };
 
+// Carbon reports individual registration conflicts and preserves the other keys.
+pub(super) const SHORTCUTS: super::ShortcutRules = super::ShortcutRules {
+    partial_registration: true,
+    last_function: 20,
+    help: "Use Control, Option, Shift or Command with a letter, digit or F1–F20 (F12 is reserved)",
+    aliases: &[("CMD", "SUPER"), ("COMMAND", "SUPER"), ("OPTION", "ALT")],
+};
+
 unsafe extern "C" {
     fn clipp_app_run();
     fn clipp_app_stop();
@@ -174,7 +182,7 @@ impl Shortcuts {
 }
 
 impl Tray {
-    pub fn bind_initial(&self, settings: &clipp_protocol::Settings) -> Result<()> {
+    pub fn bind_saved(&self, settings: &clipp_protocol::Settings) -> Result<()> {
         self.install(settings, true)
     }
 

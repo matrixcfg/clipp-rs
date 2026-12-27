@@ -1,8 +1,5 @@
-#[cfg(windows)]
-const FEED: &str = "latest.json";
-#[cfg(unix)]
-const FEED: &str = "latest-v2.json";
 use super::manifest::{self, MANIFEST_LIMIT, RELEASES, asset, version};
+use super::platform::FEED;
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, StatusCode, header::LOCATION};
 use semver::Version;
