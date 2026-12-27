@@ -9,6 +9,7 @@ on:
       - '!website/**'
       - 'CHANGELOG.md'
       - 'LICENSE.md'
+      - 'NOTICE.md'
       - 'docs/media-tools.md'
       - 'packaging/**'
       - 'assets/licenses/**'
@@ -20,6 +21,7 @@ on:
       - '!docs/images/**'
       - 'CHANGELOG.md'
       - 'LICENSE.md'
+      - 'NOTICE.md'
       - 'docs/media-tools.md'
       - 'packaging/**'
       - 'assets/licenses/**'
@@ -112,6 +114,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Check Linux package keys and notices
+        run: bash scripts/tests/package-linux.sh
       - name: Install Linux build and isolated desktop test dependencies
         run: |
           sudo apt-get update
