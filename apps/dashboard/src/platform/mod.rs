@@ -23,9 +23,16 @@ pub(crate) use native::{
     reduced_motion,
 };
 #[cfg(unix)]
-pub(crate) use unix::{dialogs, frame, preview};
+pub(crate) use unix::{dialogs, frame, installation, preview};
 #[cfg(windows)]
-pub(crate) use windows::{ComApartment, dialogs, frame, preview};
+pub(crate) use windows::{ComApartment, dialogs, frame, installation, preview};
+
+#[cfg(target_os = "linux")]
+pub(crate) use linux::uses_package_installer;
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn uses_package_installer(_: &clipp_protocol::UpdateStatus) -> bool {
+    false
+}
 
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/appearance.rs"]

@@ -2,6 +2,7 @@ mod backdrop;
 pub(crate) mod diagnostics;
 pub(crate) mod dialogs;
 pub(crate) mod frame;
+pub(crate) mod installation;
 pub(crate) mod microphone;
 pub(crate) mod player;
 pub(crate) mod preview;

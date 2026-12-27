@@ -14,6 +14,10 @@ pub(crate) fn reduced_motion() -> bool {
     false
 }
 
+pub(crate) fn uses_package_installer(status: &clipp_protocol::UpdateStatus) -> bool {
+    status.install_dir.as_ref() == Some(&clipp_protocol::installation::Package::Debian.location())
+}
+
 pub(crate) fn configure(ui: &crate::Dashboard) {
     let store = ui.global::<crate::Store>();
     let system = std::env::var_os("CLIPP_SYSTEM_TITLEBAR").is_some_and(|v| v == "1");
