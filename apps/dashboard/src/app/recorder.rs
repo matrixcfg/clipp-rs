@@ -422,8 +422,8 @@ mod tests {
         assert!(store.get_has_hardware_acceleration());
         assert!(!store.get_hardware_acceleration());
         ui.show()?;
-        let image = ui.window().take_snapshot()?;
         if let Some(path) = std::env::var_os("CLIPP_TEST_GENERAL_PNG") {
+            let image = ui.window().take_snapshot()?;
             image::save_buffer(
                 path,
                 image.as_bytes(),
@@ -483,7 +483,6 @@ mod tests {
         app.borrow_mut().settings = Some(base.clone());
         app.borrow().sync_pending_settings(&ui);
         ui.show()?;
-        ui.window().take_snapshot()?;
         let position = slint::LogicalPosition::new(432., 192.);
         let button = PointerEventButton::Left;
         ui.window()
@@ -557,8 +556,8 @@ mod tests {
         state.borrow_mut().settings = Some(base.clone());
         settings::populate(&ui, &base, &mut state.borrow_mut().sources);
         ui.show()?;
-        let image = ui.window().take_snapshot()?;
         if let Some(path) = std::env::var_os("CLIPP_TEST_STORAGE_PNG") {
+            let image = ui.window().take_snapshot()?;
             image::save_buffer(
                 path,
                 image.as_bytes(),

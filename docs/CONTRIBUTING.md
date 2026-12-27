@@ -142,9 +142,14 @@ scopes and one-off caches afterward. Keep local runners and raw captures out of 
 ```powershell
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
+./scripts/fetch-media.ps1
 cargo test --locked --workspace
 ./scripts/test-deployment.ps1 -ArtifactDirectory dist
 ```
+
+The storage tests use FFmpeg and ffprobe for synthetic imports, edits and
+screenshot recovery. On Windows, use `./scripts/fetch-media.ps1 -Offline`
+if the pinned tools are already cached. Linux uses the tools on `PATH`.
 
 Run the deployment check after packaging in a 64-bit PowerShell session.
 It checks the portable build and setup with a separate per-user installer identity.
@@ -154,8 +159,8 @@ It checks the portable build and setup with a separate per-user installer identi
 [Validation](../.github/workflows/validation.yml) skips draft PRs and most
 documentation changes. Changes to the changelog, license, packaged media guide
 or packaging files can trigger it. Ready PRs check formatting and run dashboard
-or workspace tests. The Linux job also lints and runs the private desktop test.
-Changes to scripts, workflows, release resources or the
+or workspace tests. On PRs, Linux runs the private desktop test and checks
+lints in parallel. Changes to scripts, workflows, release resources or the
 changelog also run the release tool tests. Main and manual runs also lint,
 package and test installation.
 Dispatch Validation on the branch for full checks before merging.

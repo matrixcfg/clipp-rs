@@ -140,35 +140,27 @@ fn download_aborts_before_writing_into_recording_reserve() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn inert_child() {
-    if std::env::var_os("CLIPP_INERT_UPDATE_TEST").is_some() {
-        let _ = io::stdin().read(&mut [0]);
-    }
-}
-
-#[test]
-fn inert_coordinator() -> Result<()> {
-    let args: Vec<_> = std::env::args().collect();
-    let Some(events) = args
-        .windows(2)
-        .find(|a| a[0] == "--skip" && a[1].contains('.'))
-    else {
-        return Ok(());
-    };
-    let signals = launcher::Signals::inherited(&events[1])?;
-    launcher::signal(&signals.ready)?;
-    installation::wait_exit(&signals.commit, 10_000)?;
-    launcher::signal(&signals.ready)?;
-    Ok(())
-}
+pub(super) const COORDINATOR: &str =
+    "--exact updates::tests::protected_coordinator_acknowledges_over_inherited_events --skip";
 
 #[test]
 fn protected_coordinator_acknowledges_over_inherited_events() -> Result<()> {
+    // The staged test executable receives the two inherited event handles after --skip.
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if let Some((events, flags)) = args.split_last()
+        && flags.iter().eq(COORDINATOR.split_whitespace())
+        && events.contains('.')
+    {
+        let signals = launcher::Signals::inherited(events)?;
+        launcher::signal(&signals.ready)?;
+        installation::wait_exit(&signals.commit, 10_000)?;
+        launcher::signal(&signals.ready)?;
+        return Ok(());
+    }
+
     let staging = tempfile::tempdir()?;
     let exe = staged_test_image(staging.path())?;
-    let (child, signals) =
-        launcher::coordinator(&exe, "--exact updates::tests::inert_coordinator --skip")?;
+    let (child, signals) = launcher::coordinator(&exe, COORDINATOR)?;
     launcher::wait_signal(&signals.ready, &child, 10_000)?;
     launcher::reset(&signals.ready)?;
     launcher::signal(&signals.commit)?;
@@ -206,6 +198,12 @@ fn cleanup_removes_only_managed_files_and_respects_live_locks() -> Result<()> {
 
 #[test]
 fn verified_download_handoff_waits_for_exact_child_and_recovers_on_failure() -> Result<()> {
+    const CHILD: &str = "CLIPP_INERT_UPDATE_TEST";
+    if std::env::var_os(CHILD).is_some() {
+        io::stdin().read_exact(&mut [0])?;
+        return Ok(());
+    }
+
     let dir = tempfile::tempdir()?;
     let (key, json, setup) = fixture();
     let tag = version(TAG)?;
@@ -246,8 +244,12 @@ fn verified_download_handoff_waits_for_exact_child_and_recovers_on_failure() -> 
     assert!(helper::verified_setup(staged.dir.path(), &tag, &installed, false, &key).is_err());
     let guard = helper::verified_setup(staged.dir.path(), &tag, &installed, true, &key)?;
     let mut child = crate::media_process::media_command(&std::env::current_exe()?)
-        .args(["--exact", "updates::tests::inert_child", "--nocapture"])
-        .env("CLIPP_INERT_UPDATE_TEST", "1")
+        .args([
+            "--exact",
+            "updates::tests::verified_download_handoff_waits_for_exact_child_and_recovers_on_failure",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()?;

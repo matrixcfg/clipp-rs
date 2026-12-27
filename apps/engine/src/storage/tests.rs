@@ -1,6 +1,6 @@
 use super::{
     Library,
-    files::{copy_new, open_import_source, publish_new, unique_suffix},
+    files::{copy_new, publish_new},
     queries::MAX_RETURNED_BOOKMARKS,
     video::QUICK_JOB,
 };
@@ -19,15 +19,16 @@ fn game_filter_counts_before_paging_and_preserves_older_libraries() {
     legacy.execute_batch("CREATE TABLE clips (id TEXT PRIMARY KEY, title TEXT NOT NULL, filename TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, duration_ms INTEGER NOT NULL, created_ms INTEGER NOT NULL, bytes INTEGER NOT NULL, ready INTEGER NOT NULL, trashed INTEGER NOT NULL DEFAULT 0);
         INSERT INTO clips VALUES ('Import-a','Legacy','Import-a.mp4','import',10,1,1,1,0);").unwrap();
     drop(legacy);
-    let lib = Library::open(root, PathBuf::new(), PathBuf::new()).unwrap();
+    let mut lib = Library::open(root, PathBuf::new(), PathBuf::new()).unwrap();
     assert!(lib.detail("Import-a").unwrap().game.is_none());
+    let fixtures = lib.db.transaction().unwrap();
     for i in 0..132 {
         let name = if i < 3 {
             "Game".into()
         } else {
             format!("Game {i:03}")
         };
-        lib.db
+        fixtures
             .execute(
                 "INSERT INTO clips (id,title,filename,kind,duration_ms,created_ms,bytes,ready,game)
             VALUES (?1,'Replay clip',?1||'.mp4','clip',10,?2,1,1,?3)",
@@ -35,6 +36,7 @@ fn game_filter_counts_before_paging_and_preserves_older_libraries() {
             )
             .unwrap();
     }
+    fixtures.commit().unwrap();
     let page = lib
         .browse(
             false,
@@ -97,7 +99,8 @@ fn game_filter_counts_before_paging_and_preserves_older_libraries() {
 #[test]
 fn games_page_counts_visible_videos_and_uses_the_latest_thumbnail() {
     let dir = tempfile::tempdir().unwrap();
-    let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+    let mut lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+    let fixtures = lib.db.transaction().unwrap();
     for (id, kind, created, ready, trashed, game) in [
         ("Session-z", "session", 1, 1, 0, Some("Arena")),
         ("Session-b", "session", 2, 1, 0, Some("Arena")),
@@ -113,7 +116,7 @@ fn games_page_counts_visible_videos_and_uses_the_latest_thumbnail() {
         ("Clip-k", "clip", 11, 1, 0, None),
         ("Clip-l", "clip", 12, 0, 0, Some("Pending")),
     ] {
-        lib.db
+        fixtures
             .execute(
                 "INSERT INTO clips (id,title,filename,kind,duration_ms,created_ms,bytes,ready,trashed,game)
                  VALUES (?1,'Test',?1||'.mp4',?2,10,?3,1,?4,?5,?6)",
@@ -121,6 +124,7 @@ fn games_page_counts_visible_videos_and_uses_the_latest_thumbnail() {
             )
             .unwrap();
     }
+    fixtures.commit().unwrap();
     let thumbnail = lib.thumbnail_path("Session-b");
     fs::write(&thumbnail, b"jpg").unwrap();
     let catalog = Library::open_catalog(dir.path().into()).unwrap();
@@ -148,7 +152,8 @@ fn games_page_counts_visible_videos_and_uses_the_latest_thumbnail() {
 
 #[test]
 fn pending_import_and_trash_survive_restart() {
-    let root = std::env::temp_dir().join(format!("clipp-library-{}", unique_suffix()));
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
     let open = || Library::open(root.clone(), PathBuf::new(), PathBuf::new()).unwrap();
     let lib = open();
     let filename = "Import-a.mp4";
@@ -225,8 +230,6 @@ fn pending_import_and_trash_survive_restart() {
         .unwrap();
     assert!(lib.purge(&clip.id).is_err());
     assert_eq!(fs::read(outside).unwrap(), b"keep");
-    drop((lib, reader));
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -281,16 +284,28 @@ fn original_export_conflict_does_not_hide_source_or_staging_errors() {
     assert_eq!(fs::read(&target).unwrap(), b"keep");
 }
 
+pub(super) fn media_tools() -> (PathBuf, PathBuf) {
+    #[cfg(target_os = "linux")]
+    let dir = crate::media_process::media_dir().unwrap();
+    #[cfg(not(target_os = "linux"))]
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/media");
+    let tool = |name| {
+        let path = dir.join(clipp_protocol::media::executable(name));
+        assert!(
+            path.is_file(),
+            "Missing {}. Fetch the media tools before running tests.",
+            path.display()
+        );
+        path
+    };
+    (tool("ffmpeg"), tool("ffprobe"))
+}
+
 #[test]
 fn video_import_export_thumbnail_and_recording_recovery() {
-    let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/media");
-    let ffmpeg = media.join("ffmpeg.exe");
-    let ffprobe = media.join("ffprobe.exe");
-    if !cfg!(windows) || !ffmpeg.is_file() || !ffprobe.is_file() {
-        eprintln!("Media integration test requires target/media/ffmpeg.exe and ffprobe.exe");
-        return;
-    }
-    let root = std::env::temp_dir().join(format!("clipp-media-{}", unique_suffix()));
+    let (ffmpeg, ffprobe) = media_tools();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
     let open = || Library::open(root.clone(), ffmpeg.clone(), ffprobe.clone()).unwrap();
     let lib = open();
     let source = root.join("Fixture å.mkv");
@@ -374,11 +389,16 @@ fn video_import_export_thumbnail_and_recording_recovery() {
             .all(|clip| clip.bookmarks_ms.is_empty())
     );
     lib.trash(&session.id).unwrap();
-    let locked = open_import_source(&orphan).unwrap();
-    assert!(lib.purge(&session.id).is_err());
-    assert_eq!(lib.list(true, 0, 10).unwrap().len(), 1);
-    assert!(lib.restore(&session.id).is_err());
-    drop(locked);
+    #[cfg(windows)]
+    {
+        // Windows holds the import source without delete sharing.
+        let _locked = super::files::open_import_source(&orphan).unwrap();
+        assert!(lib.purge(&session.id).is_err());
+        assert_eq!(lib.list(true, 0, 10).unwrap().len(), 1);
+        assert!(lib.restore(&session.id).is_err());
+    }
+    #[cfg(unix)]
+    lib.purge(&session.id).unwrap();
     drop(lib);
 
     let lib = open();
@@ -392,8 +412,6 @@ fn video_import_export_thumbnail_and_recording_recovery() {
         fs::read(shared_file).unwrap(),
         fs::read(&clip.path).unwrap()
     );
-    drop(lib);
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -431,12 +449,7 @@ fn storage_limit_removes_trash_first_and_protects_favorites_and_imports() {
 fn edits_keep_sources_and_only_publish_verified_outputs() {
     use crate::work::Render;
     use clipp_protocol::{ClipEdit, EditOutput, Quality, RenderState};
-    let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/media");
-    let ffmpeg = media.join("ffmpeg.exe");
-    let ffprobe = media.join("ffprobe.exe");
-    if !ffmpeg.is_file() || !ffprobe.is_file() {
-        return;
-    }
+    let (ffmpeg, ffprobe) = media_tools();
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().into(), ffmpeg.clone(), ffprobe.clone()).unwrap();
     let original = dir.path().join("media/Session-a.mp4");
@@ -602,10 +615,11 @@ fn edits_keep_sources_and_only_publish_verified_outputs() {
 fn trash_batches_span_pages_and_keep_live_and_unfinished_media() {
     use clipp_protocol::TrashAction;
     let dir = tempfile::tempdir().unwrap();
-    let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+    let mut lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
     let ids: Vec<_> = (0..32).map(|i| format!("Clip-{i:x}")).collect();
+    let fixtures = lib.db.transaction().unwrap();
     for id in &ids {
-        lib.db
+        fixtures
             .execute(
                 "INSERT INTO clips (id,title,filename,kind,duration_ms,created_ms,bytes,ready)
             VALUES (?1,'Replay',?1||'.mp4','clip',10,1,1,1)",
@@ -614,6 +628,7 @@ fn trash_batches_span_pages_and_keep_live_and_unfinished_media() {
             .unwrap();
         fs::write(dir.path().join(format!("media/{id}.mp4")), b"x").unwrap();
     }
+    fixtures.commit().unwrap();
     lib.trash_batch(TrashAction::Move(ids.clone())).unwrap();
     lib.trash_batch(TrashAction::Restore(ids[..2].to_vec()))
         .unwrap();

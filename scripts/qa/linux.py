@@ -392,14 +392,17 @@ def exercise():
                 reply = command("quit")
                 assert reply["accepted"]
                 wait_for(lambda: not endpoint.exists(), "Stale recorder socket", timeout=2)
-            def stopped():
-                with (runtime / "engine-v1.lock").open() as lock:
+            # The command server releases its socket before the recorder finishes
+            # draining media. A second launch exits successfully while this lock is held.
+            def released(path):
+                with path.open() as lock:
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         return True
                     except BlockingIOError:
                         return False
-            wait_for(stopped, "Engine did not stop")
+            wait_for(lambda: released(runtime / "engine-v1.lock"), "Engine did not release IPC")
+            wait_for(lambda: released(library / "engine.lock"), "Engine did not release the library")
             if engine_only:
                 assert app.wait(timeout=10) == 0
         if app.poll() is None:

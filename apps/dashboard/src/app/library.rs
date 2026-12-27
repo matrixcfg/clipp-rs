@@ -367,8 +367,8 @@ fn trash_actions() -> anyhow::Result<()> {
     app.borrow_mut().update_library(&ui, browse.clone(), page());
     ui.show()?;
     let snapshot = |name: &str| -> anyhow::Result<()> {
-        let frame = ui.window().take_snapshot()?;
         if let Some(dir) = std::env::var_os("CLIPP_TEST_TRASH_PNG") {
+            let frame = ui.window().take_snapshot()?;
             image::save_buffer(
                 std::path::PathBuf::from(dir).join(format!("{name}.png")),
                 frame.as_bytes(),
