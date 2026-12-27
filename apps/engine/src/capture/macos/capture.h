@@ -35,7 +35,8 @@ bool clipp_filter_png(SCContentFilter *filter, int fd, char *error);
 @interface CLVideoWriter : NSObject
 - (instancetype)initWithSettings:(NSDictionary *)settings hardware:(BOOL)hardware
                            error:(char *)error;
-- (int)writeFrame:(CVPixelBufferRef)image to:(int)fd error:(char *)error;
+- (int)writeFrame:(CVPixelBufferRef)image sequence:(uint64_t)sequence
+               to:(int)fd error:(char *)error;
 @end
 
 @interface CLCaptureAudio : NSObject <SCStreamOutput>
@@ -55,6 +56,6 @@ bool clipp_filter_png(SCContentFilter *filter, int fd, char *error);
 @property(nonatomic, strong) NSDictionary *settings;
 @property(nonatomic, strong) CLVideoWriter *writer;
 @property(nonatomic, strong) dispatch_semaphore_t ready;
-@property(atomic, strong) id latest;
+@property(atomic, readonly) id latest;
 @property(atomic, copy) NSString *failure;
 @end

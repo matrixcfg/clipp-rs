@@ -51,7 +51,32 @@ static SCContentFilter *resolve(uint32_t source, pid_t owner, SCShareableContent
     return nil;
 }
 
-@implementation CLScreen
+@implementation CLScreen {
+    id _latest;
+    uint64_t _sequence;
+}
+
+// ScreenCaptureKit recycles its surfaces. Publish a sequence number with
+// each delivery instead of using the address of a pixel buffer as its ID.
+- (BOOL)publish:(id)image {
+    @synchronized (self) {
+        BOOL first = _latest == nil;
+        _latest = image;
+        ++_sequence;
+        return first;
+    }
+}
+
+- (id)snapshot:(uint64_t *)sequence {
+    @synchronized (self) {
+        if (sequence) *sequence = _sequence;
+        return _latest;
+    }
+}
+
+- (id)latest {
+    return [self snapshot:NULL];
+}
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     self.failure = error.localizedDescription ?: @"Screen sharing stopped";
@@ -83,9 +108,7 @@ static SCContentFilter *resolve(uint32_t source, pid_t owner, SCShareableContent
     }
     CVPixelBufferRef image = CMSampleBufferGetImageBuffer(sample);
     if (!image) return;
-    BOOL first = self.latest == nil;
-    self.latest = (__bridge id)image;
-    if (first) dispatch_semaphore_signal(_ready);
+    if ([self publish:(__bridge id)image]) dispatch_semaphore_signal(_ready);
 }
 
 - (void)stop {
@@ -183,9 +206,11 @@ int clipp_capture_write(void *context, int fd, char *error) {
         CLScreen *screen = (__bridge CLScreen *)context;
         NSString *failure = screen.failure ?: screen.audio.failure;
         if (failure) return clipp_failure(error, failure);
-        id image = screen.latest;
+        uint64_t sequence;
+        id image = [screen snapshot:&sequence];
         if (!image) return clipp_failure(error, @"The selected source stopped providing frames");
-        int result = [screen.writer writeFrame:(__bridge CVPixelBufferRef)image to:fd error:error];
+        int result = [screen.writer writeFrame:(__bridge CVPixelBufferRef)image
+                                      sequence:sequence to:fd error:error];
         // Positive values are errno. Only a writer failure (-2) can retry
         // the first frame with a different encoder on this same source.
         return result < 0 ? -2 : result;
@@ -292,7 +317,7 @@ void *clipp_capture_fixture(const char *json) {
         CVPixelBufferRef image;
         if (CVPixelBufferCreate(NULL, width, height, format,
             (__bridge CFDictionaryRef)attributes, &image)) return NULL;
-        screen.latest = CFBridgingRelease(image);
+        [screen publish:CFBridgingRelease(image)];
         if (hdr) {
             CVBufferSetAttachment(image, kCVImageBufferColorPrimariesKey,
                                   kCVImageBufferColorPrimaries_ITU_R_2020,
@@ -336,15 +361,21 @@ bool clipp_frame_status_fixture(void *context) {
             NULL, image, description, &timing, &sample);
         CFRelease(description);
         if (result) return false;
-        screen.latest = nil;
+        [screen publish:nil];
         screen.ready = dispatch_semaphore_create(0);
         NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, true);
         NSMutableDictionary *frame = attachments.firstObject;
         frame[SCStreamFrameInfoStatus] = @(SCFrameStatusStarted);
         [screen receiveScreen:sample];
+        uint64_t first = 0, idle = 0, next = 0;
+        bool ok = [screen snapshot:&first] == surface && first != 0;
         frame[SCStreamFrameInfoStatus] = @(SCFrameStatusIdle);
         [screen receiveScreen:sample];
-        bool ok = screen.latest == surface && !screen.failure;
+        ok = ok && [screen snapshot:&idle] == surface && idle == first && !screen.failure;
+        // A complete update may contain a recycled buffer at the same address.
+        frame[SCStreamFrameInfoStatus] = @(SCFrameStatusComplete);
+        [screen receiveScreen:sample];
+        ok = ok && [screen snapshot:&next] == surface && next > idle;
         for (NSNumber *status in @[@(SCFrameStatusBlank), @(SCFrameStatusSuspended),
                                    @(SCFrameStatusStopped)]) {
             screen.failure = nil;

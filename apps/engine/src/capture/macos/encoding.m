@@ -84,6 +84,7 @@ static int raw_planes(CVPixelBufferRef image, size_t width, size_t height,
     VTCompressionSessionRef _session;
     VTPixelTransferSessionRef _transfer;
     CVPixelBufferRef _converted;
+    uint64_t _convertedSequence;
     int32_t _width, _height, _fps;
     int64_t _index;
     CMTime _origin;
@@ -187,7 +188,8 @@ static int raw_planes(CVPixelBufferRef image, size_t width, size_t height,
     return write_packet((__bridge CMSampleBufferRef)sample, _hevc, key, fd, error);
 }
 
-- (int)writeFrame:(CVPixelBufferRef)image to:(int)fd error:(char *)error {
+- (int)writeFrame:(CVPixelBufferRef)image sequence:(uint64_t)sequence
+               to:(int)fd error:(char *)error {
     if (_session && !_index) _origin = CMClockGetTime(CMClockGetHostTimeClock());
     if (_repeat) image = (__bridge CVPixelBufferRef)_repeat;
     if (CVPixelBufferGetWidth(image) != (size_t)_width ||
@@ -208,8 +210,13 @@ static int raw_planes(CVPixelBufferRef image, size_t width, size_t height,
                 return clipp_failure(error, @"Cannot allocate HDR conversion surface");
             }
         }
-        if (VTPixelTransferSessionTransferImage(_transfer, image, _converted)) {
-            return clipp_failure(error, @"Cannot convert the HDR capture surface");
+        // Idle captures still emit frames at the recording rate. Reuse
+        // the converted pixels until a new screen sample arrives.
+        if (sequence != _convertedSequence) {
+            if (VTPixelTransferSessionTransferImage(_transfer, image, _converted)) {
+                return clipp_failure(error, @"Cannot convert the HDR capture surface");
+            }
+            _convertedSequence = sequence;
         }
         image = _converted;
     } else if (actual != (_hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange :
