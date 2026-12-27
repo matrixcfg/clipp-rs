@@ -8,7 +8,8 @@
 typedef struct {
   AVFilterGraph *graph;
   AVFilterContext *input, *output;
-  AVFrame *linear;
+  AVFrame *linear, *converted;
+  uint64_t sequence;
 } Hdr;
 
 static int open_hdr(Hdr *hdr, AVCodecContext *v, const AVFrame *src, int software) {
@@ -20,7 +21,8 @@ static int open_hdr(Hdr *hdr, AVCodecContext *v, const AVFrame *src, int softwar
   }
   hdr->graph = avfilter_graph_alloc();
   hdr->linear = av_frame_alloc();
-  if (!hdr->graph || !hdr->linear)
+  hdr->converted = av_frame_alloc();
+  if (!hdr->graph || !hdr->linear || !hdr->converted)
     return AVERROR(ENOMEM);
   hdr->graph->nb_threads = 4;
   hdr->linear->format = AV_PIX_FMT_GBRPF32LE;
@@ -57,7 +59,13 @@ static __m128 rgba(const uint16_t *pixel) {
   return _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)pixel));
 }
 
-static int convert_hdr(Hdr *hdr, const AVFrame *src, AVFrame *dst, int64_t pts) {
+static int convert_hdr(Hdr *hdr, const AVFrame *src, int64_t pts, uint64_t sequence) {
+  // The worker repeats an immutable capture until a new sequence arrives.
+  // Zero means the caller supplied no identity. Frame addresses can be recycled.
+  if (sequence && sequence == hdr->sequence)
+    return 0;
+  hdr->sequence = 0;
+  av_frame_unref(hdr->converted);
   AVFrame *f = hdr->linear;
   if (src->format != AV_PIX_FMT_RGBAF16LE || src->width < 4 || src->width != f->width ||
       src->height != f->height)
@@ -82,5 +90,7 @@ static int convert_hdr(Hdr *hdr, const AVFrame *src, AVFrame *dst, int64_t pts) 
   }
   f->pts = pts;
   TRY(av_buffersrc_add_frame_flags(hdr->input, f, AV_BUFFERSRC_FLAG_KEEP_REF));
-  return av_buffersink_get_frame(hdr->output, dst);
+  TRY(av_buffersink_get_frame(hdr->output, hdr->converted));
+  hdr->sequence = sequence;
+  return 0;
 }

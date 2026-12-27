@@ -29,7 +29,10 @@ fn check_ramp(tools: &Path, height: usize) -> Result<()> {
         .flat_map(|v| [v, v, v, 0x3c00].repeat(64))
         .flat_map(u16::to_le_bytes)
         .collect();
-    fs::write(dir.path().join("ramp.raw"), row.repeat(128))?;
+    // Hold the ramp across a GOP boundary, then switch to a black capture.
+    let mut raw = row.repeat(128);
+    raw.resize(raw.len() * 2, 0);
+    fs::write(dir.path().join("ramp.raw"), raw)?;
     let status = Command::new(std::env::current_exe()?)
         .current_dir(dir.path())
         .env("CLIPP_HDR_TEST_CHILD", height.to_string())
@@ -43,8 +46,6 @@ fn check_ramp(tools: &Path, height: usize) -> Result<()> {
             "error",
             "-i",
             "current.m3u8",
-            "-frames:v",
-            "1",
             "-pix_fmt",
             "yuv420p10le",
             "-f",
@@ -53,21 +54,29 @@ fn check_ramp(tools: &Path, height: usize) -> Result<()> {
         ])
         .output()?;
     assert!(decoded.status.success());
-    assert_eq!(decoded.stdout.len(), 384 * height * 3);
-    if height > 128 {
-        let top = u16::from_le_bytes(decoded.stdout[700..702].try_into()?);
-        assert!(top.abs_diff(64) <= 5, "expected black padding, got {top}");
-    }
-    for (i, expected) in [64, 490, 551, 615, 680, 723].into_iter().enumerate() {
-        let x = 2 * (height / 2 * 384 + 32 + 64 * i);
-        let y = u16::from_le_bytes(decoded.stdout[x..x + 2].try_into()?);
-        assert!(y.abs_diff(expected) <= 5, "stripe {i}: {y} vs {expected}");
+    let frame_size = 384 * height * 3;
+    assert_eq!(decoded.stdout.len(), 34 * frame_size);
+    for (index, frame) in decoded.stdout.chunks_exact(frame_size).enumerate() {
+        if height > 128 {
+            let top = u16::from_le_bytes(frame[700..702].try_into()?);
+            assert!(top.abs_diff(64) <= 5, "expected black padding, got {top}");
+        }
+        for (i, level) in [64, 490, 551, 615, 680, 723].into_iter().enumerate() {
+            let expected = if index < 31 { level } else { 64 };
+            let x = 2 * (height / 2 * 384 + 32 + 64 * i);
+            let y = u16::from_le_bytes(frame[x..x + 2].try_into()?);
+            assert!(
+                y.abs_diff(expected) <= 5,
+                "frame {index} stripe {i}: {y} vs {expected}"
+            );
+        }
     }
     Ok(())
 }
 
 fn encode_ramp(tools: &Path) -> Result<()> {
     let api = Api::open(tools)?;
+    let video = api.video_with_sequence.expect("rebuild the media adapter");
     let mut source = ptr::null_mut();
     let mut frame = ptr::null_mut();
     let mut writer = ptr::null_mut();
@@ -94,8 +103,14 @@ fn encode_ramp(tools: &Path) -> Result<()> {
             &options,
             &mut writer,
         ))?;
-        for i in 0..34 {
-            api.check((api.video)(writer, frame, i))?;
+        for i in 0..31 {
+            api.check(video(writer, frame, i, 1))?;
+        }
+        (api.release)(frame);
+        api.check((api.next)(source, &mut frame, &mut pts))?;
+        assert!(!frame.is_null());
+        for i in 31..34 {
+            api.check(video(writer, frame, i, 2))?;
         }
         api.check((api.finish)(writer))?;
         (api.release)(frame);

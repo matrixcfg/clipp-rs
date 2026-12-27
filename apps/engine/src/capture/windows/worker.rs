@@ -33,6 +33,7 @@ struct WriterOptions {
 }
 type Writer = unsafe extern "C" fn(Handle, *const c_char, *const WriterOptions, *mut Handle) -> i32;
 type Video = unsafe extern "C" fn(Handle, Handle, i64) -> i32;
+type VideoWithSequence = unsafe extern "C" fn(Handle, Handle, i64, u64) -> i32;
 type Audio = unsafe extern "C" fn(Handle, *const i16, i64) -> i32;
 type Finish = unsafe extern "C" fn(Handle) -> i32;
 type Error = unsafe extern "C" fn(i32, *mut c_char, usize);
@@ -42,6 +43,7 @@ struct Api {
     release: Release,
     writer: Writer,
     video: Video,
+    video_with_sequence: Option<VideoWithSequence>,
     audio: Audio,
     finish: Finish,
     error: Error,
@@ -68,10 +70,11 @@ impl Api {
             );
             macro_rules! function {
                 ($name:literal,$ty:ty) => {
-                    std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(
-                        GetProcAddress(module, concat!($name, "\0").as_ptr())
-                            .context(concat!("Missing media export ", $name))?,
-                    )
+                    function!(optional $name, $ty).context(concat!("Missing media export ", $name))?
+                };
+                (optional $name:literal,$ty:ty) => {
+                    GetProcAddress(module, concat!($name, "\0").as_ptr())
+                        .map(|p| std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(p))
                 };
             }
             Ok(Self {
@@ -80,6 +83,7 @@ impl Api {
                 release: function!("media_release", Release),
                 writer: function!("media_writer_v3", Writer),
                 video: function!("media_video_written", Video),
+                video_with_sequence: function!(optional "media_video_written_v2", VideoWithSequence),
                 audio: function!("media_audio_tracks", Audio),
                 finish: function!("media_finish", Finish),
                 error: function!("media_error", Error),
@@ -343,6 +347,8 @@ pub fn worker(args: &[OsString]) -> Result<()> {
     };
     let mut writer = ptr::null_mut();
     api.check(unsafe { (api.writer)(current.frame.0, codec.as_ptr(), &options, &mut writer) })?;
+    // Older adapters still encode each submission without reusing HDR conversion.
+    let hdr_video = api.video_with_sequence.filter(|_| options.hdr != 0);
     let start = Instant::now();
     let skip_frames = (start.duration_since(origin).as_secs_f64() * 48_000.0).round() as u64;
     let (audio_tx, audio_rx) = mpsc::sync_channel(8);
@@ -425,7 +431,12 @@ pub fn worker(args: &[OsString]) -> Result<()> {
             drops += seq.saturating_sub(previous + 1);
         }
         previous = seq;
-        let written = unsafe { (api.video)(writer, current.frame.0, index) };
+        let written = unsafe {
+            match hdr_video {
+                Some(video) => video(writer, current.frame.0, index, seq),
+                None => (api.video)(writer, current.frame.0, index),
+            }
+        };
         if let Err(error) = api.check(written) {
             source_error = Some(error.context("Writing captured video"));
             break;
