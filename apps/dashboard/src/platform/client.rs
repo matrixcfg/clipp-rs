@@ -2,8 +2,9 @@ mod startup;
 
 use crate::{AppPage, Dashboard, Shortcuts};
 use anyhow::{Context, Result};
-use clipp_protocol::{Clip, Command, Settings, Sources, Status, UpdatePhase, request};
+use clipp_protocol::{Clip, ClipEdit, Command, Settings, Sources, Status, UpdatePhase, request};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ pub enum Job {
     Preset(Command),
     SaveShortcuts(Shortcuts),
     Request(Command),
-    Render(Box<clipp_protocol::ClipEdit>),
+    Render(Box<ClipEdit>, RenderHandle),
     Updater(Command),
     Sources,
     Browse(Browse),
@@ -46,7 +47,8 @@ pub struct Page {
 pub enum Update {
     TrashSettled(usize),
     Connecting,
-    Render(Result<(u32, u64), String>),
+    // No job key if the user cancelled before submission.
+    Render(Result<Option<(u32, u64)>, String>),
     Favorite(String, Result<(), String>),
     Offline(String),
     Status(Box<Status>),
@@ -64,6 +66,48 @@ pub enum Update {
     },
     Sources(Sources),
     Message(String),
+}
+
+// The first of Cancel and the recorder reply decides who sends the command.
+// The UI can exit before dispatching the reply, so the worker owns early clicks.
+#[derive(Clone, Default)]
+pub struct RenderHandle(Arc<OnceLock<RenderStart>>);
+
+enum RenderStart {
+    Cancelled,
+    Accepted(u64),
+}
+
+impl RenderHandle {
+    pub fn cancel(&self) -> Option<Command> {
+        match self.0.get_or_init(|| RenderStart::Cancelled) {
+            RenderStart::Cancelled => None,
+            &RenderStart::Accepted(token) => Some(Command::CancelRender { token }),
+        }
+    }
+
+    pub(crate) fn submit(
+        self,
+        edit: Box<ClipEdit>,
+        request: impl Fn(&Command) -> Result<serde_json::Value>,
+        send: impl Fn(Update),
+    ) {
+        if matches!(self.0.get(), Some(RenderStart::Cancelled)) {
+            send(Update::Render(Ok(None)));
+            return;
+        }
+        let result = request(&Command::Render { edit }).and_then(|reply| {
+            let pid = reply["pid"].as_u64().context("Missing recorder PID")? as u32;
+            let token = reply["token"].as_u64().context("Missing render token")?;
+            if self.0.set(RenderStart::Accepted(token)).is_err()
+                && let Err(error) = request(&Command::CancelRender { token })
+            {
+                send(Update::Message(error.to_string()));
+            }
+            Ok(Some((pid, token)))
+        });
+        send(Update::Render(result.map_err(|e| e.to_string())));
+    }
 }
 
 pub struct Client {
@@ -203,15 +247,7 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                 let result = configure(|settings| shortcuts.apply(settings));
                 after_status = Some(Update::ShortcutsResult(result));
             }
-            Some(Job::Render(edit)) => {
-                let result = request(&Command::Render { edit }).and_then(|reply| {
-                    Ok((
-                        reply["pid"].as_u64().context("Missing recorder PID")? as u32,
-                        reply["token"].as_u64().context("Missing render token")?,
-                    ))
-                });
-                send(Update::Render(result.map_err(|e| e.to_string())));
-            }
+            Some(Job::Render(edit, handle)) => handle.submit(edit, request, &send),
             Some(Job::Request(command)) => {
                 if matches!(command, Command::TrashBatch { .. }) {
                     pending_trash += 1;

@@ -1,19 +1,64 @@
 use super::{App, Dashboard, Editor, message};
-use crate::platform::clipboard::{file as copy_file, sequence};
 use crate::{
     features::library::export_name,
-    platform::{client::Job, dialogs},
+    platform::{
+        client::{Job, RenderHandle},
+        clipboard, dialogs,
+    },
 };
 use clipp_protocol::{ClipEdit, Command, EditOutput, Quality, RenderState, RenderStatus};
 use slint::{ComponentHandle, Model};
-use std::{cell::RefCell, ffi::OsStr, path::PathBuf};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
-#[derive(Default)]
 pub(in crate::app) struct Output {
-    pending: Option<(u32, u64)>,
-    clipboard_sequence: Option<u32>,
-    last_copy: Option<PathBuf>,
-    saved: Option<String>,
+    pending: Option<Pending>,
+    // The player can close or switch clips while a render is in flight.
+    ready: HashMap<String, Action>,
+    sequence: fn() -> Option<u32>,
+    copy_file: fn(&Path) -> bool,
+}
+
+impl Default for Output {
+    fn default() -> Self {
+        Self {
+            pending: None,
+            ready: HashMap::new(),
+            sequence: clipboard::sequence,
+            copy_file: clipboard::file,
+        }
+    }
+}
+
+struct Pending {
+    source: String,
+    key: Option<(u32, u64)>,
+    handle: RenderHandle,
+    destination: Destination,
+}
+
+enum Destination {
+    Library,
+    Export,
+    Clipboard(Option<u32>),
+}
+
+enum Action {
+    Open(String),
+    Copy(PathBuf),
+}
+
+impl Action {
+    fn message(&self) -> &'static str {
+        match self {
+            Self::Open(_) => "Saved to Library",
+            Self::Copy(_) => "Your file is ready to copy.",
+        }
+    }
 }
 
 pub(super) fn export(app: &RefCell<App>, ui: &Dashboard) {
@@ -51,31 +96,38 @@ fn size_limit(index: i32, custom: &str) -> Result<Option<u32>, &'static str> {
 }
 
 impl App {
-    pub(super) fn clear_result(&mut self, ui: &Dashboard) {
+    fn current_action(&self) -> Option<&Action> {
+        self.editor.as_ref()?;
+        self.render.ready.get(&self.selected.as_ref()?.id)
+    }
+
+    pub(super) fn show_result(&self, ui: &Dashboard) {
         let editor = ui.global::<Editor>();
-        self.render.last_copy = None;
-        self.render.saved = None;
-        editor.set_saved(false);
-        editor.set_copy_ready(false);
+        let action = self.current_action();
+        editor.set_saved(matches!(action, Some(Action::Open(_))));
+        editor.set_copy_ready(matches!(action, Some(Action::Copy(_))));
         editor.set_error(false);
-        editor.set_result(Default::default());
+        editor.set_result(action.map_or("", Action::message).into());
     }
 
     pub(super) fn render_edit(&mut self, ui: &Dashboard, output: EditOutput) {
         let editor = ui.global::<Editor>();
-        if editor.get_rendering() || !editor.get_ready() {
+        if self.render.pending.is_some() || !editor.get_ready() {
             return;
         }
-        self.clear_result(ui);
         let (Some(clip), Some(edit)) = (&self.selected, &self.editor) else {
             return;
         };
         let limit_mb = match size_limit(editor.get_size_index(), &editor.get_custom_size()) {
             Ok(limit) => limit,
-            Err(e) => return feedback(ui, e, true),
+            Err(e) => return self.feedback(ui, &clip.id, e, true),
         };
         let audio = editor.get_track().max(0) as usize;
-        let copy = matches!(output, EditOutput::Clipboard);
+        let destination = match output {
+            EditOutput::Library { .. } => Destination::Library,
+            EditOutput::Export { .. } => Destination::Export,
+            EditOutput::Clipboard => Destination::Clipboard((self.render.sequence)()),
+        };
         let request = ClipEdit {
             id: clip.id.clone(),
             output,
@@ -89,25 +141,33 @@ impl App {
                 _ => Quality::Balanced,
             },
         };
-        if self.send(ui, Job::Render(Box::new(request))) {
+        let handle = RenderHandle::default();
+        if self.send(ui, Job::Render(Box::new(request), handle.clone())) {
+            self.render.pending = Some(Pending {
+                source: clip.id.clone(),
+                key: None,
+                handle,
+                destination,
+            });
+            self.render.ready.remove(&clip.id);
+            self.show_result(ui);
             editor.set_rendering(true);
             editor.set_progress(0);
-            self.render.clipboard_sequence = copy.then(sequence).flatten();
         }
     }
 
     pub(in crate::app) fn render_accepted(
         &mut self,
         ui: &Dashboard,
-        result: Result<(u32, u64), String>,
+        result: Result<Option<(u32, u64)>, String>,
     ) {
+        let Some(pending) = &mut self.render.pending else {
+            return;
+        };
         match result {
-            Ok(key) => self.render.pending = Some(key),
-            Err(e) => {
-                self.render.clipboard_sequence = None;
-                ui.global::<Editor>().set_rendering(false);
-                feedback(ui, &e, true);
-            }
+            Ok(Some(key)) => pending.key = Some(key),
+            Ok(None) => self.finish_render(ui, RenderState::Cancelled),
+            Err(e) => self.finish_render(ui, RenderState::Failed(e)),
         }
     }
 
@@ -119,70 +179,114 @@ impl App {
     ) {
         let editor = ui.global::<Editor>();
         editor.set_supported(status.is_some());
-        let Some(key) = self.render.pending else {
+        let Some(key) = self.render.pending.as_ref().and_then(|job| job.key) else {
             return;
         };
         let state = status
             .filter(|s| key == (pid, s.token))
-            .map(|s| s.state)
-            .unwrap_or_else(|| {
-                RenderState::Failed(
-                    "The recorder lost the render job. Check the destination.".into(),
-                )
-            });
+            .map_or(RenderState::Idle, |s| s.state);
         if let RenderState::Running(percent) = state {
             editor.set_progress(i32::from(percent));
             return;
         }
-        self.render.pending = None;
-        editor.set_rendering(false);
-        let initial = self.render.clipboard_sequence.take();
-        match state {
-            RenderState::Saved(id) => {
-                self.render.saved = Some(id);
-                editor.set_saved(true);
-                feedback(ui, "Saved to Library", false);
+        self.finish_render(ui, state);
+    }
+
+    fn finish_render(&mut self, ui: &Dashboard, state: RenderState) {
+        let Some(job) = self.render.pending.take() else {
+            return;
+        };
+        ui.global::<Editor>().set_rendering(false);
+        let source = job.source;
+        let (action, auto_copy) = match (state, job.destination) {
+            (RenderState::Saved(id), Destination::Library) => (Action::Open(id), false),
+            (RenderState::Clipboard(path), Destination::Clipboard(initial)) => (
+                Action::Copy(path),
+                initial.is_some() && initial == (self.render.sequence)(),
+            ),
+            (RenderState::Exported, Destination::Export) => {
+                return self.feedback(ui, &source, "Exported MP4", false);
             }
-            RenderState::Exported => feedback(ui, "Exported MP4", false),
-            RenderState::Cancelled => feedback(ui, "Render cancelled", false),
-            RenderState::Clipboard(path) => {
-                self.render.last_copy = Some(path);
-                if initial.is_some() && initial == sequence() {
-                    self.copy_last(ui);
-                } else {
-                    editor.set_copy_ready(true);
-                    feedback(ui, "Your file is ready to copy.", false);
-                }
+            (RenderState::Cancelled, _) => {
+                return self.feedback(ui, &source, "Render cancelled", false);
             }
-            RenderState::Failed(e) => feedback(ui, &e, true),
-            _ => {}
+            (RenderState::Failed(e), _) => return self.feedback(ui, &source, &e, true),
+            _ => {
+                return self.feedback(
+                    ui,
+                    &source,
+                    "The recorder lost the render job. Check the destination.",
+                    true,
+                );
+            }
+        };
+        let text = action.message();
+        self.render.ready.insert(source.clone(), action);
+        if auto_copy {
+            self.copy_result(ui, &source);
+        } else if self.editing(&source) {
+            self.show_result(ui);
+        } else {
+            message(ui, text);
         }
     }
 
-    pub(super) fn cancel_render(&self, ui: &Dashboard) {
-        if let Some((_, token)) = self.render.pending {
-            self.request(ui, Command::CancelRender { token });
+    pub(super) fn cancel_render(&mut self, ui: &Dashboard) {
+        let Some(job) = &mut self.render.pending else {
+            return;
+        };
+        // A late cancellation can race publication. Never auto-copy after Cancel.
+        if let Destination::Clipboard(initial) = &mut job.destination {
+            *initial = None;
+        }
+        if let Some(command) = job
+            .key
+            .map(|(_, token)| Command::CancelRender { token })
+            .or_else(|| job.handle.cancel())
+        {
+            self.request(ui, command);
         }
     }
 
     pub(super) fn open_saved(&mut self, ui: &Dashboard) {
-        if let Some(id) = self.render.saved.take() {
+        if let Some(Action::Open(id)) = self.current_action() {
+            let id = id.clone();
             self.open(ui, &id);
         }
     }
 
+    pub(in crate::app) fn saved_clip_opened(&mut self, id: &str) {
+        if let Some(clip) = &self.selected
+            && matches!(self.render.ready.get(&clip.id), Some(Action::Open(saved)) if saved == id)
+        {
+            self.render.ready.remove(&clip.id);
+        }
+    }
+
     pub(super) fn copy_last(&mut self, ui: &Dashboard) {
-        let copied = self.render.last_copy.as_deref().is_some_and(copy_file);
-        let editor = ui.global::<Editor>();
-        editor.set_copy_ready(!copied);
-        if copied {
-            editor.set_result(Default::default());
-            editor.set_error(false);
-            if editor.get_active() {
+        if self.editor.is_some()
+            && let Some(clip) = &self.selected
+        {
+            let source = clip.id.clone();
+            self.copy_result(ui, &source);
+        }
+    }
+
+    fn copy_result(&mut self, ui: &Dashboard, source: &str) {
+        let Some(Action::Copy(path)) = self.render.ready.get(source) else {
+            return;
+        };
+        if (self.render.copy_file)(path) {
+            self.render.ready.remove(source);
+            if self.editing(source) {
+                self.show_result(ui);
                 super::copy_tick::play(ui);
             }
         } else {
-            feedback(ui, "Couldn’t copy the file. Try again.", true);
+            if self.editing(source) {
+                ui.global::<Editor>().set_copy_ready(true);
+            }
+            self.feedback(ui, source, "Couldn’t copy the file. Try again.", true);
         }
     }
 
@@ -190,7 +294,7 @@ impl App {
         if self
             .selected
             .as_ref()
-            .is_some_and(|clip| !clip.trashed && copy_file(&clip.path))
+            .is_some_and(|clip| !clip.trashed && clipboard::file(&clip.path))
         {
             super::copy_tick::play(ui);
         } else {
@@ -200,17 +304,24 @@ impl App {
             );
         }
     }
-}
 
-fn feedback(ui: &Dashboard, text: &str, error: bool) {
-    let editor = ui.global::<Editor>();
-    if editor.get_active() {
-        editor.set_result(text.into());
-        editor.set_error(error);
-    } else {
-        message(ui, text);
+    fn editing(&self, source: &str) -> bool {
+        self.editor.is_some() && self.selected.as_ref().is_some_and(|clip| clip.id == source)
+    }
+
+    fn feedback(&self, ui: &Dashboard, source: &str, text: &str, error: bool) {
+        if self.editing(source) {
+            let editor = ui.global::<Editor>();
+            editor.set_result(text.into());
+            editor.set_error(error);
+        } else {
+            message(ui, text);
+        }
     }
 }
+
+#[cfg(test)]
+mod lifecycle;
 
 #[cfg(test)]
 mod tests {

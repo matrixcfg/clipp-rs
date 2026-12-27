@@ -325,6 +325,7 @@ impl App {
             },
             history_index,
         );
+        self.saved_clip_opened(&clip.id);
         self.selected = Some(clip);
         self.start_player(ui, position);
         if position.is_some() && self.player.is_some() {
