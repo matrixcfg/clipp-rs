@@ -1,33 +1,37 @@
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+mod registration;
+mod steam;
+pub(super) mod tracking;
 #[cfg(windows)]
 mod windows;
+
 #[cfg(unix)]
 use clipp_protocol::local_path as local_drive;
+#[cfg(not(target_os = "macos"))]
+use installed_executable as installed_title;
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos::{self as platform, installed_title};
 #[cfg(windows)]
-use windows::local_drive;
+use windows::{self as platform, local_drive};
 #[cfg(windows)]
 pub(in crate::capture) use windows::{executable, process_path};
 
+pub(crate) use clipp_protocol::icon_path;
+use clipp_protocol::{executable_key as path_key, normalized_path};
+pub(crate) use registration::register;
+use serde::Deserialize;
 use std::{
     collections::HashMap,
     fs,
     io::Read,
     path::{Path, PathBuf},
 };
-#[cfg(windows)]
-mod epic;
-#[cfg(windows)]
-mod icon;
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "macos")]
-use macos as icon;
-mod registration;
-mod steam;
-pub(super) mod tracking;
 
-pub(crate) use clipp_protocol::icon_path;
-pub(crate) use registration::register;
-use serde::Deserialize;
 fn read_small(path: &Path, limit: usize) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     fs::File::open(path)
@@ -58,7 +62,7 @@ pub(crate) struct GameKey {
 }
 
 pub(crate) fn recognize(root: &Path, exe: &Path) -> Option<String> {
-    identify(root, exe).map(|(name, _)| name)
+    identify(root, exe, None).map(|(name, _)| name)
 }
 
 pub(super) fn automatic_candidate(
@@ -73,7 +77,14 @@ pub(super) fn automatic_candidate(
     }
 }
 
-fn identify(root: &Path, exe: &Path) -> Option<(String, Option<StoreId>)> {
+fn identify(root: &Path, exe: &Path, preset: Option<String>) -> Option<(String, Option<StoreId>)> {
+    let (name, store) = lookup(root, exe).or_else(|| preset.map(|name| (name, None)))?;
+    #[cfg(any(windows, target_os = "macos"))]
+    let _ = platform::cache_icon(root, &name, exe);
+    Some((name, store))
+}
+
+fn lookup(root: &Path, exe: &Path) -> Option<(String, Option<StoreId>)> {
     if !local_drive(exe) {
         return None;
     }
@@ -97,16 +108,12 @@ fn identify(root: &Path, exe: &Path) -> Option<(String, Option<StoreId>)> {
     if !valid_name(name) {
         return None;
     }
-    #[cfg(any(windows, target_os = "macos"))]
-    let _ = icon::cache(root, name, exe);
     Some((name.into(), store))
 }
 
 pub(super) fn same_path(a: &Path, b: &Path) -> bool {
     path_key(a) == path_key(b)
 }
-
-use clipp_protocol::{executable_key as path_key, normalized_path};
 
 fn title_key(title: &str) -> String {
     title
@@ -116,13 +123,7 @@ fn title_key(title: &str) -> String {
         .collect()
 }
 
-fn installed_title(exe: &Path) -> Option<(String, Option<StoreId>)> {
-    // App metadata, never a similarly named file in a shared ancestor
-    // such as /Applications, establishes the game identity on macOS.
-    #[cfg(target_os = "macos")]
-    if let Some(app) = macos::bundle(exe) {
-        return macos::installed_bundle(app, exe);
-    }
+fn installed_executable(exe: &Path) -> Option<(String, Option<StoreId>)> {
     let dir = exe.parent()?;
     let stem = exe.file_stem()?.to_str()?;
     let lower = stem.to_ascii_lowercase();
@@ -158,8 +159,13 @@ fn installed_title(exe: &Path) -> Option<(String, Option<StoreId>)> {
     {
         return None;
     }
-    let unity = (dir.join("UnityPlayer.dll").is_file()
-        || (cfg!(target_os = "linux") && dir.join("UnityPlayer.so").is_file()))
+    // Include Windows games running through a compatibility layer.
+    const UNITY_PLAYERS: &[&str] = &[
+        "UnityPlayer.dll",
+        #[cfg(target_os = "linux")]
+        "UnityPlayer.so",
+    ];
+    let unity = UNITY_PLAYERS.iter().any(|name| dir.join(name).is_file())
         && dir
             .join(format!("{stem}_Data/globalgamemanagers"))
             .is_file();
@@ -187,10 +193,8 @@ fn installed_title(exe: &Path) -> Option<(String, Option<StoreId>)> {
                 .map(|(name, id)| (name, Some(StoreId::Steam(id))));
         }
         #[cfg(windows)]
-        if folder.join(".egstore").is_dir()
-            && let Some((name, id)) = epic::game(folder, exe, &exe_name)
-        {
-            return Some((name, id.map(|id| StoreId::Epic(id.to_ascii_lowercase()))));
+        if let Some(game) = windows::epic_game(folder, exe, &exe_name) {
+            return Some(game);
         }
         if let Some(name) = gog_title(folder, exe, &exe_name) {
             return Some((name, None));
@@ -271,6 +275,10 @@ mod tests {
         fs::write(&exe, []).unwrap();
         let mut settings = Settings::default();
         assert!(!automatic_candidate(root, &settings, &exe));
+        assert_eq!(
+            identify(root, &exe, Some("Preset".into())),
+            Some(("Preset".into(), None))
+        );
         settings.game_presets.push(GamePreset {
             executable: exe.clone(),
             name: "Pilot".into(),
@@ -281,6 +289,10 @@ mod tests {
             assert!(automatic_candidate(root, &settings, &exe));
         }
         register(root, &exe, "Pilot").unwrap();
+        assert_eq!(
+            identify(root, &exe, Some("Preset".into())),
+            Some(("Pilot".into(), None))
+        );
         settings.game_presets[0].mode = GameMode::Off;
         assert!(!automatic_candidate(root, &settings, &exe));
         assert_eq!(recognize(root, &exe).as_deref(), Some("Pilot"));

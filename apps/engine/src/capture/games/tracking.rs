@@ -111,12 +111,7 @@ impl Detector {
             if let Ok(job) = thread::Builder::new()
                 .name("game metadata".into())
                 .spawn(move || {
-                    let (name, store) = identify(&root, &path).or_else(|| {
-                        let name = custom?;
-                        #[cfg(any(windows, target_os = "macos"))]
-                        let _ = super::icon::cache(&root, &name, &path);
-                        Some((name, None))
-                    })?;
+                    let (name, store) = identify(&root, &path, custom)?;
                     let icon = icon_path(&root, &name);
                     Some(Game {
                         key: GameKey {

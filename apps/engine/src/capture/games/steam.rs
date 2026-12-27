@@ -1,15 +1,11 @@
-use super::{read_small, same_path};
-#[cfg(windows)]
-use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr};
+use super::{
+    platform::{matches_launch_path, steam_home},
+    read_small, same_path,
+};
 use std::{
     fs::{self, File},
     io::{BufReader, Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
-};
-#[cfg(windows)]
-use windows_sys::{
-    Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
-    core::w,
+    path::Path,
 };
 
 pub(super) fn game(
@@ -63,43 +59,6 @@ pub(super) fn game(
         };
     }
     None
-}
-
-#[cfg(target_os = "linux")]
-fn steam_home() -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    [
-        ".local/share/Steam",
-        ".steam/steam",
-        ".var/app/com.valvesoftware.Steam/data/Steam",
-    ]
-    .into_iter()
-    .map(|dir| home.join(dir))
-    .find(|root| root.is_absolute() && root.join("appcache/appinfo.vdf").is_file())
-}
-
-#[cfg(target_os = "macos")]
-fn steam_home() -> Option<PathBuf> {
-    Some(std::env::home_dir()?.join("Library/Application Support/Steam"))
-}
-
-#[cfg(windows)]
-fn steam_home() -> Option<PathBuf> {
-    let mut buf = [0u16; 1024];
-    let mut size = (buf.len() * 2) as u32;
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Valve\\Steam"),
-            w!("SteamPath"),
-            RRF_RT_REG_SZ,
-            ptr::null_mut(),
-            buf.as_mut_ptr().cast(),
-            &mut size,
-        )
-    };
-    let path: PathBuf = OsString::from_wide(&buf[..buf.iter().position(|&w| w == 0)?]).into();
-    (status == 0 && super::local_drive(&path)).then_some(path)
 }
 
 fn word(reader: &mut impl Read) -> Option<u32> {
@@ -165,28 +124,9 @@ fn string<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
     Some(value)
 }
 
-pub(super) fn matches_launch_path(launch: &str, exe: &Path) -> bool {
-    let matches =
-        |path: &Path, expected: &Path| same_path(path.strip_prefix(".").unwrap_or(path), expected);
-    // macOS launches an application bundle. The caller also checks
-    // CFBundleExecutable before accepting the process as the game.
-    #[cfg(target_os = "macos")]
-    if let Some(app) = super::macos::bundle(exe)
-        && matches(Path::new(launch), app)
-    {
-        return true;
-    }
-    // Steam's Proton entries use Windows separators. The window owner
-    // has already been resolved to a case-sensitive local path.
-    if cfg!(target_os = "linux")
-        && launch.contains('\\')
-        && exe
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
-    {
-        return matches(Path::new(&launch.replace('\\', "/")), exe);
-    }
-    matches(Path::new(launch), exe)
+pub(super) fn matches_path(launch: &str, exe: &Path) -> bool {
+    let path = Path::new(launch);
+    same_path(path.strip_prefix(".").unwrap_or(path), exe)
 }
 
 fn classify(mut data: &[u8], keys: Option<&[&[u8]]>, exe: &Path) -> Option<(bool, bool)> {

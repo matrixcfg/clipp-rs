@@ -1,4 +1,4 @@
-use super::{read_small, same_path, title_key};
+use crate::capture::games::{read_small, same_path, title_key};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use std::{

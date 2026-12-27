@@ -5,8 +5,19 @@ use anyhow::{Result, ensure};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+pub(super) fn steam_home() -> Option<PathBuf> {
+    Some(std::env::home_dir()?.join("Library/Application Support/Steam"))
+}
+
+pub(super) fn matches_launch_path(launch: &str, exe: &Path) -> bool {
+    // Steam may launch the bundle or its executable. Metadata checks
+    // CFBundleExecutable before accepting the process as the game.
+    bundle(exe).is_some_and(|app| steam::matches_path(launch, app))
+        || steam::matches_path(launch, exe)
+}
 
 unsafe extern "C" {
     fn clipp_game_metadata(
@@ -19,7 +30,7 @@ unsafe extern "C" {
     fn clipp_game_icon(path: *const c_char, output: *const c_char) -> bool;
 }
 
-pub(super) fn bundle(exe: &Path) -> Option<&Path> {
+fn bundle(exe: &Path) -> Option<&Path> {
     let dir = exe.parent()?;
     let app = dir.parent()?.parent()?;
     (dir.ends_with("Contents/MacOS") && app.extension()? == "app").then_some(app)
@@ -53,7 +64,12 @@ fn metadata(exe: &Path) -> Option<(bool, String)> {
     Some((kind == 2, title.to_owned()))
 }
 
-pub(super) fn installed_bundle(app: &Path, exe: &Path) -> Option<(String, Option<StoreId>)> {
+pub(super) fn installed_title(exe: &Path) -> Option<(String, Option<StoreId>)> {
+    // Never use similarly named files in a shared ancestor such as
+    // /Applications to identify a bundle with missing or invalid metadata.
+    let Some(app) = bundle(exe) else {
+        return super::installed_executable(exe);
+    };
     let (game, title) = metadata(exe)?;
     let game = game || engine_resources(app, exe);
     for folder in app.ancestors().take(6) {
@@ -84,7 +100,7 @@ fn engine_resources(app: &Path, exe: &Path) -> bool {
     unity || unreal || godot
 }
 
-pub(super) fn cache(root: &Path, name: &str, exe: &Path) -> Result<()> {
+pub(super) fn cache_icon(root: &Path, name: &str, exe: &Path) -> Result<()> {
     let Some(app) = bundle(exe) else {
         return Ok(());
     };
@@ -185,7 +201,6 @@ mod tests {
 
     #[test]
     fn steam_bundle_paths_are_exact() {
-        use super::super::steam::matches_launch_path;
         let exe = Path::new("folder/Flight.app/Contents/MacOS/Pilot");
         assert!(matches_launch_path("folder/Flight.app", exe));
         assert!(matches_launch_path(
