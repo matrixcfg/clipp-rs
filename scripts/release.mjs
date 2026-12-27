@@ -120,9 +120,8 @@ function assetNames(version, desktop) {
   return names;
 }
 
-function checksums(directory, version) {
-  const desktop = readdirSync(directory).includes('latest-v2.json');
-  return assetNames(version, desktop).map(name => digest(join(directory, name)) + '  ' + name + '\n').join('');
+function checksums(directory, names) {
+  return names.map(name => digest(join(directory, name)) + '  ' + name + '\n').join('');
 }
 
 function checkSize(file) {
@@ -146,8 +145,8 @@ export function verifyAssets(directory, version, setupHash) {
 function readPackageSignatures(directory, version, setupHash) {
   const actual = readdirSync(directory).sort();
   const desktop = actual.includes('latest-v2.json');
-  const names = [...assetNames(version, desktop), 'SHA256SUMS'].sort();
-  if (!isDeepStrictEqual(actual, names)) fail('Unexpected release asset set.');
+  const names = assetNames(version, desktop);
+  if (!isDeepStrictEqual(actual, [...names, 'SHA256SUMS'].sort())) fail('Unexpected release asset set.');
   const setup = join(directory, setupName(version));
   checkSize(setup);
   if (digest(setup) !== setupHash) fail('Setup differs from the tested build.');
@@ -172,7 +171,7 @@ function readPackageSignatures(directory, version, setupHash) {
     }
     if (!isDeepStrictEqual(current, desktopManifest(data, signatures))) fail('Desktop manifest differs from the signed metadata.');
   }
-  if (read(join(directory, 'SHA256SUMS')) !== checksums(directory, version)) fail('Release checksum mismatch.');
+  if (read(join(directory, 'SHA256SUMS')) !== checksums(directory, names)) fail('Release checksum mismatch.');
   return assets;
 }
 
@@ -481,7 +480,7 @@ function restoreProof(source, destination, version, commit, identity, minisign) 
     for (const name of [setupName(version), ...linuxPackages(version).map(p => p.name)]) {
       copyFileSync(join(source, name), join(assets, name));
     }
-    writeFileSync(join(assets, 'SHA256SUMS'), checksums(assets, version));
+    writeFileSync(join(assets, 'SHA256SUMS'), checksums(assets, assetNames(version, true)));
     verifySigned(assets, version, hash, minisign);
     renameSync(assets, destination);
   } finally { rmSync(scratch, { recursive: true, force: true }); }
@@ -516,7 +515,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         break;
       }
       case 'manifest': writeJson(join(a, 'latest.json'), manifest(read(c), b, new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'))); break;
-      case 'checksums': writeFileSync(join(a, 'SHA256SUMS'), checksums(a, b)); break;
+      case 'checksums': {
+        const names = assetNames(b, readdirSync(a).includes('latest-v2.json'));
+        writeFileSync(join(a, 'SHA256SUMS'), checksums(a, names));
+        break;
+      }
       case 'verify-assets': verifyAssets(a, b, c); break;
       case 'verify-signed': verifySigned(...args); break;
       case 'validation-comment': console.log(validationComment(...args)); break;
