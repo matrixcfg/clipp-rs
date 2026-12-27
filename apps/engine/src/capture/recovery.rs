@@ -68,6 +68,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn uncertain_run_format_preserves_the_open_session_and_unpinned_tail() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let jobs = root.path().join("spool/jobs");
+        let id = spool::id();
+        let run = root.path().join("spool/runs").join(&id);
+        fs::create_dir_all(&jobs)?;
+        fs::create_dir_all(&run)?;
+        let job = Job::create(&jobs, "Session", id, 0, None, None)?;
+        fs::write(job.dir.join("init.mp4"), b"decoder configuration")?;
+        for n in 0..4 {
+            fs::write(job.dir.join(format!("p{n:09}.m4s")), b"pinned")?;
+        }
+        let tail = "p000000004.m4s";
+        fs::write(run.join(tail), b"last fragment")?;
+        fs::create_dir(run.join("init.mp4"))?;
+
+        let restart = || Capture::new(root.path().to_owned(), root.path().to_owned());
+        let capture = restart()?;
+        assert!(capture.jobs[0].failed);
+        assert_eq!(Job::load(job.dir.clone())?.intent.end, None);
+        assert_eq!(fs::read(run.join(tail))?, b"last fragment");
+        drop(capture);
+
+        // The job's pinned decoder configuration suffices when the run's is gone.
+        fs::remove_dir(run.join("init.mp4"))?;
+        let capture = restart()?;
+        assert!(capture.jobs[0].ready());
+        assert_eq!(Job::load(job.dir.clone())?.intent.end, Some(5.));
+        assert_eq!(fs::read(job.dir.join(tail))?, b"last fragment");
+        assert!(!run.exists());
+        Ok(())
+    }
+
+    #[test]
     fn transport_pins_cannot_replace_missing_fragments_during_recovery() -> Result<()> {
         let root = tempfile::tempdir()?;
         let jobs = root.path().join("spool/jobs");
