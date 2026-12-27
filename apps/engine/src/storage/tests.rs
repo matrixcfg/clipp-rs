@@ -1,6 +1,6 @@
 use super::{
     Library,
-    files::{open_import_source, unique_suffix},
+    files::{copy_new, open_import_source, publish_new, unique_suffix},
     queries::MAX_RETURNED_BOOKMARKS,
     video::QUICK_JOB,
 };
@@ -227,6 +227,58 @@ fn pending_import_and_trash_survive_restart() {
     assert_eq!(fs::read(outside).unwrap(), b"keep");
     drop((lib, reader));
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn original_export_rejects_an_occupied_name_before_copy_and_at_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.mp4");
+    let staging = dir.path().join("export.part");
+    let target = dir.path().join("export.mp4");
+    fs::write(&source, b"original").unwrap();
+
+    copy_new(&source, &staging, Some(&target)).unwrap();
+    fs::write(&target, b"keep").unwrap();
+    let late = publish_new(&staging, &target).unwrap_err();
+    assert_eq!(fs::read(&staging).unwrap(), b"original");
+    fs::remove_file(&staging).unwrap();
+
+    let early = copy_new(&source, &staging, Some(&target)).unwrap_err();
+    assert_eq!(early.raw_os_error(), late.raw_os_error());
+    assert!(!staging.exists());
+    assert_eq!(fs::read(&target).unwrap(), b"keep");
+}
+
+#[test]
+#[cfg(unix)]
+fn original_export_treats_a_dangling_symlink_as_occupied() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.png");
+    let target = dir.path().join("export.png");
+    let missing = dir.path().join("missing");
+    fs::write(&source, b"original").unwrap();
+    std::os::unix::fs::symlink(&missing, &target).unwrap();
+    let error = copy_new(&source, &dir.path().join("export.part"), Some(&target)).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read_link(target).unwrap(), missing);
+    assert!(!missing.exists());
+}
+
+#[test]
+fn original_export_conflict_does_not_hide_source_or_staging_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.png");
+    let staging = dir.path().join("export.part");
+    let target = dir.path().join("export.png");
+    fs::write(&target, b"keep").unwrap();
+    let error = copy_new(&source, &staging, Some(&target)).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+
+    fs::write(&source, b"original").unwrap();
+    let missing = dir.path().join("missing/export.part");
+    let error = copy_new(&source, &missing, Some(&target)).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(fs::read(&target).unwrap(), b"keep");
 }
 
 #[test]

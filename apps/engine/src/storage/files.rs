@@ -49,13 +49,43 @@ pub(super) fn unique_suffix() -> String {
     )
 }
 
-pub(super) fn copy_new(source: &Path, target: &Path) -> io::Result<()> {
+fn export_conflict(path: &Path) -> Option<io::Error> {
+    path.symlink_metadata().ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, MAX_PATH};
+
+        // MoveFileExW can reject long names and alternate streams even when
+        // the metadata lookup succeeds. Let it report the actual path error.
+        if path.as_os_str().encode_wide().count() >= MAX_PATH as usize
+            || path.file_name()?.as_encoded_bytes().contains(&b':')
+        {
+            return None;
+        }
+        Some(io::Error::from_raw_os_error(ERROR_ALREADY_EXISTS as i32))
+    }
+    #[cfg(unix)]
+    {
+        Some(rustix::io::Errno::EXIST.into())
+    }
+}
+
+pub(super) fn copy_new(source: &Path, target: &Path, export_to: Option<&Path>) -> io::Result<()> {
     let mut source = File::open(source)?;
     let mut target_file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(target)?;
-    let result = io::copy(&mut source, &mut target_file).and_then(|_| target_file.sync_all());
+    // Keep source and staging errors first. A name can be taken while the export
+    // waits in the queue, or later during the copy, so publish_new still decides.
+    let result = if let Some(error) = export_to.and_then(export_conflict)
+        && source.metadata().is_ok_and(|meta| meta.is_file())
+    {
+        Err(error)
+    } else {
+        io::copy(&mut source, &mut target_file).and_then(|_| target_file.sync_all())
+    };
     if result.is_err() {
         drop(target_file);
         let _ = fs::remove_file(target);
