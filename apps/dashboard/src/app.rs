@@ -214,12 +214,7 @@ fn run_window(
         EventResult::Propagate
     });
     let result = ui.run();
-    let mut app = closing.borrow_mut();
-    // Closing immediately after an edit must still let the recorder acknowledge it.
-    app.updates = std::sync::mpsc::channel().1;
-    if let Some(worker) = app.client_thread.take() {
-        worker.stop(&app.jobs);
-    }
+    closing.borrow_mut().shutdown(&ui);
     result?;
     Ok(())
 }
@@ -305,6 +300,17 @@ fn bind_dashboard(
 }
 
 impl App {
+    fn shutdown(&mut self, ui: &Dashboard) {
+        // The event loop no longer advances the microphone timeout. Drop the
+        // meter before waiting on IPC so a late permission grant cannot start it.
+        self.stop_mic_test(ui);
+        // Closing immediately after an edit must still let the recorder acknowledge it.
+        self.updates = std::sync::mpsc::channel().1;
+        if let Some(worker) = self.client_thread.take() {
+            worker.stop(&self.jobs);
+        }
+    }
+
     fn connect(&self, ui: &Dashboard) {
         if self.send(ui, Job::Connect) {
             ui.set_connecting(true);
@@ -328,6 +334,25 @@ impl App {
 
 fn message(ui: &Dashboard, text: impl Into<SharedString>) {
     ui.set_message(text.into());
+}
+
+#[test]
+fn dashboard_exit_cancels_the_microphone_test_without_another_timer_tick() -> Result<()> {
+    use std::{sync::mpsc, time::Duration};
+    let ui = crate::test_dashboard()?;
+    let app = bind_dashboard(&ui, None, mpsc::sync_channel(1).0, mpsc::channel().1);
+    let store = ui.global::<crate::Store>();
+    store.set_testing_mic(true);
+    store.set_meter_level(50);
+    let mut app = app.borrow_mut();
+    app.mic_timer
+        .start(slint::TimerMode::Repeated, Duration::from_secs(5), || {});
+    assert!(app.mic_timer.running());
+    app.shutdown(&ui);
+    assert!(!app.mic_timer.running());
+    assert!(!store.get_testing_mic());
+    assert_eq!(store.get_meter_level(), 0);
+    Ok(())
 }
 
 #[test]

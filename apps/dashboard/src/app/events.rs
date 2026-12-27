@@ -135,11 +135,8 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
         };
         let store = ui.global::<crate::Store>();
         let mut app = app.borrow_mut();
-        app.meter.take();
-        app.mic_timer.stop();
-        store.set_meter_level(0);
         if store.get_testing_mic() {
-            store.set_testing_mic(false);
+            app.stop_mic_test(&ui);
             return;
         }
         let index = ui.get_mic_index();
@@ -179,15 +176,12 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
                     || error.is_some()
                     || level.is_none()
                 {
-                    app.meter.take();
-                    store.set_testing_mic(false);
-                    store.set_meter_level(0);
+                    app.stop_mic_test(&ui);
                     if let Some(error) = error {
                         message(&ui, format!("Microphone test: {error}"));
                     } else if level.is_none() {
                         message(&ui, "The microphone disconnected");
                     }
-                    app.mic_timer.stop();
                 } else {
                     store.set_meter_level(level.unwrap_or_default() as i32);
                 }
@@ -669,6 +663,14 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
 }
 
 impl App {
+    pub(super) fn stop_mic_test(&mut self, ui: &Dashboard) {
+        self.mic_timer.stop();
+        self.meter.take();
+        let store = ui.global::<crate::Store>();
+        store.set_testing_mic(false);
+        store.set_meter_level(0);
+    }
+
     fn dispatch(&mut self, ui: &Dashboard) {
         while let Ok(update) = self.updates.try_recv() {
             match update {
