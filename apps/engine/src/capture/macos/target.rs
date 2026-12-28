@@ -20,6 +20,7 @@ unsafe extern "C" {
     fn clipp_display_matches(id: u32, uuid: *const u8) -> bool;
     fn clipp_windows(context: *mut c_void, visit: Visitor, display: u32) -> bool;
     fn clipp_window_matches(id: u32, pid: i32, launch: u64) -> bool;
+    fn clipp_game_window_gone(id: u32, pid: i32, launch: u64) -> bool;
     fn clipp_process_path(pid: i32, launch: u64, output: *mut c_char, capacity: u32) -> bool;
 }
 
@@ -254,9 +255,8 @@ pub(crate) struct Binding {
 
 impl Binding {
     pub(super) fn game_ended(&self) -> bool {
-        // A live window with a stopped stream (Stop Sharing, a device
-        // disconnect or an encoder failure) is not a normal game exit.
-        !self.alive() && unsafe { clipp_screen_access() }
+        let w = self.window;
+        self.ticket == 0 && unsafe { clipp_game_window_gone(w.id, w.pid, w.launch) }
     }
 
     pub fn alive(&self) -> bool {
@@ -428,6 +428,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn automatic_replay_requires_proof_the_game_window_is_gone() {
+        unsafe extern "C" {
+            fn clipp_game_window_fixture() -> bool;
+        }
+        // SAFETY: synthetic WindowServer snapshots and process stamps only.
+        assert!(unsafe { clipp_game_window_fixture() });
+    }
+
+    #[test]
     fn a_valid_display_still_needs_permission_to_continue_sharing() {
         let Some(display) = displays().first().copied() else {
             return;
@@ -510,13 +519,24 @@ mod tests {
                 .confirmed_game(Some(&binding), Some(Path::new("/Games/Other")))
                 .is_err()
         );
-        assert!(Selector::resolve("window:0", Some(&binding)).is_err());
+        assert_eq!(
+            Selector::resolve("window:0", Some(&binding))
+                .unwrap_err()
+                .to_string(),
+            "Select the window again"
+        );
         binding.window.launch += 1;
         assert!(selector.confirmed_game(Some(&binding), Some(game)).is_err());
         binding.window = window;
         binding.ticket = 987;
         assert!(selector.confirmed_game(Some(&binding), Some(game)).is_err());
-        assert!(Selector::resolve(AUTO_GAME, Some(&binding)).is_err());
+        assert_eq!(
+            Selector::resolve(AUTO_GAME, Some(&binding))
+                .unwrap_err()
+                .to_string(),
+            "Select the window again"
+        );
+        assert!(!binding.game_ended());
     }
 
     #[test]
@@ -542,7 +562,10 @@ mod tests {
         let third = ticket(&row);
         assert_ne!(second, third);
         offers.refresh(&[]);
-        assert!(Binding::prepare(&mut format!("window:{third}"), None, &offers).is_err());
+        assert!(matches!(
+            Binding::prepare(&mut format!("window:{third}"), None, &offers),
+            Err(error) if error.to_string() == "Refresh the window list"
+        ));
         assert_ne!(third, ticket(&row));
         assert!(Selector::resolve("window:0", None).is_err());
         assert!(Selector::resolve(AUTO_GAME, None).is_err());

@@ -80,6 +80,46 @@ bool clipp_window_matches(uint32_t window, pid_t pid, uint64_t launch) {
     }
 }
 
+static bool windowInteger(CFDictionaryRef row, CFStringRef key, int64_t *value) {
+    CFNumberRef number = CFDictionaryGetValue(row, key);
+    return number && CFGetTypeID(number) == CFNumberGetTypeID() &&
+           !CFNumberIsFloatType(number) && CFNumberGetValue(number, kCFNumberSInt64Type, value);
+}
+
+// A failed capture check is not evidence that the game exited. Only an
+// unambiguous snapshot can retire a binding after a stream interruption.
+static bool gameWindowGone(uint32_t window, pid_t pid, uint64_t launch,
+                           CFArrayRef list, uint64_t currentLaunch, bool permitted) {
+    if (!permitted || !list || !window || pid <= 0 || !launch) return false;
+    int64_t owner = 0;
+    CFIndex count = CFArrayGetCount(list);
+    for (CFIndex i = 0; i < count; ++i) {
+        CFDictionaryRef row = CFArrayGetValueAtIndex(list, i);
+        int64_t number, layer;
+        if (!row || CFGetTypeID(row) != CFDictionaryGetTypeID() ||
+            !windowInteger(row, kCGWindowNumber, &number) || number <= 0 || number > UINT32_MAX)
+            return false;
+        if (number != window) continue;
+        // A second row with the same window ID makes the owner ambiguous.
+        if (owner != 0 || !windowInteger(row, kCGWindowOwnerPID, &owner) || owner <= 0 ||
+            owner > INT32_MAX || !windowInteger(row, kCGWindowLayer, &layer) || layer != 0)
+            return false;
+    }
+    // Missing ID, a different owner, or a reused PID with a known start time.
+    return owner != pid || (currentLaunch != 0 && currentLaunch != launch);
+}
+
+bool clipp_game_window_gone(uint32_t window, pid_t pid, uint64_t launch) {
+    if (!clipp_screen_access()) return false;
+    // Include minimized windows. The picker filters and its row cap do not apply.
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+    if (!list) return false;
+    uint64_t current = started(pid);
+    bool gone = gameWindowGone(window, pid, launch, list, current, clipp_screen_access());
+    CFRelease(list);
+    return gone;
+}
+
 // Use the WindowServer's front-to-back order. A display sample only needs
 // one executable, while the picker needs all eligible windows and titles.
 typedef void (*Visitor)(void *, uint32_t, pid_t, uint64_t, const char *, const char *);
@@ -114,4 +154,33 @@ bool clipp_windows(void *context, Visitor visit, uint32_t display) {
 
 bool clipp_process_path(pid_t pid, uint64_t launch, char *path, uint32_t size) {
     return launch && started(pid) == launch && proc_pidpath(pid, path, size) > 0;
+}
+
+bool clipp_game_window_fixture(void) {
+    @autoreleasepool {
+        NSString *number = (__bridge NSString *)kCGWindowNumber;
+        NSString *owner = (__bridge NSString *)kCGWindowOwnerPID;
+        NSString *layer = (__bridge NSString *)kCGWindowLayer;
+        NSDictionary *other = @{number: @1, owner: @3, layer: @0};
+        NSDictionary *game = @{number: @8, owner: @3, layer: @0};
+        NSDictionary *minimized = @{number: @8, owner: @3, layer: @0,
+                                    (__bridge NSString *)kCGWindowIsOnscreen: @NO};
+        bool (^gone)(NSArray *, uint64_t, bool) = ^bool(NSArray *list, uint64_t stamp, bool access) {
+            return gameWindowGone(8, 3, 42, (__bridge CFArrayRef)list, stamp, access);
+        };
+        // A failed process read followed by a live match must pause on the first read.
+        if (gone(@[game], 0, true) || gone(@[game], 42, true) ||
+            gone(@[other, minimized], 42, true) || gone(nil, 42, true) || gone(@[other], 42, false))
+            return false;
+        for (NSArray *invalid in @[
+            @[@"8"], @[other, @{}], @[@{number: @"8", owner: @4, layer: @0}],
+            @[@{number: @8, layer: @0}], @[@{number: @8, owner: @0, layer: @0}],
+            @[@{number: @8, owner: @3}], @[@{number: @8, owner: @3, layer: @1}],
+            @[game, game]
+        ]) {
+            if (gone(invalid, 43, true)) return false;
+        }
+        return gone(@[], 0, true) && gone(@[other], 0, true) &&
+               gone(@[@{number: @8, owner: @4, layer: @0}], 0, true) && gone(@[game], 43, true);
+    }
 }
