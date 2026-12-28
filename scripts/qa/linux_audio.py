@@ -82,7 +82,7 @@ def check_tracks(video, off=None):
             "ffmpeg", "-v", "error", "-nostdin", "-i", video, "-map", f"0:a:{index}",
             "-t", "8", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1",
         ], timeout=15)
-        samples = array("h", raw)
+        samples = memoryview(raw).cast("h")
         assert len(samples) >= 400, (video.name, index)
         if name == off:
             assert max(map(abs, samples)) <= 1, f"Unexpected signal on disabled {name} track"

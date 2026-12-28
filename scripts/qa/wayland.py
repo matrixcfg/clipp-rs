@@ -1,5 +1,8 @@
 """Drive the actual recorder and a private PipeWire graph without a compositor."""
 
+if not __debug__:
+    raise SystemExit("Linux QA requires assertions. Disable PYTHONOPTIMIZE and run without -O.")
+
 from contextlib import contextmanager, ExitStack
 import json
 import os
@@ -75,7 +78,8 @@ def check_live_replay_length(portal):
     assert command("status")["capture"]["recording"]
     command("stop_session")
     resize(10)
-    clip = wait_for(lambda: next(iter(set(library.rglob("Clip-*.mp4")) - before), None), "Missing resized replay")
+    clip = wait_for(lambda: next((p for p in library.rglob("Clip-*.mp4") if p not in before), None),
+                    "Missing resized replay")
     recording = wait_for(lambda: next(library.rglob("Session-*.mp4"), None), "Missing session")
     for path in [clip, recording]:
         duration = sp.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration",
@@ -236,7 +240,7 @@ def check_selection(portal, video):
     command("forget_display")
     assert not command("status")["capture"]["remembered_display"]
     session = portal.session
-    images = screenshots()
+    images = set(screenshots())
     command("screenshot")
     check_image(images)
     assert portal.session is session and not session.released
@@ -253,11 +257,11 @@ def check_selection(portal, video):
 
 
 def screenshots():
-    return set(library.rglob("Screenshot-*.png"))
+    return library.rglob("Screenshot-*.png")
 
 
 def check_image(before):
-    image = wait_for(lambda: next(iter(screenshots() - before), None), "Missing screenshot")
+    image = wait_for(lambda: next((p for p in screenshots() if p not in before), None), "Missing screenshot")
     probe = sp.check_output(["ffprobe", "-v", "error", "-show_streams", "-of", "json", image], timeout=5)
     stream = json.loads(probe)["streams"][0]
     assert (stream["codec_name"], stream["width"], stream["height"]) == ("png", 640, 360)
@@ -265,7 +269,7 @@ def check_image(before):
 
 def check_forget_during_screenshot(portal, token):
     portal.defer_start = True
-    images = screenshots()
+    images = set(screenshots())
     command("screenshot")
     reply = wait_for(lambda: portal.pending, "The screenshot did not request sharing")
     assert portal.selection["restore_token"] == token
