@@ -1,0 +1,260 @@
+use super::{Job, Update, bind_dashboard};
+use crate::{AppPage, Dashboard, SettingsSection, Store};
+use clipp_protocol::{Choice, Command, GamePreset, Settings, Sources, Status, VideoFormat};
+use serde_json::{Value, json};
+use slint::{ComponentHandle, Model};
+use std::sync::mpsc::{self, Receiver};
+
+fn dashboard() -> anyhow::Result<(Dashboard, Receiver<Job>, impl Fn(Update))> {
+    let ui = crate::test_dashboard()?;
+    let (tx, jobs) = mpsc::sync_channel(1);
+    let (updates, rx) = mpsc::channel();
+    bind_dashboard(&ui, None, tx, rx);
+    let dispatch = ui.clone_strong();
+    Ok((ui, jobs, move |update| {
+        updates.send(update).unwrap();
+        dispatch.invoke_dispatch();
+    }))
+}
+
+fn status(capture: Value) -> Box<Status> {
+    serde_json::from_value(json!({
+        "pid": 1, "settings": {}, "capture": capture, "last_event": "",
+        "library_revision": 0, "jobs": 0
+    }))
+    .unwrap()
+}
+
+fn next_edit(jobs: &Receiver<Job>) -> (Settings, Settings) {
+    let Job::Settings(edit) = jobs.try_recv().unwrap() else {
+        panic!("Expected a settings edit")
+    };
+    *edit
+}
+
+#[test]
+fn rollback_keeps_confirmed_replay_length_and_quality() -> anyhow::Result<()> {
+    let (ui, jobs, send) = dashboard()?;
+    let store = ui.global::<Store>();
+    let check_save = |expected| {
+        ui.invoke_save_clip();
+        assert!(
+            matches!(jobs.try_recv(), Ok(Job::Request(Command::Save { seconds })) if seconds == expected)
+        );
+    };
+    for (global, effective) in [(30, 60), (60, 30)] {
+        let mut current = status(json!({
+            "active": true, "recording": true, "effective_replay_seconds": effective,
+            "effective_quality": "720p · 30 FPS"
+        }));
+        current.settings.replay_seconds = global;
+        send(Update::Status(current.clone()));
+        ui.set_quality_index(0);
+        store.invoke_save_settings();
+        ui.set_quality_index(1);
+        store.invoke_save_settings();
+        assert_eq!(ui.get_quality_index(), 0);
+        let (_, accepted) = next_edit(&jobs);
+        check_save(effective);
+        assert_eq!(store.get_recording_quality(), "720p · 30 FPS");
+
+        ui.set_quality_index(2);
+        store.invoke_save_settings();
+        assert_eq!(next_edit(&jobs).0, accepted);
+        current.settings = accepted;
+        send(Update::Status(current.clone()));
+        send(Update::SettingsResult(Ok(())));
+        assert_eq!(ui.get_quality_index(), 2);
+        send(Update::SettingsResult(Err("Rejected".into())));
+        assert_eq!(ui.get_quality_index(), 0);
+        check_save(effective);
+        assert_eq!(store.get_recording_quality(), "720p · 30 FPS");
+
+        current.capture["effective_quality"] = Value::Null;
+        send(Update::Status(current.clone()));
+        check_save(effective);
+        assert_eq!(store.get_recording_quality(), "1080p · 60 FPS");
+        current.capture = json!({"active": true, "recording": true});
+        send(Update::Status(current));
+        check_save(global);
+        assert_eq!(store.get_recording_quality(), "1080p · 60 FPS");
+    }
+    Ok(())
+}
+
+#[test]
+fn preset_queue_rejection_restores_the_last_queued_rows() -> anyhow::Result<()> {
+    let (ui, jobs, send) = dashboard()?;
+    let store = ui.global::<Store>();
+    let path = if cfg!(windows) {
+        r"C:\Games\Arena.exe"
+    } else {
+        "/games/arena"
+    };
+    let mut current = status(json!({}));
+    current.game_presets = Some(vec![GamePreset {
+        executable: path.into(),
+        name: "Arena".into(),
+        replay_seconds: Some(30),
+        ..Default::default()
+    }]);
+    send(Update::Status(current.clone()));
+    ui.set_settings_section(SettingsSection::Presets);
+    ui.invoke_navigate(AppPage::Settings);
+    store.invoke_edit_preset(path.into(), "Arena".into());
+    let rows = || store.get_preset_groups().row_data(0).unwrap().fields;
+    let length = || rows().row_data(1).unwrap();
+    use slint::platform::{Key, PointerEventButton, WindowEvent};
+    ui.window().set_size(slint::LogicalSize::new(1170., 760.));
+    ui.show()?;
+    let press = |key: Key| {
+        let text: slint::SharedString = key.into();
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+    };
+    let focus_length = || {
+        let button = PointerEventButton::Left;
+        let position = slint::LogicalPosition::new(815., 209.);
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { button, position });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { button, position });
+        press(Key::Tab);
+        press(Key::Tab);
+    };
+    focus_length();
+    press(Key::DownArrow);
+    press(Key::DownArrow);
+    let Job::Preset(Command::SaveGamePreset { preset }) = jobs.try_recv()? else {
+        panic!()
+    };
+    assert_eq!(preset.replay_seconds, Some(60));
+    assert_eq!(length().index, 3);
+    current.game_presets = Some(vec![*preset]);
+    send(Update::Status(current));
+    send(Update::PresetResult(path.into(), false, Ok(())));
+    assert!(!store.get_preset_pending());
+    ui.invoke_navigate(AppPage::Settings);
+    assert!(jobs.try_recv().is_err());
+
+    focus_length();
+    press(Key::DownArrow);
+    assert!(
+        matches!(jobs.try_recv()?, Job::Preset(Command::SaveGamePreset { preset }) if preset.replay_seconds == Some(120))
+    );
+    send(Update::PresetResult(
+        path.into(),
+        false,
+        Err("Rejected".into()),
+    ));
+    assert_eq!(length().index, 3);
+    store.invoke_close_preset();
+    assert!(jobs.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn saved_encoder_and_format_can_be_reselected_across_acknowledgement() -> anyhow::Result<()> {
+    let (ui, jobs, send) = dashboard()?;
+    let store = ui.global::<Store>();
+    let mut saved = status(json!({}));
+    saved.settings.encoder = "qsv".into();
+    saved.settings.encoding = Some(clipp_protocol::Encoding {
+        format: VideoFormat::HevcHdr,
+        ..Default::default()
+    });
+    send(Update::Status(saved.clone()));
+    let encoder = ui.get_encoder_index();
+    let format = store.get_format_index();
+    for acknowledge_first in [false, true] {
+        ui.set_encoder_index(1);
+        store.set_format_index(0);
+        store.invoke_save_settings();
+        let mut next = saved.clone();
+        next.settings = next_edit(&jobs).1;
+        assert_eq!(next.settings.encoder, "software");
+        assert_eq!(next.settings.encoding.unwrap().format, VideoFormat::H264);
+        if acknowledge_first {
+            send(Update::Status(next.clone()));
+            send(Update::SettingsResult(Ok(())));
+        }
+        let encoders = store.get_encoder_options().row_count() as i32;
+        let formats = store.get_format_options().row_count() as i32;
+        for (i, j) in [(-1, -1), (encoders, formats)] {
+            ui.set_encoder_index(i);
+            store.set_format_index(j);
+            store.invoke_save_settings();
+            assert!(jobs.try_recv().is_err());
+        }
+        ui.set_encoder_index(encoder);
+        store.set_format_index(format);
+        store.invoke_save_settings();
+        assert_eq!(next_edit(&jobs).1, saved.settings);
+        if !acknowledge_first {
+            send(Update::Status(next));
+            send(Update::SettingsResult(Ok(())));
+        }
+        send(Update::Status(saved.clone()));
+        send(Update::SettingsResult(Ok(())));
+    }
+    Ok(())
+}
+
+#[test]
+fn an_appended_encoder_round_trips_without_an_encoding_block() -> anyhow::Result<()> {
+    use crate::features::settings::{populate, read};
+    let ui = crate::test_dashboard()?;
+    let mut sources = Sources::default();
+    let original = Settings {
+        encoder: if cfg!(windows) { "vaapi" } else { "qsv" }.into(),
+        ..Default::default()
+    };
+    let choices = populate(&ui, &original, &mut sources);
+    let index = ui.get_encoder_index();
+    ui.set_encoder_index(1);
+    let changed = read(&ui, original.clone(), &sources, &choices);
+    assert_eq!(changed.encoder, "software");
+    ui.set_encoder_index(index);
+    assert_eq!(read(&ui, changed, &sources, &choices), original);
+    Ok(())
+}
+
+#[test]
+fn preset_audio_labels_follow_sources_without_another_status() -> anyhow::Result<()> {
+    let (ui, jobs, send) = dashboard()?;
+    let store = ui.global::<Store>();
+    let choice = |id: &str, label: &str| Choice {
+        id: id.into(),
+        label: label.into(),
+    };
+    let mut devices = Sources {
+        microphones: vec![choice("", "Aus"), choice("mic", "Mikrofon")],
+        desktop_audio: vec![choice("default", "Lautsprecher"), choice("", "Aus")],
+        ..Default::default()
+    };
+    let current = status(json!({"preset_microphone": "mic", "preset_system_audio": "default"}));
+    send(Update::Status(current.clone()));
+    assert_eq!(store.get_preset_mic_label(), "Preset device");
+    send(Update::Sources(devices.clone()));
+    assert_eq!(store.get_preset_mic_label(), "Mikrofon");
+    assert_eq!(store.get_preset_system_label(), "Lautsprecher");
+    devices.microphones.reverse();
+    devices.microphones[0].label = "Headset".into();
+    send(Update::Sources(devices.clone()));
+    assert_eq!(store.get_preset_mic_label(), "Headset");
+    send(Update::Sources(Sources::default()));
+    send(Update::Status(current));
+    assert_eq!(store.get_preset_mic_label(), "Preset device");
+    assert_eq!(store.get_preset_system_label(), "Preset device");
+    send(Update::Status(status(json!({"preset_microphone": ""}))));
+    assert_eq!(store.get_preset_mic_label(), "Off");
+    send(Update::Sources(devices));
+    assert_eq!(store.get_preset_mic_label(), "Aus");
+    assert_eq!(store.get_preset_system_label(), "");
+    send(Update::Status(status(json!({}))));
+    assert_eq!(store.get_preset_mic_label(), "");
+    assert!(jobs.try_recv().is_err());
+    Ok(())
+}

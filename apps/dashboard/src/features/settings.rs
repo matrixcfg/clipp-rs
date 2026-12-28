@@ -88,6 +88,8 @@ pub(crate) fn populate_shortcuts(ui: &Dashboard, settings: &Settings, shortcuts:
 // after another value has been submitted or acknowledged by the recorder.
 #[derive(Default)]
 pub(crate) struct SavedChoices {
+    extra_encoder: Option<String>,
+    extra_format: Option<VideoFormat>,
     size: (u32, u32),
     fps: u32,
     replay_seconds: u32,
@@ -161,6 +163,7 @@ pub(crate) fn populate(ui: &Dashboard, settings: &Settings, sources: &mut Source
                 .collect::<Vec<_>>(),
         )));
     }
+    let mut extra_format = None;
     store.set_has_encoding(settings.encoding.is_some());
     if let Some(encoding) = settings.encoding {
         let (index, labels) = options(&FORMATS, encoding.format, |format| match format {
@@ -172,6 +175,7 @@ pub(crate) fn populate(ui: &Dashboard, settings: &Settings, sources: &mut Source
         });
         store.set_format_options(labels);
         store.set_format_index(index);
+        extra_format = (index == FORMATS.len() as i32).then_some(encoding.format);
         store.set_profile_index(encoding.performance.into());
         let (index, labels) = options(&AUDIO_RATES, encoding.audio, |rate| {
             format!("{} kbps", rate.kbps())
@@ -218,6 +222,8 @@ pub(crate) fn populate(ui: &Dashboard, settings: &Settings, sources: &mut Source
     store.set_encoder_options(labels);
     ui.set_encoder_index(index);
     SavedChoices {
+        extra_encoder: (index == ENCODERS.len() as i32).then(|| settings.encoder.clone()),
+        extra_format,
         size: (settings.width, settings.height),
         fps: settings.fps,
         replay_seconds: settings.replay_seconds,
@@ -239,8 +245,6 @@ pub(crate) fn capture_caption(ui: &Dashboard, settings: &Settings, sources: &Sou
             || settings.target == AUTO_GAME,
     );
     store.set_automatic_game(settings.target == AUTO_GAME);
-    ui.set_replay_duration(settings.replay_seconds as i32);
-    store.set_recording_quality(format!("{}p · {} FPS", settings.height, settings.fps).into());
     active_sources(ui, settings, sources);
 }
 
@@ -339,7 +343,12 @@ pub(crate) fn read(
             .collect();
     }
     if let Some(encoding) = &mut settings.encoding {
-        encoding.format = choice(&FORMATS, store.get_format_index(), encoding.format);
+        encoding.format = choice_with_extra(
+            &FORMATS,
+            saved.extra_format,
+            store.get_format_index(),
+            encoding.format,
+        );
         encoding.performance = store.get_profile_index() == 1;
         encoding.audio = choice(&AUDIO_RATES, store.get_audio_rate_index(), encoding.audio);
         encoding.suppress_mic_noise = store.get_suppress_mic_noise();
@@ -356,7 +365,13 @@ pub(crate) fn read(
     settings.fps = choice(&FPS, ui.get_fps_index(), saved.fps);
     settings.replay_seconds = choice(&BUFFER, ui.get_buffer_index(), saved.replay_seconds);
     settings.bitrate_kbps = choice(&BITRATE, ui.get_quality_index(), saved.bitrate_kbps);
-    settings.encoder = choice(&ENCODERS, ui.get_encoder_index(), settings.encoder.as_str()).into();
+    settings.encoder = choice_with_extra(
+        &ENCODERS,
+        saved.extra_encoder.as_deref(),
+        ui.get_encoder_index(),
+        settings.encoder.as_str(),
+    )
+    .into();
     settings.target = picked(&sources.targets, ui.get_target_index(), &settings.target);
     settings.desktop_audio = picked(
         &sources.desktop_audio,
@@ -465,6 +480,15 @@ fn populate_sources(ui: &Dashboard, sources: &mut Sources, target: &str, desktop
 
 fn choice<T: Copy>(values: &[T], index: i32, prior: T) -> T {
     values.get(index as usize).copied().unwrap_or(prior)
+}
+
+fn choice_with_extra<T: Copy>(values: &[T], extra: Option<T>, index: i32, prior: T) -> T {
+    values
+        .iter()
+        .copied()
+        .chain(extra)
+        .nth(index as usize)
+        .unwrap_or(prior)
 }
 
 fn capture_source(target: &str, sources: &[Choice]) -> String {

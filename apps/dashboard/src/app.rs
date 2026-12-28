@@ -7,6 +7,8 @@ mod presets;
 mod previews;
 mod recorder;
 mod resize;
+#[cfg(test)]
+mod settings_tests;
 mod updates;
 
 use crate::{
@@ -47,6 +49,8 @@ struct App {
     pending_favorites: std::collections::HashMap<String, (usize, bool)>,
     sources: Sources,
     sources_checked: Option<std::time::Instant>,
+    preset_microphone: recorder::PresetDevice,
+    preset_system_audio: recorder::PresetDevice,
     presets: Vec<clipp_protocol::GamePreset>,
     preset_editor: Option<presets::Editor>,
     pending_presets: usize,
@@ -259,6 +263,8 @@ fn bind_dashboard(
         pending_favorites: Default::default(),
         sources: Sources::default(),
         sources_checked: None,
+        preset_microphone: Default::default(),
+        preset_system_audio: Default::default(),
         presets: Vec::new(),
         preset_editor: None,
         pending_presets: 0,

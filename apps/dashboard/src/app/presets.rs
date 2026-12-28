@@ -216,6 +216,16 @@ impl Editor {
         }
         preset
     }
+
+    fn remember_submission(&mut self, store: &Store, preset: GamePreset) {
+        self.preset = preset;
+        // Keep the original option mappings, even if devices changed during editing.
+        for (group, fields) in store.get_preset_groups().iter().zip(&mut self.fields) {
+            for (row, field) in group.fields.iter().zip(fields) {
+                field.ui.index = row.index;
+            }
+        }
+    }
 }
 
 impl App {
@@ -291,7 +301,10 @@ impl App {
             }
         };
         if self.send(ui, Job::Preset(cmd)) {
-            self.preset_editor.as_mut().unwrap().preset = preset;
+            self.preset_editor
+                .as_mut()
+                .unwrap()
+                .remember_submission(&store, preset);
             self.pending_presets += 1;
             store.set_preset_pending(true);
         } else {
