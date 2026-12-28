@@ -52,30 +52,29 @@ static SCContentFilter *resolve(uint32_t source, pid_t owner, SCShareableContent
 }
 
 @implementation CLScreen {
-    id _latest;
-    uint64_t _sequence;
+    CLVideoFrame _latest;
 }
 
-// ScreenCaptureKit recycles its surfaces. Publish a sequence number with
-// each delivery instead of using the address of a pixel buffer as its ID.
+// ScreenCaptureKit recycles its surfaces. Publish the buffer, sequence and
+// host time together so a writer can identify and date the same delivery.
 - (BOOL)publish:(id)image {
     @synchronized (self) {
-        BOOL first = _latest == nil;
-        _latest = image;
-        ++_sequence;
+        BOOL first = _latest.image == nil;
+        _latest.image = image;
+        ++_latest.sequence;
+        _latest.published = CMClockGetTime(CMClockGetHostTimeClock());
         return first;
     }
 }
 
-- (id)snapshot:(uint64_t *)sequence {
+- (CLVideoFrame)snapshot {
     @synchronized (self) {
-        if (sequence) *sequence = _sequence;
         return _latest;
     }
 }
 
 - (id)latest {
-    return [self snapshot:NULL];
+    return [self snapshot].image;
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
@@ -206,11 +205,9 @@ int clipp_capture_write(void *context, int fd, char *error) {
         CLScreen *screen = (__bridge CLScreen *)context;
         NSString *failure = screen.failure ?: screen.audio.failure;
         if (failure) return clipp_failure(error, failure);
-        uint64_t sequence;
-        id image = [screen snapshot:&sequence];
-        if (!image) return clipp_failure(error, @"The selected source stopped providing frames");
-        int result = [screen.writer writeFrame:(__bridge CVPixelBufferRef)image
-                                      sequence:sequence to:fd error:error];
+        CLVideoFrame frame = [screen snapshot];
+        if (!frame.image) return clipp_failure(error, @"The selected source stopped providing frames");
+        int result = [screen.writer writeFrame:frame to:fd error:error];
         // Positive values are errno. Only a writer failure (-2) can retry
         // the first frame with a different encoder on this same source.
         return result < 0 ? -2 : result;
@@ -367,21 +364,26 @@ bool clipp_frame_status_fixture(void *context) {
         NSMutableDictionary *frame = attachments.firstObject;
         frame[SCStreamFrameInfoStatus] = @(SCFrameStatusStarted);
         [screen receiveScreen:sample];
-        uint64_t first = 0, idle = 0, next = 0;
-        bool ok = [screen snapshot:&first] == surface && first != 0;
+        CLVideoFrame first = [screen snapshot];
+        bool ok = first.image == surface && first.sequence != 0;
         frame[SCStreamFrameInfoStatus] = @(SCFrameStatusIdle);
         [screen receiveScreen:sample];
-        ok = ok && [screen snapshot:&idle] == surface && idle == first && !screen.failure;
+        CLVideoFrame idle = [screen snapshot];
+        ok = ok && idle.image == surface && idle.sequence == first.sequence && !screen.failure;
         // A complete update may contain a recycled buffer at the same address.
         frame[SCStreamFrameInfoStatus] = @(SCFrameStatusComplete);
         [screen receiveScreen:sample];
-        ok = ok && [screen snapshot:&next] == surface && next > idle;
+        CLVideoFrame next = [screen snapshot];
+        ok = ok && next.image == surface && next.sequence > idle.sequence;
         for (NSNumber *status in @[@(SCFrameStatusBlank), @(SCFrameStatusSuspended),
                                    @(SCFrameStatusStopped)]) {
             screen.failure = nil;
             frame[SCStreamFrameInfoStatus] = status;
             [screen receiveScreen:sample];
-            ok = ok && screen.failure != nil;
+            // A retained surface must never hide source loss from the worker.
+            char error[512] = {0};
+            ok = ok && screen.failure != nil && clipp_capture_write(context, -1, error) == -1 &&
+                 strcmp(error, screen.failure.UTF8String) == 0;
         }
         CFRelease(sample);
         return ok;
