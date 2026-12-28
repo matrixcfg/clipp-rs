@@ -104,9 +104,14 @@ During warm-up only available footage can be saved.
 **Save.** Record the intent on disk. Hard-link completed segments before
 pruning, falling back to copy and rename. One worker remuxes continuous
 timestamps to MP4 with stream copy, checks the codec and verifies duration
-with ffprobe. Publish `Session-<id>.bookmarks.json` before the MP4.
+with ffprobe. It saves the finished file's size and SHA-256 digest in the
+intent before publishing the MP4, then publishes session bookmarks. Neither
+step replaces an existing file.
 
 **Restart.** Windows job objects stop child encoders on exit. Recover requested
 exports and sessions through the last complete segment. The unfinished GOP
 can be lost. Unsaved replay history expires. Failed exports keep their intent
-and segments for retry on the next launch.
+and segments for retry on the next launch. If a pinned segment differs from
+the original, recovery keeps both copies. A verified MP4 can recover missing
+bookmarks without remuxing. Older jobs without a digest need temporary space
+for a reference MP4 so recovery can compare their streams and packets.

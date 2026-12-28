@@ -68,6 +68,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recovery_preserves_both_copies_if_a_nonempty_pin_disagrees() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let jobs = root.path().join("spool/jobs");
+        let id = spool::id();
+        let run = root.path().join("spool/runs").join(&id);
+        fs::create_dir_all(&jobs)?;
+        fs::create_dir_all(&run)?;
+        let job = Job::create(&jobs, "Session", id, 0, None, None)?;
+        for n in 0..4 {
+            let name = format!("p{n:09}.m4s");
+            fs::write(run.join(&name), b"pinned")?;
+            fs::hard_link(run.join(&name), job.dir.join(&name))?;
+        }
+        let restart = || Capture::new(root.path().to_owned(), root.path().to_owned());
+        let tail = "p000000004.m4s";
+        fs::write(run.join("init.mp4"), b"decoder")?;
+        fs::write(job.dir.join("init.mp4"), b"decoder")?;
+        fs::write(run.join(tail), b"original")?;
+        for bad in [b"x".as_slice(), b"modified"] {
+            fs::write(job.dir.join(tail), bad)?;
+            assert!(restart()?.jobs[0].failed);
+            assert_eq!(fs::read(run.join(tail))?, b"original");
+            assert_eq!(fs::read(job.dir.join(tail))?, bad);
+        }
+        fs::write(job.dir.join(tail), b"original")?;
+        fs::write(job.dir.join("init.mp4"), b"invalid")?;
+        assert!(restart()?.jobs[0].failed);
+        assert!(run.exists());
+        fs::write(job.dir.join("init.mp4"), b"decoder")?;
+        assert!(restart()?.jobs[0].ready());
+        assert!(!run.exists());
+        Ok(())
+    }
+
+    #[test]
     fn empty_pins_cannot_shadow_the_last_run_segment() -> Result<()> {
         let root = tempfile::tempdir()?;
         let jobs = root.path().join("spool/jobs");
