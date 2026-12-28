@@ -296,11 +296,11 @@ mod tests {
                 version: version.map(str::to_owned),
                 ..Default::default()
             }));
-            let frame = ui.window().take_snapshot()?;
             if phase == Phase::Available
                 && visible
                 && let Some(path) = std::env::var_os("CLIPP_TEST_UPDATE_PNG")
             {
+                let frame = ui.window().take_snapshot()?;
                 image::save_buffer(
                     path,
                     frame.as_bytes(),

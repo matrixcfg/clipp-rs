@@ -311,7 +311,7 @@ mod tests {
         let stage = tempfile::tempdir_in(&cache)?;
         let (child, signals) = launcher::coordinator(
             &super::super::tests::staged_test_image(stage.path())?,
-            "--exact updates::tests::inert_coordinator --skip",
+            super::super::tests::COORDINATOR,
         )?;
         let witness = child.try_clone()?;
         let pending = Prepared {
@@ -333,7 +333,7 @@ mod tests {
         let stage = tempfile::tempdir_in(cache)?;
         let (child, signals) = launcher::coordinator(
             &super::super::tests::staged_test_image(stage.path())?,
-            "--exact updates::tests::inert_coordinator --skip",
+            super::super::tests::COORDINATOR,
         )?;
         launcher::wait_signal(&signals.ready, &child, 10_000)?;
         let prepared = Prepared {

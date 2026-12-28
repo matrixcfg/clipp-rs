@@ -672,6 +672,8 @@ mod tests {
                 .unwrap(),
             "45 seconds"
         );
+        ui.set_fps_index(-1);
+        assert_eq!(read(&ui, base.clone(), &sources, &saved).fps, base.fps);
         ui.set_fps_index(0);
         let updated = read(&ui, base.clone(), &sources, &saved);
         assert_eq!(updated.fps, 24);
@@ -692,12 +694,6 @@ mod tests {
         ui.set_buffer_index(BUFFER.len() as i32);
         assert_eq!(read(&ui, chosen, &sources, &saved), base);
         Ok(())
-    }
-
-    #[test]
-    fn preserves_non_preset_recording_values() {
-        assert_eq!(choice(&FPS, -1, 25), 25);
-        assert_eq!(choice(&FPS, 0, 25), 24);
     }
 
     #[test]
