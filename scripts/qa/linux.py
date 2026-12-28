@@ -1,5 +1,8 @@
 """Run through scripts/test-linux.sh, never on a user's display."""
 
+if not __debug__:
+    raise SystemExit("Linux QA requires assertions. Disable PYTHONOPTIMIZE and run without -O.")
+
 from contextlib import contextmanager
 import fcntl
 import json
@@ -86,16 +89,9 @@ def check_missing_display_at_startup():
     # A previous login selected a RandR monitor named "missing".
     path.write_text(json.dumps({**saved, "target": "display:x11:bWlzc2luZw",
                                 "replay_enabled": True, "microphone": "", "desktop_audio": ""}))
-    with sp.Popen([engine, "--background"]) as child:
-        try:
-            state = wait_for(lambda: recorder_ready(child), "Recorder did not start")
-            assert not state["capture"]["active"] and not state["settings"]["replay_enabled"]
-            assert not json.loads(path.read_text())["replay_enabled"]
-            command("quit")
-            assert child.wait(timeout=10) == 0
-        finally:
-            if child.poll() is None:
-                child.terminate()
+    with recorder() as state:
+        assert not state["capture"]["active"] and not state["settings"]["replay_enabled"]
+        assert not json.loads(path.read_text())["replay_enabled"]
     print("A missing display at startup leaves Replay off on disk")
 
 
@@ -140,12 +136,9 @@ def check_window_tickets():
                         saved = state["settings"]
                         assert saved["target"] == "window:0" and not saved["replay_enabled"]
                         assert previous != current
-                        try:
-                            command("configure", settings=dict(target=previous))
-                        except RuntimeError as error:
-                            assert "Refresh the window list" in str(error), error
-                        else:
-                            raise AssertionError("A previous recorder's window ticket was accepted")
+                        for stale in (previous, "window:+0" + previous.removeprefix("window:")):
+                            error = reject_switch({}, target=stale)
+                            assert "Refresh the window list" in error, error
                     command("configure", settings=dict(target=current))
                     previous = current
             finally:
@@ -178,8 +171,9 @@ def check_desktop_change():
     print("Saved Replay stays on the desktop that selected the display")
 
 
-def media(pattern):
-    return wait_for(lambda: next(library.rglob(pattern), None), f"Missing {pattern}")
+def media(pattern, before=()):
+    return wait_for(lambda: next((p for p in library.rglob(pattern) if p not in before), None),
+                    f"Missing {pattern}")
 
 
 def probe(path):
@@ -200,9 +194,7 @@ def check_window_cursor(settings, baseline):
     def snapshot():
         before = set(library.rglob("Screenshot-*.png"))
         command("screenshot")
-        image = wait_for(lambda: next(iter(set(library.rglob("Screenshot-*.png")) - before), None),
-                         "Missing window screenshot")
-        return cursor_pixels(image)
+        return cursor_pixels(media("Screenshot-*.png", before))
 
     def frames():
         return command("status")["capture"]["frames"]
@@ -325,11 +317,17 @@ def exercise():
         time.sleep(2)
         command("stop_session")
         check_disconnect(command, settings, wait_for)
-        for video in [media("Clip-*.mp4"), media("Session-*.mp4")]:
+        for kind in ("Clip", "Session"):
+            video = media(f"{kind}-*.mp4")
             streams = probe(video)
             assert [s["codec_name"] for s in streams] == ["h264", "aac", "aac", "aac"], streams
-            assert float(streams[0]["duration"]) > 0.9
+            duration = float(streams[0]["duration"])
+            assert duration > 0.9
             assert (streams[0]["width"], streams[0]["height"]) == (640, 360)
+            if kind == "Session":
+                marks = json.loads(video.with_suffix(".bookmarks.json").read_text())["timestamps_ms"]
+                assert isinstance(marks, list) and len(marks) == 1, marks
+                assert type(marks[0]) is int and 0 < marks[0] < duration * 1000, (marks, duration)
             check_tracks(video)
 
         # A single live input still exports all three tracks. Exercise the
@@ -343,11 +341,8 @@ def exercise():
             wait_for(replay, "Single input stalled")
             previous = set(library.rglob("Clip-*.mp4"))
             command("save", seconds=2)
-            clip = wait_for(lambda: next(iter(set(library.rglob("Clip-*.mp4")) - previous), None),
-                            "Missing single-input clip")
-            check_tracks(clip, off)
+            check_tracks(media("Clip-*.mp4", previous), off)
         command("configure", settings=settings)
-        assert json.loads(media("Session-*.bookmarks.json").read_text())
         check_source_switches(settings)
 
         with sp.Popen(["xmessage", "-borderwidth", "0", "-geometry", "480x320+400+240",
@@ -355,7 +350,9 @@ def exercise():
             try:
                 settings.update(target=wait_for(lambda: offered_window("Fixture"), "Missing X11 window"),
                                 desktop_audio="", microphone="", replay_enabled=False)
-                command("configure", settings=settings)
+                ticket = settings["target"].removeprefix("window:")
+                command("configure", settings={**settings, "target": f"window:0{ticket}"})
+                assert json.loads((library / "settings.json").read_text())["target"] == settings["target"]
                 command("screenshot")
                 screenshot = media("Screenshot-*.png")
                 image = probe(screenshot)[0]
@@ -367,6 +364,14 @@ def exercise():
                 settings.update(replay_enabled=True, fps=1)
                 command("configure", settings=settings)
                 wait_for(replay, "No window replay")
+                pid = command("status")["capture"]["encoder_pid"]
+                for invalid in ("window:+", f"window:0{2**64}"):
+                    error = reject_switch(settings, target=invalid)
+                    assert "Choose a display, game or window" in error, error
+                command("configure", settings={**settings, "target": f"window:+{ticket}"})
+                status = command("status")
+                assert status["settings"]["target"] == settings["target"]
+                assert status["capture"]["encoder_pid"] == pid
                 # XComposite leaves the old pixmap readable after a resize.
                 # A stale image must never turn into a frozen recording.
                 xid = sp.check_output(["xdotool", "search", "--name", "^Fixture$"], text=True).strip()
@@ -392,14 +397,17 @@ def exercise():
                 reply = command("quit")
                 assert reply["accepted"]
                 wait_for(lambda: not endpoint.exists(), "Stale recorder socket", timeout=2)
-            def stopped():
-                with (runtime / "engine-v1.lock").open() as lock:
+            # The command server releases its socket before the recorder finishes
+            # draining media. A second launch exits successfully while this lock is held.
+            def released(path):
+                with path.open() as lock:
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         return True
                     except BlockingIOError:
                         return False
-            wait_for(stopped, "Engine did not stop")
+            wait_for(lambda: released(runtime / "engine-v1.lock"), "Engine did not release IPC")
+            wait_for(lambda: released(library / "engine.lock"), "Engine did not release the library")
             if engine_only:
                 assert app.wait(timeout=10) == 0
         if app.poll() is None:

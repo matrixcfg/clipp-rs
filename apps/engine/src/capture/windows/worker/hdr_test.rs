@@ -26,7 +26,7 @@ fn check_ramp(tools: &Path, height: usize) -> Result<()> {
     // scRGB 0, 1, 2, 4, 8, 12.5 in half precision. 1.0 corresponds to 80 nits.
     let row: Vec<_> = [0u16, 0x3c00, 0x4000, 0x4400, 0x4800, 0x4a40]
         .into_iter()
-        .flat_map(|v| [v, v, v, 0x3c00].repeat(64))
+        .flat_map(|v| std::iter::repeat_n([v, v, v, 0x3c00], 64).flatten())
         .flat_map(u16::to_le_bytes)
         .collect();
     // Hold the ramp across a GOP boundary, then switch to a black capture.

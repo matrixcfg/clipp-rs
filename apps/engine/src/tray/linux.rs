@@ -148,16 +148,54 @@ impl Tray {
         }
     }
     pub fn close(self) {
-        if let Ok(dir) = clipp_protocol::runtime_dir()
-            && let Ok(socket) = UnixDatagram::unbound()
-        {
-            let _ = socket.send_to(b"quit", dir.join("dashboard.sock"));
+        if let Ok(dir) = clipp_protocol::runtime_dir() {
+            let _ = quit_dashboard(&dir);
         }
     }
+}
+
+fn quit_dashboard(dir: &std::path::Path) -> std::io::Result<()> {
+    let socket = UnixDatagram::unbound()?;
+    // Never wait for the dashboard to drain its queue while holding the recorder lease.
+    socket.set_nonblocking(true)?;
+    socket.send_to(b"quit", dir.join("dashboard.sock"))?;
+    Ok(())
 }
 
 pub(crate) fn recording_sound() {
     if clipp_protocol::scope().is_ok_and(|s| s == "app") {
         launch(Command::new("canberra-gtk-play").args(["-i", "message"]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::ErrorKind, sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn dashboard_quit_does_not_wait_for_a_full_queue() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dashboard = UnixDatagram::bind(dir.path().join("dashboard.sock"))?;
+        dashboard.set_nonblocking(true)?;
+        quit_dashboard(dir.path())?;
+        let mut message = [0; 8];
+        let size = dashboard.recv(&mut message)?;
+        assert_eq!(&message[..size], b"quit");
+
+        let result = thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            let path = dir.path();
+            scope.spawn(move || {
+                // Linux's datagram queue limit is configurable.
+                let result = (0..65_536).try_for_each(|_| quit_dashboard(path));
+                let _ = tx.send(result);
+            });
+            let result = rx.recv_timeout(Duration::from_secs(3));
+            drop(dashboard); // Unblock a regressed sender before joining it.
+            result
+        })?;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::WouldBlock);
+        Ok(())
     }
 }

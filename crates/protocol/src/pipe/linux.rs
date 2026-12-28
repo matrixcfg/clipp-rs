@@ -48,6 +48,14 @@ fn same_user(stream: &UnixStream) -> bool {
         .is_ok_and(|cred| cred.uid() == geteuid().as_raw())
 }
 
+pub(super) fn server_pid(stream: &UnixStream) -> Result<u32> {
+    let pid = stream
+        .peer_cred()?
+        .pid()
+        .context("Cannot identify recorder")?;
+    Ok(u32::try_from(pid)?)
+}
+
 pub(super) async fn open() -> Result<UnixStream> {
     let socket = timeout(Duration::from_secs(1), UnixStream::connect(endpoint()?)).await??;
     ensure!(same_user(&socket), "Unexpected recorder identity");

@@ -3,7 +3,6 @@
   "include": [".astro/types.d.ts", "src/**/*", "tests/**/*"],
   "exclude": ["dist", "node_modules"],
   "compilerOptions": {
-    "noUncheckedIndexedAccess": true,
-    "allowImportingTsExtensions": true
+    "noUncheckedIndexedAccess": true
   }
 }

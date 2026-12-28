@@ -184,8 +184,21 @@ The media worker checks for expiry at startup and hourly. On upgrade, the first
 library open timestamps previously undated Trash entries. A disconnected
 library disables expiry in the fallback library.
 Permanent deletion journals the operation and removes only managed
-library files. Startup reconciles pending imports, captures and deletions.
+library files. An outstanding capture job protects its recording and bookmarks
+from deletion even if an earlier engine already indexed the recording.
+Startup reconciles pending imports, captures and deletions.
 [Library](../apps/engine/src/storage/mod.rs) · [Job queues](../apps/engine/src/work.rs) · [Files and backups](data-and-privacy.md)
+
+The journal fingerprints the staged output of imports, edits and screenshots.
+Recovery checks that fingerprint before accepting a published file or retrying
+deletion. New screenshots use `.part2` until publication. A legacy screenshot
+`.part` without a journal row could be either an interrupted save or a leftover
+link to a deleted image. Startup leaves it in place without indexing it.
+If a video journal insert fails, the worker can remove the file it still
+holds open. Startup leaves unindexed import and edit stages in place because
+their names alone cannot prove that they still belong to the failed save.
+Screenshot purges verify staging aliases while the PNG is still present.
+The worker credits space to the budget only after the catalog deletion commits.
 
 ### Clip editing
 
@@ -243,9 +256,14 @@ On Linux the dashboard and recorder launch independent instances of the
 same AppImage so either process can exit first. A Debian installation keeps
 both binaries in `/usr/lib/clipp-rs`. The engine selects the running package
 in `latest-v2.json`, verifies its exact URL and platform-specific signature,
-and checks the staged copy again before installation. It replaces a user-owned
-AppImage by atomic rename and restores the previous file if spawning fails.
-For Debian it opens the verified package in the system installer.
+and budgets the installation copy against the destination filesystem's free
+space before stopping capture. It verifies that copy again before installation.
+For a user-owned AppImage, the engine checks both file identities around an
+atomic exchange. If spawning the update fails, the engine exchanges the
+files back when both names still match. If rollback fails, it keeps the
+backup and reports the paths it can verify, including any other displaced
+file. A recording restart failure preserves those recovery details.
+For Debian the engine opens the verified package in the system installer.
 
 On Windows the NSIS wizard runs as the current user. Its native plugin validates the destination
 and calls Windows Installer directly with the embedded per-user package. The MSI owns the

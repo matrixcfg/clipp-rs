@@ -2,10 +2,13 @@
 //! immediately creates a window with the same XID.
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use rustix::fs::{Mode, OFlags, openat, readlinkat};
 use std::{
     collections::HashMap,
-    fs,
+    ffi::OsString,
+    fs::File,
     hash::{BuildHasher, RandomState},
+    os::unix::ffi::OsStringExt,
     path::PathBuf,
     sync::{LazyLock, Mutex, MutexGuard},
 };
@@ -51,6 +54,10 @@ pub(super) fn desktop() -> Result<MutexGuard<'static, Desktop>> {
     let mut desktop = desktop.lock().unwrap();
     desktop.sync()?;
     Ok(desktop)
+}
+
+pub(super) fn current_ticket(xid: Window) -> Result<Option<Ticket>> {
+    Ok(desktop()?.watched.get(&xid).copied())
 }
 
 impl Desktop {
@@ -202,9 +209,31 @@ impl Desktop {
     }
 
     pub fn executable(&self, window: Window) -> Option<PathBuf> {
+        self.process(window)?.executable()
+    }
+
+    pub fn process(&self, window: Window) -> Option<WindowProcess> {
         let pid = self.property(window, self.pid)?.value32()?.next()?;
-        let process = PathBuf::from(format!("/proc/{pid}"));
-        let exe = fs::read_link(process.join("exe")).ok()?;
+        WindowProcess::open(pid)
+    }
+}
+
+// A directory descriptor stays bound to this process even after Linux reuses
+// the PID. Both the initial sample and later Discord checks use that descriptor.
+pub(in crate::capture) struct WindowProcess {
+    directory: File,
+    pub pid: u32,
+}
+
+impl WindowProcess {
+    pub(in crate::capture) fn open(pid: u32) -> Option<Self> {
+        let directory = File::open(format!("/proc/{pid}")).ok()?;
+        Some(Self { directory, pid })
+    }
+
+    pub(in crate::capture) fn executable(&self) -> Option<PathBuf> {
+        let link = readlinkat(&self.directory, "exe", Vec::new()).ok()?;
+        let exe = PathBuf::from(OsString::from_vec(link.into_bytes()));
         let name = exe.file_name()?.to_str()?;
         if matches!(
             name,
@@ -214,11 +243,14 @@ impl Desktop {
             // an existing absolute local path, never a launcher argument.
             use std::io::Read;
             let mut args = Vec::new();
-            fs::File::open(process.join("cmdline"))
-                .ok()?
-                .take(4096)
-                .read_to_end(&mut args)
-                .ok()?;
+            let cmdline = openat(
+                &self.directory,
+                "cmdline",
+                OFlags::RDONLY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()?;
+            File::from(cmdline).take(4096).read_to_end(&mut args).ok()?;
             let first = std::str::from_utf8(args.split(|b| *b == 0).next()?).ok()?;
             let path = PathBuf::from(
                 first

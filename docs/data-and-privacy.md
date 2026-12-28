@@ -33,13 +33,19 @@ forgotten display. Your desktop manages permissions. Linux sign-in startup uses
 
 For one video or screenshot, choose **Export** in the library.
 
-1. **Back up** — Quit from the tray and copy the whole data folder. Include
-   SQLite files, bookmarks and the spool so unfinished saves can recover.
-   If you changed the storage location, check **Settings → Storage** and
-   include that folder too.
-2. **Restore** — Quit the recorder, move the current folder aside and copy
-   your backup into its original location.
-3. **Verify** — Open the dashboard and check your clips before removing the old copy.
+1. **Back up** — Check **Settings → Storage** for the current library path.
+   Quit from the tray and copy the whole default data folder. If you chose
+   another folder, also copy its `clipp-rs-library-app` subfolder. Include
+   the SQLite files, bookmarks and `spool` for each library so the recorder
+   can recover interrupted saves.
+2. **Restore** — Quit the recorder, move the current data and library folders
+   aside and restore each backup to its original location.
+3. **Verify** — Open the dashboard and check your clips before removing the
+   old copies.
+
+To reconnect a library after reinstalling, go to **Settings → Storage**.
+Use **Choose folder** to select the folder containing `clipp-rs-library-app`,
+then quit from the tray and reopen the dashboard.
 
 ## Clipboard
 

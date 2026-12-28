@@ -9,7 +9,8 @@ mod spool;
 #[cfg(windows)]
 mod windows;
 pub(crate) use platform::{
-    Binding, GameFinder, Selector, WindowOffers, available_space, replay_policy, screenshot,
+    Binding, GameFinder, Selector, WindowOffers, available_space, can_resume_auto_game,
+    replay_policy, screenshot,
 };
 #[cfg(windows)]
 use windows as platform;
@@ -49,7 +50,6 @@ struct Run {
     disk_check: Instant,
     #[cfg(windows)]
     audio_game_check: Option<Instant>,
-    backend: &'static str,
     last_frame: u64,
     last_frame_at: Instant,
 }
@@ -233,7 +233,6 @@ impl Capture {
                                 .as_ref()
                                 .is_some_and(|p| p.game_volume.is_some()))
                         .then(Instant::now),
-                        backend: platform::backend(selector),
                         last_frame: 0,
                         last_frame_at: Instant::now(),
                     });
@@ -350,6 +349,9 @@ impl Capture {
         let Some(mut run) = self.run.take() else {
             return Ok(());
         };
+        // A source switch can start the next run before the next Discord update.
+        #[cfg(target_os = "linux")]
+        self.detector.end_run();
         run.scan();
         let requested_end = run.position();
         let stop = run.encoder.finish();
@@ -621,7 +623,11 @@ impl Capture {
         if let Some(run) = &self.run {
             let stats = run.encoder.progress.lock().unwrap();
             status["encoder"] = run.encoder.name.clone().into();
-            status["backend"] = run.backend.into();
+            #[cfg(windows)]
+            let backend = stats.backend.unwrap_or("unknown");
+            #[cfg(not(windows))]
+            let backend = platform::backend(run.selector);
+            status["backend"] = backend.into();
             status["source_stalled"] = run.stalled().into();
             status["frames"] = stats.frames.into();
             status["dropped_frames"] = stats.dropped.into();

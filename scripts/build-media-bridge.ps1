@@ -15,11 +15,10 @@ if ((Test-Path -LiteralPath $dll) -and (Test-Path -LiteralPath $stamp)) {
 }
 $installer = Join-Path (${env:ProgramFiles(x86)}) 'Microsoft Visual Studio/Installer/vswhere.exe'
 $installerDirectory = Split-Path -Parent $installer
-if (($env:Path -split ';') -notcontains $installerDirectory) { $env:Path = $installerDirectory + ';' + $env:Path }
+$env:Path = (@($installerDirectory) + (($env:Path -split ';') -ne $installerDirectory)) -join ';'
 $install = & $installer -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (!$install) { throw 'Install Visual Studio Build Tools with Desktop development with C++' }
 Import-Module (Join-Path $install 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
-$env:PATH = (Split-Path -Parent $installer) + ';' + $env:PATH
 Enter-VsDevShell -VsInstallPath $install -DevCmdArguments '-arch=x64 -host_arch=x64' -SkipAutomaticLocation | Out-Null
 & cl.exe /nologo /std:c17 /O2 /MT /LD "/I$sdk/include" "/Fo$sdk/clipp-media.obj" $source /link /NOLOGO "/OUT:$media/clipp-media.dll" "/IMPLIB:$sdk/clipp-media.lib" "/LIBPATH:$sdk/lib" avcodec.lib avformat.lib avfilter.lib avutil.lib
 if ($LASTEXITCODE -ne 0) {throw 'Capture media bridge build failed'}

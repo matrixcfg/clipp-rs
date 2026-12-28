@@ -48,17 +48,17 @@ try {
     $lines.Add('Each section includes the license expression and the license and notice files supplied by the dependency.')
     foreach ($package in $packages) {
         $key = "$($package.name)-$($package.version)"
-        $base = Split-Path -Parent $package.manifest_path
-        $files = @(Get-NoticeFiles $base)
-        if ($package.license_file) {
-            $files += Get-Item -LiteralPath (Join-Path $base $package.license_file)
-        }
-        $source = "https://crates.io/crates/$($package.name)/$($package.version)"
-        if ($fallback.ContainsKey($key)) {
-            $group = $fallback[$key]
+        $group = $fallback[$key]
+        if ($group) {
             $base = Join-Path $noticesDir $group.directory
-            $files = @(Get-NoticeFiles $base)
             $source = $group.source
+        } else {
+            $base = Split-Path -Parent $package.manifest_path
+            $source = "https://crates.io/crates/$($package.name)/$($package.version)"
+        }
+        $files = @(Get-NoticeFiles $base)
+        if (!$group -and $package.license_file) {
+            $files += Get-Item -LiteralPath (Join-Path $base $package.license_file)
         }
         if (@($files | Where-Object {
             $_.Name -match '^(licen[cs]e|copying|unlicense)([._ -]|$)' -or

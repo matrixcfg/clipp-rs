@@ -2,7 +2,7 @@ pub(crate) use super::instance::{
     InstanceMarker, acquire_instance, instance_marker, wait_for_exit,
 };
 use super::{instance, shortcuts};
-use crate::{Dashboard, Store};
+use crate::{Dashboard, Store, app::message};
 use anyhow::Result;
 use slint::{
     ComponentHandle, Timer,
@@ -15,7 +15,13 @@ use slint::{
         },
     },
 };
-use std::process::Command;
+use std::{
+    cell::Cell,
+    process::{Command, Stdio},
+    rc::Rc,
+    sync::Arc,
+    thread,
+};
 
 pub fn set_theme(ui: &Dashboard, choice: clipp_protocol::AppTheme) {
     ui.global::<crate::Theme>().set_selected(choice as i32);
@@ -33,18 +39,54 @@ pub struct InstanceWindow {
     edge: Option<ResizeDirection>,
 }
 
-fn open(ui: &slint::Weak<Dashboard>, url: &str) {
-    match Command::new("xdg-open").arg(url).spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+const LINK_ERROR: &str = "Could not open link.";
+
+fn run_opener(
+    mut command: Command,
+    failed: impl FnOnce() + Send + 'static,
+) -> std::io::Result<thread::JoinHandle<()>> {
+    thread::Builder::new().spawn(move || {
+        let result = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !result.is_ok_and(|status| status.success()) {
+            failed();
         }
-        Err(error) => {
-            if let Some(ui) = ui.upgrade() {
-                ui.set_message(format!("Could not open link. {error}").into());
-            }
+    })
+}
+
+fn link_failure_handler(
+    ui: &Dashboard,
+    latest: &Cell<Arc<()>>,
+) -> impl FnOnce(Dashboard) + Send + 'static {
+    // An opener can outlive a later click or a newer recorder notice.
+    let request = Arc::new(());
+    let current = Arc::downgrade(&request);
+    latest.set(request);
+    let revision = ui.get_message_revision();
+    move |ui| {
+        if current.upgrade().is_some()
+            && ui.window().is_visible()
+            && (ui.get_message().is_empty() || ui.get_message_revision() == revision)
+        {
+            message(&ui, LINK_ERROR);
         }
+    }
+}
+
+fn open(ui: &Dashboard, latest: &Cell<Arc<()>>, url: &str) {
+    let mut command = Command::new("xdg-open");
+    command.arg(url);
+    let weak = ui.as_weak();
+    let report = link_failure_handler(ui, latest);
+    if run_opener(command, move || {
+        let _ = weak.upgrade_in_event_loop(report);
+    })
+    .is_err()
+    {
+        message(ui, LINK_ERROR);
     }
 }
 
@@ -65,7 +107,9 @@ impl InstanceWindow {
         let weak = ui.as_weak();
         ui.on_window_close(move || {
             if let Some(ui) = weak.upgrade() {
-                let _ = ui.hide();
+                let _ = ui
+                    .window()
+                    .dispatch_event_with_result(slint::platform::WindowEvent::CloseRequested);
             }
         });
         let weak = ui.as_weak();
@@ -85,21 +129,23 @@ impl InstanceWindow {
                 store.set_player_fullscreen(fullscreen);
             }
         });
-        let weak = ui.as_weak();
-        ui.on_open_discord(move || open(&weak, "https://discord.gg/fX5yC8CduV"));
-        let weak = ui.as_weak();
-        ui.on_open_repository(move || open(&weak, env!("CARGO_PKG_REPOSITORY")));
-        let weak = ui.as_weak();
-        ui.on_release_notes(move || {
-            open(&weak, concat!(env!("CARGO_PKG_REPOSITORY"), "/releases"))
-        });
-        let weak = ui.as_weak();
-        ui.on_open_notices(move || {
-            open(
-                &weak,
-                concat!(env!("CARGO_PKG_REPOSITORY"), "/blob/main/NOTICE.md"),
-            )
-        });
+        let latest = Rc::new(Cell::default());
+        let link = |url: &'static str| {
+            let weak = ui.as_weak();
+            let latest = latest.clone();
+            move || {
+                if let Some(ui) = weak.upgrade() {
+                    open(&ui, &latest, url);
+                }
+            }
+        };
+        ui.on_open_discord(link("https://discord.gg/fX5yC8CduV"));
+        ui.on_open_repository(link(env!("CARGO_PKG_REPOSITORY")));
+        ui.on_release_notes(link(concat!(env!("CARGO_PKG_REPOSITORY"), "/releases")));
+        ui.on_open_notices(link(concat!(
+            env!("CARGO_PKG_REPOSITORY"),
+            "/blob/main/NOTICE.md"
+        )));
         shortcuts::attach(ui);
         Ok(Self {
             _listener: instance::listen(ui, &marker)?,
@@ -165,4 +211,60 @@ impl InstanceWindow {
         }
         false
     }
+}
+
+#[test]
+fn opener_reports_failed_exits_and_spawn_errors_off_thread() -> Result<()> {
+    for (program, fails) in [("true", false), ("false", true), ("", true)] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = run_opener(Command::new(program), move || {
+            tx.send(thread::current().id()).unwrap();
+        })?;
+        let worker_id = worker.thread().id();
+        worker.join().unwrap();
+        assert_eq!(rx.try_recv().ok(), fails.then_some(worker_id), "{program}");
+    }
+    Ok(())
+}
+
+#[test]
+fn late_link_failures_respect_newer_actions_and_window_close() -> Result<()> {
+    let ui = crate::test_dashboard()?;
+    ui.show()?;
+    let latest = Cell::default();
+    let first = link_failure_handler(&ui, &latest);
+    let second = link_failure_handler(&ui, &latest);
+    first(ui.clone_strong());
+    assert!(ui.get_message().is_empty());
+    second(ui.clone_strong());
+    assert_eq!(ui.get_message(), LINK_ERROR);
+
+    let before_notice = link_failure_handler(&ui, &latest);
+    message(&ui, "Save failed");
+    before_notice(ui.clone_strong());
+    assert_eq!(ui.get_message(), "Save failed");
+
+    let before_close = link_failure_handler(&ui, &latest);
+    ui.hide()?;
+    before_close(ui.clone_strong());
+    assert_eq!(ui.get_message(), "Save failed");
+    Ok(())
+}
+
+#[test]
+fn link_failure_preserves_a_reposted_recorder_error() -> Result<()> {
+    let ui = crate::test_dashboard()?;
+    ui.show()?;
+    let latest = Cell::default();
+    message(&ui, "Recorder offline");
+    let delayed = link_failure_handler(&ui, &latest);
+    message(&ui, "");
+    message(&ui, "Recorder offline");
+    delayed(ui.clone_strong());
+    assert_eq!(ui.get_message(), "Recorder offline");
+
+    let unchanged = link_failure_handler(&ui, &latest);
+    unchanged(ui.clone_strong());
+    assert_eq!(ui.get_message(), LINK_ERROR);
+    Ok(())
 }

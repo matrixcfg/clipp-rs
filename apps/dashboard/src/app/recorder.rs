@@ -364,7 +364,14 @@ fn needs_notice(event: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{storage_fraction, storage_size};
+    use super::{Job, settings, storage_fraction, storage_size};
+    use crate::{AppPage, SettingsSection, Store, Theme, app};
+    use clipp_protocol::{AppTheme, Settings};
+    use slint::{
+        ComponentHandle,
+        platform::{Key, PointerEventButton, WindowEvent},
+    };
+    use std::sync::mpsc;
 
     #[test]
     fn storage_readings_distinguish_missing_from_zero() {
@@ -385,12 +392,6 @@ mod tests {
 
     #[test]
     fn dashboard_acceleration_is_optional_and_rolls_back_on_save_failure() -> anyhow::Result<()> {
-        use super::{Job, settings};
-        use crate::{AppPage, SettingsSection, Store, app};
-        use clipp_protocol::{AppTheme, Settings};
-        use slint::ComponentHandle;
-        use std::sync::mpsc;
-
         let ui = crate::test_dashboard()?;
         let (tx, jobs) = mpsc::sync_channel(4);
         let app = app::bind_dashboard(&ui, None, tx, mpsc::channel().1);
@@ -422,17 +423,10 @@ mod tests {
         assert!(store.get_has_hardware_acceleration());
         assert!(!store.get_hardware_acceleration());
         ui.show()?;
-        let image = ui.window().take_snapshot()?;
         if let Some(path) = std::env::var_os("CLIPP_TEST_GENERAL_PNG") {
-            image::save_buffer(
-                path,
-                image.as_bytes(),
-                image.width(),
-                image.height(),
-                image::ColorType::Rgba8,
-            )?;
+            let image = ui.window().take_snapshot()?;
+            crate::save_snapshot(path, &image)?;
         }
-        use slint::platform::{PointerEventButton, WindowEvent};
         let position = slint::LogicalPosition::new(976., 346.);
         let button = PointerEventButton::Left;
         ui.window()
@@ -457,15 +451,6 @@ mod tests {
 
     #[test]
     fn theme_picker_keeps_the_latest_edit_and_rolls_back_a_failed_save() -> anyhow::Result<()> {
-        use super::{Job, settings};
-        use crate::{AppPage, SettingsSection, Store, Theme, app};
-        use clipp_protocol::{AppTheme, Settings};
-        use slint::{
-            ComponentHandle,
-            platform::{Key, PointerEventButton, WindowEvent},
-        };
-        use std::sync::mpsc;
-
         let ui = crate::test_dashboard()?;
         let (tx, jobs) = mpsc::sync_channel(4);
         let app = app::bind_dashboard(&ui, None, tx, mpsc::channel().1);
@@ -483,7 +468,6 @@ mod tests {
         app.borrow_mut().settings = Some(base.clone());
         app.borrow().sync_pending_settings(&ui);
         ui.show()?;
-        ui.window().take_snapshot()?;
         let position = slint::LogicalPosition::new(432., 192.);
         let button = PointerEventButton::Left;
         ui.window()
@@ -533,11 +517,6 @@ mod tests {
 
     #[test]
     fn trash_retention_settings() -> anyhow::Result<()> {
-        use super::{Job, settings};
-        use crate::{AppPage, SettingsSection, Store, app};
-        use clipp_protocol::Settings;
-        use slint::ComponentHandle;
-        use std::sync::mpsc;
         let ui = crate::test_dashboard()?;
         let (tx, jobs) = mpsc::sync_channel(4);
         let state = app::bind_dashboard(&ui, None, tx, mpsc::channel().1);
@@ -557,15 +536,9 @@ mod tests {
         state.borrow_mut().settings = Some(base.clone());
         settings::populate(&ui, &base, &mut state.borrow_mut().sources);
         ui.show()?;
-        let image = ui.window().take_snapshot()?;
         if let Some(path) = std::env::var_os("CLIPP_TEST_STORAGE_PNG") {
-            image::save_buffer(
-                path,
-                image.as_bytes(),
-                image.width(),
-                image.height(),
-                image::ColorType::Rgba8,
-            )?;
+            let image = ui.window().take_snapshot()?;
+            crate::save_snapshot(path, &image)?;
         }
         assert_eq!(store.get_retention_index(), 3);
         for (index, days) in [0, 7, 14, 30].into_iter().enumerate() {

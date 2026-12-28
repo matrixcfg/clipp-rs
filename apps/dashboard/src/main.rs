@@ -42,3 +42,17 @@ fn test_dashboard_with_clock(
     slint::platform::set_platform(Box::new(Headless(window, Box::new(clock))))?;
     Ok(Dashboard::new()?)
 }
+
+#[cfg(test)]
+fn save_snapshot(
+    path: impl AsRef<std::path::Path>,
+    frame: &slint::SharedPixelBuffer<slint::Rgba8Pixel>,
+) -> image::ImageResult<()> {
+    image::save_buffer(
+        path,
+        frame.as_bytes(),
+        frame.width(),
+        frame.height(),
+        image::ColorType::Rgba8,
+    )
+}

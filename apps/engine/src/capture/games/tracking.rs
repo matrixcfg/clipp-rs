@@ -26,6 +26,10 @@ pub(in crate::capture) struct Detector {
     revision: u64,
     #[cfg(windows)]
     desktop: windows::Desktop,
+    #[cfg(target_os = "linux")]
+    desktop: linux::Desktop,
+    #[cfg(target_os = "linux")]
+    reset_presence: bool,
     cache: VecDeque<(PathBuf, Instant, Option<Game>)>,
     sample: Option<(Selector, Instant, Option<PathBuf>)>,
 }
@@ -38,8 +42,9 @@ impl Detector {
             presets: BTreeMap::new(),
             discard_lookup: false,
             revision: 0,
-            #[cfg(windows)]
             desktop: Default::default(),
+            #[cfg(target_os = "linux")]
+            reset_presence: false,
             cache: VecDeque::new(),
             sample: None,
         }
@@ -63,10 +68,7 @@ impl Detector {
 
     fn invalidate(&mut self) {
         self.cache.clear();
-        #[cfg(windows)]
-        {
-            self.desktop = Default::default();
-        }
+        self.desktop = Default::default();
         self.sample = None;
         // A result started before the registration must never repopulate the cache.
         self.discard_lookup = self.lookup.is_some();

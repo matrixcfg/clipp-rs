@@ -30,6 +30,7 @@ struct App {
     jobs: SyncSender<Job>,
     updates: Receiver<Update>,
     client_thread: Option<client::Worker>,
+    closing: bool,
     settings: Option<Settings>,
     settings_choices: crate::features::settings::SavedChoices,
     submitted_settings: Option<Settings>,
@@ -178,7 +179,7 @@ fn run_window(
             ready.set(true);
             match frame::InstanceWindow::attach(&ui, marker) {
                 Ok(window) => instance = Some(window),
-                Err(error) => ui.set_message(error.to_string().into()),
+                Err(error) => message(&ui, error.to_string()),
             }
         }
         #[cfg(target_os = "linux")]
@@ -242,6 +243,7 @@ fn bind_dashboard(
         jobs,
         updates,
         client_thread: None,
+        closing: false,
         settings: None,
         settings_choices: Default::default(),
         submitted_settings: None,
@@ -291,7 +293,7 @@ impl App {
     fn connect(&self, ui: &Dashboard) {
         if self.send(ui, Job::Connect) {
             ui.set_connecting(true);
-            ui.set_message(Default::default());
+            message(ui, "");
         }
     }
 
@@ -309,7 +311,10 @@ impl App {
     }
 }
 
-fn message(ui: &Dashboard, text: impl Into<SharedString>) {
+pub(crate) fn message(ui: &Dashboard, text: impl Into<SharedString>) {
+    // Count posts synchronously. A reconnect can clear and restore the same
+    // text before Slint delivers a property change notification.
+    ui.set_message_revision(ui.get_message_revision().wrapping_add(1));
     ui.set_message(text.into());
 }
 

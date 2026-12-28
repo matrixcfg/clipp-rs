@@ -3,6 +3,7 @@ set -euo pipefail
 
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]]
 cd "$(dirname "$0")/.."
+source packaging/linux/payload.sh
 output=${1:-dist/linux}
 mkdir -p "$output"
 version=$(node scripts/release.mjs version)
@@ -21,11 +22,10 @@ cargo build --release --workspace --locked
 for program in clipp-engine clipp-dashboard; do
     install -Dm755 "${CARGO_TARGET_DIR:-target}/release/$program" "$bin/$program"
 done
-test "$("$bin/clipp-engine" --update-public-key)" = "$(node scripts/release.mjs public-key)"
+check_update_key "$bin/clipp-engine"
 install -Dm644 packaging/linux/clipp-rs.desktop "$share/applications/clipp-rs.desktop"
 install -Dm644 assets/clipp.svg "$share/icons/hicolor/scalable/apps/clipp-rs.svg"
-install -Dm644 LICENSE.md "$docs/copyright"
-install -m644 NOTICE.md assets/fonts/OFL.txt assets/logo-notice.txt "$docs/"
+install_notices "$docs"
 mkdir -p "$app/usr/bin" "$app/DEBIAN"
 ln -s ../lib/clipp-rs/clipp-dashboard "$app/usr/bin/clipp-rs"
 cat > "$app/DEBIAN/control" <<CONTROL
@@ -61,4 +61,4 @@ ln -s clipp-rs.svg "$app/.DirIcon"
 mksquashfs "$app" "$work/filesystem" -noappend -all-root -comp zstd -no-progress
 cat "$work/runtime" "$work/filesystem" > "$output/$name.AppImage"
 chmod 755 "$output/$name.AppImage"
-test "$("$output/$name.AppImage" --appimage-extract-and-run --engine --update-public-key)" = "$(node scripts/release.mjs public-key)"
+check_update_key "$output/$name.AppImage" --appimage-extract-and-run --engine

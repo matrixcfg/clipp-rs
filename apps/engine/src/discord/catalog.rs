@@ -27,7 +27,7 @@ struct Sku {
 struct Executable {
     name: String,
     os: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     is_launcher: bool,
 }
 
@@ -101,7 +101,7 @@ fn entries(bytes: &[u8]) -> Result<Vec<Entry>> {
 }
 
 impl Catalog {
-    fn build(entries: Vec<Entry>) -> Self {
+    fn build(entries: Vec<Entry>) -> Result<Self> {
         let mut catalog = Self::default();
         for entry in entries {
             let id = catalog.games.len();
@@ -127,12 +127,33 @@ impl Catalog {
                 index(&mut catalog.stores, key, id);
             }
             for exe in entry.executables {
-                if let Some(name) = Path::new(&exe.name).file_name().and_then(|n| n.to_str()) {
+                if exe.name.contains('\0') {
+                    continue;
+                }
+                let path = if cfg!(unix) && exe.os == "win32" && exe.name.contains('\\') {
+                    exe.name.replace('\\', "/")
+                } else {
+                    exe.name
+                };
+                if let Some(name) = Path::new(&path).file_name().and_then(|n| n.to_str()) {
+                    if exe.os == "win32"
+                        && (name.contains(['<', '>', ':', '"', '|', '?', '*'])
+                            || name.bytes().any(|b| b < 32))
+                    {
+                        continue;
+                    }
                     index(&mut catalog.files, name.to_ascii_lowercase(), id);
                 }
             }
         }
-        catalog
+        ensure!(
+            catalog.files.values().any(Option::is_some)
+                || catalog.stores.iter().any(|(store, game)| {
+                    game.is_some() && (cfg!(windows) || matches!(store, StoreId::Steam(_)))
+                }),
+            "Discord catalog has no unambiguous matches"
+        );
+        Ok(catalog)
     }
 
     pub fn lookup(&self, key: &GameKey) -> Option<&Game> {
@@ -148,18 +169,27 @@ fn read_cache(path: &Path) -> Result<(Catalog, Duration)> {
     let mut data = Vec::new();
     file.take(LIMIT as u64 + 1).read_to_end(&mut data)?;
     ensure!(data.len() <= LIMIT, "Oversized cache");
-    Ok((Catalog::build(entries(&data)?), WEEK.saturating_sub(age)))
+    Ok((Catalog::build(entries(&data)?)?, WEEK.saturating_sub(age)))
 }
 
-fn save_cache(path: &Path, rows: &[Entry]) -> Result<()> {
+fn stage_cache(path: &Path, rows: &[Entry]) -> Result<tempfile::NamedTempFile> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
     {
         let mut writer = BufWriter::new(file.as_file_mut());
         serde_json::to_writer(&mut writer, rows)?;
         writer.flush()?;
     }
-    file.persist(path)?;
-    Ok(())
+    Ok(file)
+}
+
+fn refresh_cache(path: &Path, rows: Vec<Entry>) -> Result<Catalog> {
+    // Building the index consumes the rows. Publish only after checking its keys.
+    let staged = stage_cache(path, &rows);
+    let catalog = Catalog::build(rows)?;
+    if let Ok(file) = staged {
+        let _ = file.persist(path);
+    }
+    Ok(catalog)
 }
 
 async fn download() -> Result<Vec<u8>> {
@@ -223,8 +253,7 @@ impl Cache {
                 let bytes = download().await?;
                 tokio::task::spawn_blocking(move || {
                     let rows = entries(&bytes)?;
-                    let _ = save_cache(&path, &rows);
-                    Ok((Catalog::build(rows), WEEK))
+                    Ok((refresh_cache(&path, rows)?, WEEK))
                 })
                 .await?
             })
@@ -295,7 +324,10 @@ mod tests {
                 .as_bytes(),
         )
         .unwrap();
-        save_cache(&path, &rows).unwrap();
+        refresh_cache(&path, rows).unwrap();
+        let cached = std::fs::read_to_string(&path).unwrap();
+        assert!(!cached.contains("is_launcher"));
+        assert!(!cached.contains("start.exe"));
         let (catalog, wait) = read_cache(&path).unwrap();
         assert!(wait > RETRY);
         check_rocket_league(&catalog);
@@ -319,14 +351,46 @@ mod tests {
     }
 
     #[test]
+    fn unusable_refresh_preserves_the_previous_cache() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("games.json");
+        let saved = json!([example()]).to_string();
+        std::fs::write(&path, &saved)?;
+        for rows in [
+            json!([{"id":"1","name":"Bad SKU","third_party_skus":[{"distributor":"steam","id":"bad"}]}]),
+            json!([{"id":"2","name":"No file","executables":[{"os":"win32","name":""}]}]),
+            json!([{"id":"5","name":"Bad file","executables":[{"os":"win32","name":"bad\0game.exe"}]}]),
+            json!([{"id":"7","name":"Wildcard","executables":[{"os":"win32","name":"Binaries/*.exe"}]}]),
+            #[cfg(target_os = "linux")]
+            json!([{"id":"6","name":"Epic only","third_party_skus":[{"distributor":"epic","id":"1234"}]}]),
+            json!([
+                {"id":"3","name":"First","executables":[{"os":"win32","name":"game.exe"}]},
+                {"id":"4","name":"Second","executables":[{"os":"win32","name":"Game.exe"}]}
+            ]),
+        ] {
+            assert!(refresh_cache(&path, entries(rows.to_string().as_bytes())?).is_err());
+            assert_eq!(std::fs::read_to_string(&path)?, saved);
+        }
+        check_rocket_league(&read_cache(&path)?.0);
+        // An unwritable cache must not prevent use of a valid download.
+        check_rocket_league(&refresh_cache(
+            &temp.path().join("missing/cache"),
+            entries(saved.as_bytes())?,
+        )?);
+        Ok(())
+    }
+
+    #[test]
     fn ambiguous_executables_need_a_unique_store_match() {
         let mut second = example();
         second["id"] = json!("2");
         second["name"] = json!("Another game");
         second["third_party_skus"] = json!([{"distributor":"steam","id":"12"}]);
         second["icon_hash"] = json!("../../not-an-icon");
+        second["executables"][0]["name"] = json!(r"Binaries\Win64\RocketLeague.exe");
         let catalog =
-            Catalog::build(entries(json!([example(), second]).to_string().as_bytes()).unwrap());
+            Catalog::build(entries(json!([example(), second]).to_string().as_bytes()).unwrap())
+                .unwrap();
         assert!(catalog.lookup(&key(None, "rocketleague.exe")).is_none());
         let matched = catalog
             .lookup(&key(Some(StoreId::Steam(12)), "rocketleague.exe"))
@@ -344,10 +408,11 @@ mod tests {
         let rows = entries(&bytes).unwrap();
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("games.json");
-        save_cache(&path, &rows).unwrap();
+        let games = rows.len();
+        refresh_cache(&path, rows).unwrap();
         println!(
             "{} games, {} downloaded bytes, {} cached bytes",
-            rows.len(),
+            games,
             bytes.len(),
             path.metadata().unwrap().len()
         );

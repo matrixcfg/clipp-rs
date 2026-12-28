@@ -8,7 +8,7 @@ mod portal;
 mod process;
 pub(crate) mod screenshot;
 mod target;
-mod x11;
+pub(super) mod x11;
 
 use anyhow::{Result, ensure};
 use clipp_protocol::{Settings, Sources};
@@ -23,6 +23,11 @@ pub(crate) fn replay_policy() -> super::ReplayPolicy {
         pause_on_source_loss: true,
         requires_grant: crate::linux::wayland(),
     }
+}
+
+pub(crate) fn can_resume_auto_game(selection: Option<&Binding>) -> bool {
+    // Wayland uses portal grants and never selects an X11 game.
+    crate::linux::wayland() || target::game_ended(selection, x11::current_ticket)
 }
 
 pub(super) fn sources(

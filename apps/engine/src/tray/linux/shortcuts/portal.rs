@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
 use ashpd::wire::{OwnedObjectPath, as_variant::to_owned_variant};
 use futures_util::StreamExt;
-use std::sync::mpsc::SyncSender;
+use std::{fmt::Write, sync::mpsc::SyncSender};
 use tokio::sync::watch;
 
 fn trigger(chord: Chord) -> String {
@@ -21,7 +21,7 @@ fn trigger(chord: Chord) -> String {
     }
     match chord.trigger {
         Trigger::Key(key) => name.push(char::from(key.to_ascii_lowercase())),
-        Trigger::Function(n) => name.push_str(&format!("F{n}")),
+        Trigger::Function(n) => write!(name, "F{n}").unwrap(),
     }
     name
 }
