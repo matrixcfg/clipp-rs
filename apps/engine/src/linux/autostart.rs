@@ -1,13 +1,16 @@
 //! XDG autostart launches just the recorder. Source and test scopes never
 //! modify the desktop's startup list.
 use anyhow::{Context, Result, ensure};
+use rustix::fs::{CWD, Mode, OFlags, RenameFlags, open, renameat_with};
 use std::{
     fs,
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
+    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
 const MARKER: &str = "X-Clipp-Managed=true";
+const MAX_SIZE: u64 = 16_384;
 
 fn path() -> Result<PathBuf> {
     ensure!(
@@ -23,29 +26,59 @@ fn path() -> Result<PathBuf> {
     Ok(config.join("autostart/clipp-rs.desktop"))
 }
 
-fn read(path: &Path) -> Result<Option<String>> {
-    match path.symlink_metadata() {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-        Ok(meta) => {
-            ensure!(
-                meta.is_file() && meta.len() <= 16_384,
-                "Unexpected autostart entry"
-            );
-            let data = fs::read_to_string(path)?;
-            ensure!(
-                data.lines().any(|line| line == MARKER),
-                "This startup entry is managed outside clipp-rs"
-            );
-            Ok(Some(data))
-        }
+struct Entry {
+    // Keep the inode alive until commit, even if another writer unlinks it.
+    file: fs::File,
+    text: String,
+}
+
+impl Entry {
+    fn verify(&self, backup: &Path) -> Result<()> {
+        let mut bytes = vec![0; self.text.len()];
+        self.file.read_exact_at(&mut bytes, 0)?;
+        let pinned = self.file.metadata()?;
+        let staged = backup.symlink_metadata()?;
+        ensure!(
+            (pinned.dev(), pinned.ino()) == (staged.dev(), staged.ino())
+                && staged.len() == self.text.len() as u64
+                && bytes == self.text.as_bytes(),
+            "Startup entry changed during update"
+        );
+        Ok(())
     }
+}
+
+fn read(path: &Path) -> Result<Option<Entry>> {
+    let meta = match path.symlink_metadata() {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    ensure!(
+        meta.is_file() && meta.len() <= MAX_SIZE,
+        "Unexpected autostart entry"
+    );
+    // A symlink or FIFO can replace the regular file before open.
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let file = fs::File::from(open(path, flags, Mode::empty())?);
+    let opened = file.metadata()?;
+    ensure!(
+        (meta.dev(), meta.ino()) == (opened.dev(), opened.ino()) && opened.is_file(),
+        "Startup entry changed while opening it"
+    );
+    let mut text = String::new();
+    let size = (&file).take(MAX_SIZE + 1).read_to_string(&mut text)?;
+    ensure!(size as u64 <= MAX_SIZE, "Unexpected autostart entry");
+    ensure!(
+        text.lines().any(|line| line == MARKER),
+        "This startup entry is managed outside clipp-rs"
+    );
+    Ok(Some(Entry { file, text }))
 }
 
 pub fn enabled() -> Option<bool> {
     let entry = read(&path().ok()?).ok()?;
-    Some(entry.is_some_and(|text| {
-        !text.lines().any(|line| {
+    Some(entry.is_some_and(|entry| {
+        !entry.text.lines().any(|line| {
             matches!(
                 line.trim(),
                 "Hidden=true" | "X-GNOME-Autostart-enabled=false"
@@ -95,25 +128,82 @@ pub fn set(enabled: bool) -> Result<()> {
 }
 
 fn update(path: &Path, command: Option<&str>) -> Result<()> {
-    let previous = read(path)?;
-    if let Some(command) = command {
-        let parent = path.parent().context("Missing startup directory")?;
+    update_from(path, read(path)?, command)
+}
+
+fn update_from(path: &Path, previous: Option<Entry>, command: Option<&str>) -> Result<()> {
+    if previous.is_none() && command.is_none() {
+        return Ok(());
+    }
+    let parent = path.parent().context("Missing startup directory")?;
+    if command.is_some() {
         fs::create_dir_all(parent)?;
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    }
+    let stage = tempfile::Builder::new()
+        .prefix(".clipp-autostart-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)?;
+    let next = if let Some(command) = command {
+        let mut file = tempfile::NamedTempFile::new_in(&stage)?;
         writeln!(
             file,
             "[Desktop Entry]\nType=Application\nName=clipp-rs\nExec={command} --background\nTerminal=false\n{MARKER}"
         )?;
         file.as_file().sync_all()?;
-        if previous.is_some() {
-            file.persist(path)?;
-        } else {
+        Some(file)
+    } else {
+        None
+    };
+    let publish = || {
+        if let Some(file) = next {
             file.persist_noclobber(path)?;
         }
-    } else if previous.is_some() {
-        fs::remove_file(path)?;
+        Ok(())
+    };
+    let Some(previous) = previous else {
+        return publish();
+    };
+
+    commit(path, stage, previous, publish)
+}
+
+fn commit(
+    path: &Path,
+    stage: tempfile::TempDir,
+    previous: Entry,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    // Never let recursive TempDir cleanup discard a displaced entry.
+    let stage = stage.keep();
+    let backup = stage.join("previous");
+    // Claim the name first. Only the private entry can be removed, and both
+    // publication and rollback must yield to a new owner of the public name.
+    if let Err(error) = renameat_with(CWD, path, CWD, &backup, RenameFlags::NOREPLACE) {
+        drop(publish);
+        let _ = fs::remove_dir(stage);
+        return Err(error.into());
     }
-    Ok(())
+    let finish = || -> Result<()> {
+        previous.verify(&backup)?;
+        publish()?;
+        // Editors may still hold the old inode open across publication.
+        previous.verify(&backup)?;
+        fs::remove_file(&backup)?;
+        Ok(())
+    };
+    let result = finish();
+    if result.is_err()
+        && let Err(restore) = renameat_with(CWD, &backup, CWD, path, RenameFlags::NOREPLACE)
+    {
+        return result.with_context(|| {
+            format!(
+                "Could not restore the startup entry ({restore}). Preserved at {}",
+                backup.display()
+            )
+        });
+    }
+    let _ = fs::remove_dir(stage);
+    result
 }
 
 #[cfg(test)]
@@ -127,10 +217,14 @@ mod tests {
         let command = quote(Path::new("/My %f App/clipp.AppImage"))?;
         assert_eq!(command, "\"/My %%f App/clipp.AppImage\"");
         assert!(quote(Path::new("/tmp/line\nbreak")).is_err());
+        update(&path, None)?;
+        assert!(!path.parent().unwrap().exists());
+        update(&path, Some("old"))?;
         update(&path, Some(&command))?;
         assert!(
             read(&path)?
                 .unwrap()
+                .text
                 .contains(&format!("Exec={command} --background"))
         );
         update(&path, None)?;
@@ -139,6 +233,112 @@ mod tests {
         assert!(update(&path, Some(&command)).is_err());
         assert!(update(&path, None).is_err());
         assert_eq!(fs::read_to_string(path)?, "custom entry");
+        Ok(())
+    }
+
+    #[test]
+    fn update_and_disable_preserve_replacements_and_in_place_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("clipp-rs.desktop");
+        for command in [Some("new"), None] {
+            // Even a byte-identical managed replacement is someone else's write.
+            for replacement in ["custom", MARKER] {
+                fs::write(&path, MARKER)?;
+                let previous = read(&path)?;
+                fs::remove_file(&path)?;
+                fs::write(&path, replacement)?;
+                let inode = path.metadata()?.ino();
+                assert!(update_from(&path, previous, command).is_err());
+                assert_eq!(path.metadata()?.ino(), inode);
+                assert_eq!(fs::read_to_string(&path)?, replacement);
+            }
+            fs::write(&path, format!("{MARKER}\nExec=one"))?;
+            let previous = read(&path)?;
+            let edited = format!("{MARKER}\nExec=two");
+            fs::write(&path, &edited)?;
+            assert!(update_from(&path, previous, command).is_err());
+            assert_eq!(fs::read_to_string(&path)?, edited);
+
+            let previous = read(&path)?;
+            fs::remove_file(&path)?;
+            assert!(update_from(&path, previous, command).is_err());
+            assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn leaves_symlinks_and_their_targets_alone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("clipp-rs.desktop");
+        let target = dir.path().join("target");
+        fs::write(&target, MARKER)?;
+        for command in [Some("new"), None] {
+            fs::write(&path, MARKER)?;
+            let previous = read(&path)?;
+            fs::remove_file(&path)?;
+            std::os::unix::fs::symlink(&target, &path)?;
+            assert!(update_from(&path, previous, command).is_err());
+            assert!(update(&path, command).is_err());
+            assert_eq!(fs::read_link(&path)?, target);
+            assert_eq!(fs::read_to_string(&target)?, MARKER);
+            fs::remove_file(&path)?;
+        }
+        std::os::unix::fs::symlink("missing", &path)?;
+        assert!(update_from(&path, None, Some("new")).is_err());
+        assert_eq!(fs::read_link(path)?, Path::new("missing"));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_publication_restores_or_reports_the_preserved_entry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("clipp-rs.desktop");
+        fs::write(&path, MARKER)?;
+        let previous = read(&path)?.unwrap();
+        let stage = tempfile::tempdir_in(&dir)?;
+        let error = commit(&path, stage, previous, || anyhow::bail!("write failed")).unwrap_err();
+        assert_eq!(error.to_string(), "write failed");
+        assert_eq!(fs::read_to_string(&path)?, MARKER);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+
+        let previous = read(&path)?.unwrap();
+        let stage = tempfile::tempdir_in(&dir)?;
+        let backup = stage.path().join("previous");
+        let next = tempfile::NamedTempFile::new_in(&stage)?;
+        let error = commit(&path, stage, previous, || {
+            fs::write(&path, "other writer")?;
+            next.persist_noclobber(&path)?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains(&backup.display().to_string()));
+        assert_eq!(fs::read_to_string(&path)?, "other writer");
+        assert_eq!(fs::read_to_string(&backup)?, MARKER);
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_edits_through_a_handle_open_before_publication() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("clipp-rs.desktop");
+        fs::write(&path, MARKER)?;
+        let previous = read(&path)?.unwrap();
+        let mut editor = fs::File::options().append(true).open(&path)?;
+        let stage = tempfile::tempdir_in(&dir)?;
+        let backup = stage.path().join("previous");
+        let error = commit(&path, stage, previous, || {
+            fs::write(&path, "new entry")?;
+            editor.write_all(b"\nHidden=true")?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains(&backup.display().to_string()));
+        assert_eq!(fs::read_to_string(&path)?, "new entry");
+        assert_eq!(
+            fs::read_to_string(&backup)?,
+            format!("{MARKER}\nHidden=true")
+        );
         Ok(())
     }
 }
