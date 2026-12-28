@@ -303,23 +303,28 @@ pub fn run(tag: &str, events: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn cancelled_coordinator_is_reaped_without_waiting_for_its_readiness() -> Result<()> {
-        let root = tempfile::tempdir()?;
+
+    fn pending_coordinator(root: &TempDir) -> Result<Prepared> {
         let cache = root.path().join("updates");
         fs::create_dir(&cache)?;
-        let stage = tempfile::tempdir_in(&cache)?;
+        let stage = tempfile::tempdir_in(cache)?;
         let (child, signals) = launcher::coordinator(
             &super::super::tests::staged_test_image(stage.path())?,
             super::super::tests::COORDINATOR,
         )?;
-        let witness = child.try_clone()?;
-        let pending = Prepared {
+        Ok(Prepared {
             child,
             signals,
             stage,
             committed: false,
-        };
+        })
+    }
+
+    #[test]
+    fn cancelled_coordinator_is_reaped_without_waiting_for_its_readiness() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let pending = pending_coordinator(&root)?;
+        let witness = pending.child.try_clone()?;
         drop(pending);
         assert!(launcher::signalled(&witness)?);
         Ok(())
@@ -328,20 +333,8 @@ mod tests {
     #[test]
     fn helper_exit_during_recorder_drain_rejects_commit() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let cache = root.path().join("updates");
-        fs::create_dir(&cache)?;
-        let stage = tempfile::tempdir_in(cache)?;
-        let (child, signals) = launcher::coordinator(
-            &super::super::tests::staged_test_image(stage.path())?,
-            super::super::tests::COORDINATOR,
-        )?;
-        launcher::wait_signal(&signals.ready, &child, 10_000)?;
-        let prepared = Prepared {
-            child,
-            signals,
-            stage,
-            committed: false,
-        };
+        let prepared = pending_coordinator(&root)?;
+        launcher::wait_signal(&prepared.signals.ready, &prepared.child, 10_000)?;
         assert_ne!(
             unsafe {
                 windows_sys::Win32::System::Threading::TerminateProcess(

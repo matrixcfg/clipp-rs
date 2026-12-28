@@ -169,22 +169,32 @@ fn display_time(time: &NaiveDateTime) -> String {
 }
 
 fn recorded_at(time: &NaiveDateTime) -> String {
-    time.format("%Y-%m-%d %T").to_string()
+    time.format("%Y-%m-%d-%H-%M-%S").to_string()
 }
 
 pub(crate) fn export_name(title: &str, created_ms: u64, screenshot: bool) -> String {
     // Use the time shown in the Library, even when exporting days later.
     let stamp = local_time(created_ms)
-        .map(|time| recorded_at(&time).replace([' ', ':'], "-"))
+        .as_ref()
+        .map(recorded_at)
         .unwrap_or_else(|| created_ms.to_string());
-    let slug: String = title.to_kebab_case().chars().take(80).collect();
+    let prefix = "clipp-rs-";
+    let extension = if screenshot { ".png" } else { ".mp4" };
+    let mut slug = title.to_kebab_case();
+    if let Some((end, _)) = slug.char_indices().nth(80) {
+        slug.truncate(end);
+    }
+    if cfg!(unix) {
+        // Unix filesystems commonly limit each filename to 255 bytes.
+        let budget = 255 - prefix.len() - stamp.len() - 1 - extension.len();
+        slug.truncate(slug.floor_char_boundary(budget));
+    }
     let label = match slug.trim_end_matches('-') {
         "" if screenshot => "screenshot",
         "" => "clip",
         label => label,
     };
-    let extension = if screenshot { "png" } else { "mp4" };
-    format!("clipp-rs-{stamp}-{label}.{extension}")
+    format!("{prefix}{stamp}-{label}{extension}")
 }
 
 pub(crate) fn timestamp(seconds: u64) -> SharedString {
@@ -207,7 +217,7 @@ mod tests {
             .and_hms_opt(18, 3, 7)
             .unwrap();
         assert_eq!(display_time(&time), "4 Dec 2026  ·  18:03:07");
-        assert_eq!(recorded_at(&time), "2026-12-04 18:03:07");
+        assert_eq!(recorded_at(&time), "2026-12-04-18-03-07");
     }
 
     #[test]
@@ -239,6 +249,33 @@ mod tests {
         assert_eq!(
             export_name(&long, created_ms, false),
             format!("{prefix}-{}.mp4", "a".repeat(79))
+        );
+    }
+
+    #[test]
+    fn export_names_keep_whole_characters_and_the_extension() {
+        let created_ms = 1_796_408_587_000;
+        let local = local_time(created_ms).unwrap();
+        let prefix = local.format("clipp-rs-%Y-%m-%d-%H-%M-%S").to_string();
+        // 73 three-byte characters leave three bytes in a 255-byte filename.
+        let stem = "界".repeat(73);
+        for (tail, unix_tail) in [("é", "é"), ("界", "界"), ("𠀀", ""), ("é-界", "é")] {
+            let expected = if cfg!(unix) { unix_tail } else { tail };
+            assert_eq!(
+                export_name(&format!("{stem}{tail}"), created_ms, false),
+                format!("{prefix}-{stem}{expected}.mp4")
+            );
+        }
+
+        let long = "界".repeat(80);
+        let expected = "界".repeat(if cfg!(unix) { 73 } else { 80 });
+        assert_eq!(
+            export_name(&long, u64::MAX, true),
+            format!("clipp-rs-{}-{expected}.png", u64::MAX)
+        );
+        assert_eq!(
+            export_name("?!...", u64::MAX, true),
+            format!("clipp-rs-{}-screenshot.png", u64::MAX)
         );
     }
 

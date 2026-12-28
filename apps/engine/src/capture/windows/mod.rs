@@ -73,5 +73,6 @@ pub(super) fn candidates(settings: &Settings) -> Vec<&str> {
 pub(super) fn source_failure(message: &str) -> bool {
     message.contains("WASAPI")
         || message.contains("Audio endpoint")
+        || message.starts_with("Application audio:")
         || message.starts_with("No frames")
 }

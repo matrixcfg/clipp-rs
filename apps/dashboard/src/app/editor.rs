@@ -137,16 +137,23 @@ impl App {
         if let Err(e) = player.pause() {
             return message(ui, e.to_string());
         }
+        self.start_editor(ui, Some(strip), (player.position() * 1e6) as u64);
+    }
+
+    fn start_editor(&mut self, ui: &Dashboard, strip: Option<Filmstrip>, cursor: u64) {
+        let Some(clip) = &self.selected else { return };
+        let editor = ui.global::<Editor>();
+        let duration = clip.duration_ms.saturating_mul(1000);
         let range = Range {
             duration,
             start: 0,
             end: duration,
             frame: 1.,
-            cursor: ((player.position() * 1e6) as u64).min(duration),
+            cursor: cursor.min(duration),
         };
         range.show(&editor);
         let mut session = Session {
-            strip: Some(strip),
+            strip,
             received: 0,
             cache: Default::default(),
             range,
@@ -166,7 +173,7 @@ impl App {
         editor.set_tracks(Default::default());
         editor.set_ready(false);
         editor.set_active(true);
-        self.clear_result(ui);
+        self.show_result(ui);
         self.player_interval(ui, 25);
     }
 
@@ -512,7 +519,7 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
         .borrow_mut()
         .render_edit(&ui, clipp_protocol::EditOutput::Clipboard));
     on!(on_copy_original, |app, ui| app.borrow().copy_original(&ui));
-    on!(on_cancel, |app, ui| app.borrow().cancel_render(&ui));
+    on!(on_cancel, |app, _ui| app.borrow_mut().cancel_render());
     on!(on_open_saved, |app, ui| app.borrow_mut().open_saved(&ui));
     on!(on_copy_last, |app, ui| app.borrow_mut().copy_last(&ui));
 }

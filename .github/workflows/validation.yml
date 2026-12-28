@@ -31,14 +31,15 @@ permissions:
 concurrency:
   group: validation-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+env:
+  CLIPP_UPDATE_PUBLIC_KEY: ${{ vars.CLIPP_UPDATE_PUBLIC_KEY }}
 
 jobs:
   windows:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: windows-2025
     timeout-minutes: 90
-    env:
-      CLIPP_UPDATE_PUBLIC_KEY: ${{ vars.CLIPP_UPDATE_PUBLIC_KEY }}
+    env: &cargo-env
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
     defaults:
@@ -110,12 +111,10 @@ jobs:
     if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      CLIPP_UPDATE_PUBLIC_KEY: ${{ vars.CLIPP_UPDATE_PUBLIC_KEY }}
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
+    env: *cargo-env
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Install Linux build dependencies
@@ -130,14 +129,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      CLIPP_UPDATE_PUBLIC_KEY: ${{ vars.CLIPP_UPDATE_PUBLIC_KEY }}
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_BUILD_JOBS: ${{ github.event_name == 'pull_request' && '4' || '2' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
+      - *checkout
       - name: Check Linux package keys and notices
         run: bash scripts/tests/package-linux.sh
       - name: Install Linux build and isolated desktop test dependencies
@@ -184,12 +180,8 @@ jobs:
     if: github.repository == 'ohne-b/clipp-rs' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    env:
-      CLIPP_UPDATE_PUBLIC_KEY: ${{ vars.CLIPP_UPDATE_PUBLIC_KEY }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
+      - *checkout
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: windows-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}

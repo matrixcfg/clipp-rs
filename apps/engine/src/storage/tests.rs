@@ -114,6 +114,140 @@ fn game_filter_counts_before_paging_and_preserves_older_libraries() {
 }
 
 #[test]
+fn unmarked_sessions_require_known_empty_bookmarks() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+    let session = |id: &str, game: &str| {
+        lib.db
+            .execute(
+                "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready,game)
+                 VALUES(?1,?1,?1||'.mp4','session',10,1,1,1,?2)",
+                [id, game],
+            )
+            .unwrap();
+        dir.path().join(format!("media/{id}.bookmarks.json"))
+    };
+    session("Session-1", "Arena"); // Legacy recording without a sidecar.
+    // The same empty JSON at the byte limit and one byte over it.
+    let mut empty = br#"{"timestamps_ms":[]}"#.to_vec();
+    empty.resize(MAX_RETURNED_BOOKMARKS * 21 + 1024, b' ');
+    fs::write(session("Session-2", "Arena"), &empty).unwrap();
+    empty.push(b' ');
+    fs::write(session("Session-6", "Arena"), empty).unwrap();
+    fs::write(session("Session-3", "Other"), r#"{"timestamps_ms":[11]}"#).unwrap();
+    let mut times = vec![11];
+    times.extend([10; MAX_RETURNED_BOOKMARKS + 1]);
+    fs::write(
+        session("Session-4", "Arena"),
+        serde_json::json!({"timestamps_ms": times}).to_string(),
+    )
+    .unwrap();
+    fs::write(session("Session-5", "Arena"), r#"{"timestamps_ms":["#).unwrap();
+    fs::create_dir(session("Session-7", "Arena")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("missing.json", session("Session-8", "Arena")).unwrap();
+    #[cfg(windows)]
+    let _lock = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = session("Session-8", "Arena");
+        fs::write(&path, r#"{"timestamps_ms":[5]}"#).unwrap();
+        fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap()
+    };
+
+    let catalog = Library::open_catalog(dir.path().into()).unwrap();
+    let browse = |kind, games: &[String], offset, limit| {
+        catalog
+            .browse(false, offset, limit, "", (kind, games), (true, false))
+            .unwrap()
+    };
+    let all = browse("session", &[], 0, 10);
+    assert_eq!(all.total, 8);
+    assert_eq!(all.clips.len(), 8);
+    for clip in all.clips {
+        let marks = catalog.detail(&clip.id).unwrap().bookmarks_ms;
+        if clip.id == "Session-4" {
+            assert_eq!(marks, vec![10; MAX_RETURNED_BOOKMARKS]);
+        } else {
+            assert!(marks.is_empty(), "{}", clip.id);
+        }
+    }
+
+    assert_unmarked_sessions(&catalog, &["Session-1", "Session-2", "Session-3"]);
+    let page = browse("unmarked_sessions", &["Arena".into()], 1, 1);
+    assert_eq!(page.total, 2);
+    assert_eq!(page.clips.len(), 1);
+    assert_eq!(page.clips[0].id, "Session-2");
+}
+
+#[test]
+fn unmarked_sessions_exclude_an_unavailable_media_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = bookmark_catalog(dir.path());
+    let media = dir.path().join("media");
+    let offline = dir.path().join("offline");
+    let sidecar = media.join("Session-a.bookmarks.json");
+    fs::write(&sidecar, r#"{"timestamps_ms":[5]}"#).unwrap();
+    assert_eq!(catalog.detail("Session-a").unwrap().bookmarks_ms, [5]);
+
+    fs::rename(&media, &offline).unwrap();
+    assert!(catalog.detail("Session-a").unwrap().bookmarks_ms.is_empty());
+    assert_unmarked_sessions(&catalog, &[]);
+
+    fs::rename(&offline, &media).unwrap();
+    assert_eq!(catalog.detail("Session-a").unwrap().bookmarks_ms, [5]);
+    assert_unmarked_sessions(&catalog, &[]);
+    fs::remove_file(sidecar).unwrap();
+    assert_unmarked_sessions(&catalog, &["Session-a"]);
+}
+
+#[test]
+fn unmarked_sessions_require_a_bookmark_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = bookmark_catalog(dir.path());
+    let sidecar = dir.path().join("media/Session-a.bookmarks.json");
+    fs::write(&sidecar, "[[5]]").unwrap();
+    assert_eq!(catalog.detail("Session-a").unwrap().bookmarks_ms, [5]);
+    assert_unmarked_sessions(&catalog, &[]);
+    fs::write(&sidecar, r#"  {"timestamps_ms":[]}"#).unwrap();
+    assert_unmarked_sessions(&catalog, &["Session-a"]);
+
+    fs::write(&sidecar, "[[]]").unwrap();
+    assert!(catalog.detail("Session-a").unwrap().bookmarks_ms.is_empty());
+    assert_unmarked_sessions(&catalog, &[]);
+}
+
+fn bookmark_catalog(root: &Path) -> Library {
+    let lib = Library::open(root.into(), PathBuf::new(), PathBuf::new()).unwrap();
+    lib.db
+        .execute(
+            "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready)
+             VALUES('Session-a','Test','Session-a.mp4','session',10,1,1,1)",
+            [],
+        )
+        .unwrap();
+    Library::open_catalog(root.into()).unwrap()
+}
+
+#[track_caller]
+fn assert_unmarked_sessions(catalog: &Library, expected: &[&str]) {
+    let page = catalog
+        .browse(false, 0, 10, "", ("unmarked_sessions", &[]), (true, false))
+        .unwrap();
+    assert_eq!(page.total, expected.len() as u64);
+    assert_eq!(
+        page.clips
+            .iter()
+            .map(|clip| clip.id.as_str())
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test]
 fn games_page_counts_visible_videos_and_uses_the_latest_thumbnail() {
     let dir = tempfile::tempdir().unwrap();
     let mut lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();

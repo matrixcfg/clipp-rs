@@ -16,7 +16,7 @@ use windows::Win32::{
         },
         WindowsAndMessaging::{
             IDNO, IDOK, IDYES, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING, MB_OKCANCEL,
-            MB_YESNO, MB_YESNOCANCEL, MessageBoxW,
+            MB_YESNO, MB_YESNOCANCEL, MESSAGEBOX_RESULT, MessageBoxW,
         },
     },
 };
@@ -79,6 +79,13 @@ fn shell_path(item: &IShellItem) -> Result<PathBuf> {
     }
 }
 
+fn message_box_result(button: MESSAGEBOX_RESULT) -> windows::core::Result<MESSAGEBOX_RESULT> {
+    if button.0 == 0 {
+        return Err(windows::core::Error::from_thread());
+    }
+    Ok(button)
+}
+
 pub fn export_destination(
     ui: &Dashboard,
     export_name: &OsStr,
@@ -131,14 +138,14 @@ pub fn export_destination(
             "A file with that name already exists.\n\nSave a copy as \"{}\"?\n\nChoose No to enter a different name.",
             filename.to_string_lossy()
         )));
-        match unsafe {
+        match message_box_result(unsafe {
             MessageBoxW(
                 Some(owner),
                 PCWSTR(prompt.as_ptr()),
                 title,
                 MB_YESNOCANCEL | MB_ICONINFORMATION,
             )
-        } {
+        })? {
             IDYES => return Ok(Some(copy)),
             IDNO => {
                 folder = Some(unsafe { item.GetParent()? });
@@ -182,7 +189,7 @@ pub fn confirm_delete(ui: &Dashboard, title: &str, screenshot: bool) -> Result<b
             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
         )
     };
-    Ok(selected == IDYES)
+    Ok(message_box_result(selected)? == IDYES)
 }
 
 pub fn confirm_trash(ui: &Dashboard, all: bool, count: usize) -> Result<bool> {
@@ -226,12 +233,27 @@ fn confirm(ui: &Dashboard, title: PCWSTR, text: PCWSTR) -> Result<bool> {
             MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
         )
     };
-    Ok(selected == IDOK)
+    Ok(message_box_result(selected)? == IDOK)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_box_distinguishes_failure_from_button_clicks() {
+        use windows::Win32::{
+            Foundation::{ERROR_ACCESS_DENIED, SetLastError},
+            UI::WindowsAndMessaging::IDCANCEL,
+        };
+
+        unsafe { SetLastError(ERROR_ACCESS_DENIED) };
+        let error = message_box_result(MESSAGEBOX_RESULT(0)).unwrap_err();
+        assert_eq!(error.code(), ERROR_ACCESS_DENIED.to_hresult());
+        for button in [IDYES, IDNO, IDOK, IDCANCEL] {
+            assert_eq!(message_box_result(button).unwrap(), button);
+        }
+    }
 
     #[test]
     fn suggests_the_first_available_copy_without_writing_anything() -> Result<()> {

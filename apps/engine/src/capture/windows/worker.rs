@@ -638,7 +638,7 @@ mod tests {
     fn audio_starts_at_video_origin_and_keeps_the_final_partial_block() {
         let (tx, rx) = mpsc::sync_channel(3);
         let mut data = vec![1; 12];
-        data.extend(vec![2; 4096]);
+        data.extend(std::iter::repeat_n(2, 4096));
         data.extend([3; 4]);
         forward_audio(&data[..], 3, 1, tx).unwrap();
         assert_eq!(rx.recv().unwrap(), [2; 4096]);

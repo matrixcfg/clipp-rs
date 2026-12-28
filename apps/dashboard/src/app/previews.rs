@@ -37,6 +37,9 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
         };
         let store = ui.global::<Store>();
         let mut state = owner.borrow_mut();
+        if state.closing {
+            return;
+        }
         if !entered {
             if store.get_preview_id() == id && !id.is_empty() {
                 let weak = ui.as_weak();

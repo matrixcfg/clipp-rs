@@ -541,13 +541,8 @@ fn trash_actions() -> anyhow::Result<()> {
     let snapshot = |name: &str| -> anyhow::Result<()> {
         if let Some(dir) = std::env::var_os("CLIPP_TEST_TRASH_PNG") {
             let frame = ui.window().take_snapshot()?;
-            image::save_buffer(
-                std::path::PathBuf::from(dir).join(format!("{name}.png")),
-                frame.as_bytes(),
-                frame.width(),
-                frame.height(),
-                image::ColorType::Rgba8,
-            )?;
+            let path = std::path::PathBuf::from(dir).join(format!("{name}.png"));
+            crate::save_snapshot(path, &frame)?;
         }
         Ok(())
     };

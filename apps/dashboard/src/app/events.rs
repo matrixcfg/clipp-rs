@@ -479,6 +479,9 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
     });
     on!(on_reopen, |app, ui, id| {
         let mut app = app.borrow_mut();
+        if app.closing {
+            return;
+        }
         if ui.get_connected() {
             if !id.is_empty() {
                 app.open(&ui, id.as_str());
@@ -648,12 +651,110 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
     ui.window().on_close_requested(move || {
         if let (Some(app), Some(ui)) = (close.upgrade(), weak.upgrade()) {
             let mut app = app.borrow_mut();
+            // Queued IPC callbacks can still run after Slint hides the window.
+            app.closing = true;
+            app.cancel_navigation();
             app.stop_preview(&ui);
             app.stop_player(&ui);
             app.submit_preset(&ui, false, false);
         }
         slint::CloseRequestResponse::HideWindow
     });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn caption_close_stops_playback_and_queues_the_last_preset_edit() -> anyhow::Result<()> {
+    use std::sync::mpsc;
+
+    let ui = crate::test_dashboard()?;
+    let (tx, jobs) = mpsc::sync_channel(4);
+    let _app = super::bind_dashboard(&ui, None, tx, mpsc::channel().1);
+    let dir = tempfile::tempdir()?;
+    let _frame = crate::platform::frame::InstanceWindow::attach(&ui, dir.path().join("test.sock"))?;
+    ui.set_integrated_frame(true);
+    ui.show()?;
+
+    let store = ui.global::<crate::Store>();
+    store.invoke_edit_preset("/games/arena".into(), "Arena".into());
+    store.set_preset_name("Final edit".into());
+    ui.set_player_open(true);
+    ui.set_playing(true);
+    store.set_preview_id("preview".into());
+    store.set_preview_muted(false);
+    ui.invoke_window_close();
+
+    assert!(!ui.window().is_visible());
+    assert!(!ui.get_player_open() && !ui.get_playing());
+    assert!(store.get_preview_id().is_empty() && store.get_preview_muted());
+    for expected in ["Arena", "Final edit"] {
+        let Job::Preset(Command::SaveGamePreset { preset }) = jobs.try_recv()? else {
+            anyhow::bail!("Expected a preset save")
+        };
+        assert_eq!(preset.name, expected);
+    }
+    assert!(jobs.try_recv().is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn caption_close_discards_queued_details_and_rejects_late_opens() -> anyhow::Result<()> {
+    use std::sync::mpsc;
+
+    let ui = crate::test_dashboard()?;
+    let (tx, jobs) = mpsc::sync_channel(4);
+    let (updates, rx) = mpsc::channel();
+    let app = super::bind_dashboard(&ui, None, tx, rx);
+    let dir = tempfile::tempdir()?;
+    let _frame = crate::platform::frame::InstanceWindow::attach(&ui, dir.path().join("test.sock"))?;
+    ui.set_integrated_frame(true);
+    ui.show()?;
+    ui.set_connected(true);
+    ui.invoke_open_clip("queued".into(), false);
+    let Job::Detail { id, token } = jobs.try_recv()? else {
+        anyhow::bail!("Expected a clip request")
+    };
+    let clip: clipp_protocol::Clip = serde_json::from_value(serde_json::json!({
+        "id": id, "title": "Queued", "kind": "clip", "path": dir.path().join("queued.mp4"),
+        "duration_ms": 1000, "bytes": 1, "created_ms": 0
+    }))?;
+    app.borrow_mut().page.clips.push(clip.clone());
+    updates
+        .send(Update::Detail {
+            token,
+            result: Ok(clip),
+        })
+        .unwrap();
+    updates
+        .send(Update::Message("Save complete".into()))
+        .unwrap();
+
+    ui.set_connected(false);
+    ui.set_connecting(true);
+    ui.invoke_reopen("pending".into());
+    assert!(app.borrow().pending_clip.is_some());
+    ui.invoke_window_close();
+    ui.invoke_dispatch();
+    assert_eq!(ui.get_message(), "Save complete");
+    assert!(!ui.get_player_open());
+    assert!(app.borrow().pending_clip.is_none());
+
+    ui.invoke_reopen("late".into());
+    assert!(app.borrow().pending_clip.is_none());
+    ui.set_library_ready(true);
+    ui.invoke_open_clip("queued".into(), false);
+    ui.global::<crate::Store>()
+        .invoke_hover_clip("queued".into(), true);
+    assert!(ui.global::<crate::Store>().get_preview_id().is_empty());
+    ui.set_connected(true);
+    ui.invoke_open_clip("queued".into(), true);
+    assert!(jobs.try_recv().is_err());
+    assert!(!ui.get_player_open());
+    let state = app.borrow();
+    assert!(state.requested_clip.is_none() && state.selected.is_none());
+    assert!(state.media.is_none() && state.player.is_none());
+    Ok(())
 }
 
 impl App {
