@@ -97,7 +97,6 @@ try {
     if ($QaNamespace) { $options.QaNamespace = $QaNamespace }
     $code = & (Join-Path $PSScriptRoot 'build-desktop-msi.ps1') @options
     if ($code -notmatch '^\{[a-fA-F0-9-]{36}\}$' -or !(Test-Path -LiteralPath $msi)) { throw 'Invalid Windows Installer payload.' }
-    $defines.MSI_PRODUCT_CODE = $code
     $defines.MSI_HASH = (Get-FileHash -LiteralPath $msi).Hash.ToLowerInvariant()
     Write-SetupConfig $defines $config
     & $compiler /V2 "/DCONFIG=$config" $script | Out-Host
