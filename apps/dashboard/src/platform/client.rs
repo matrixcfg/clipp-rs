@@ -333,8 +333,9 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                 revision = None;
                 if let Some(current) = &status_before {
                     refresh_page(&mut browse, &mut revision, current, &send);
-                    continue;
                 }
+                // Offline navigation only changes the view for the next successful status.
+                continue;
             }
             Some(Job::Detail { id, token }) => send(Update::Detail {
                 token,

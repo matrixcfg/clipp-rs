@@ -653,7 +653,6 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
             let mut app = app.borrow_mut();
             // Queued IPC callbacks can still run after Slint hides the window.
             app.closing = true;
-            app.browse_retry.stop();
             app.cancel_navigation();
             app.stop_preview(&ui);
             app.stop_player(&ui);
@@ -760,7 +759,6 @@ fn caption_close_discards_queued_details_and_rejects_late_opens() -> anyhow::Res
 
 impl App {
     fn dispatch(&mut self, ui: &Dashboard) {
-        let retry_browse = self.browse_retry.running();
         while let Ok(update) = self.updates.try_recv() {
             match update {
                 Update::Render(result) => self.render_accepted(ui, result),
@@ -769,7 +767,6 @@ impl App {
                     ui.set_status_title("Connecting to recorder".into());
                 }
                 Update::Offline(error) => {
-                    self.browse_retry.stop();
                     ui.set_connecting(false);
                     ui.set_connected(false);
                     ui.global::<crate::Store>().set_detected_game("".into());
@@ -823,10 +820,6 @@ impl App {
                 Update::Sources(sources) => self.update_sources(ui, sources),
                 Update::Message(text) => message(ui, text),
             }
-        }
-        // Only retry a request that was pending before this batch and still is.
-        if retry_browse && self.browse_retry.running() {
-            self.sync_browse(ui);
         }
         self.tick_player(ui);
     }
