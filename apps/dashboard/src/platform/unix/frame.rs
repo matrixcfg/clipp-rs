@@ -2,7 +2,7 @@ pub(crate) use super::instance::{
     InstanceMarker, acquire_instance, instance_marker, wait_for_exit,
 };
 use super::{instance, shortcuts};
-use crate::{Dashboard, Store};
+use crate::{Dashboard, Store, app::message};
 use anyhow::Result;
 use slint::{
     ComponentHandle, Timer,
@@ -65,14 +65,13 @@ fn link_failure_handler(
     let request = Arc::new(());
     let current = Arc::downgrade(&request);
     latest.set(request);
-    let previous = ui.get_message().to_string();
+    let revision = ui.get_message_revision();
     move |ui| {
-        let message = ui.get_message();
         if current.upgrade().is_some()
             && ui.window().is_visible()
-            && (message.is_empty() || message.as_str() == previous)
+            && (ui.get_message().is_empty() || ui.get_message_revision() == revision)
         {
-            ui.set_message(LINK_ERROR.into());
+            message(&ui, LINK_ERROR);
         }
     }
 }
@@ -92,7 +91,7 @@ fn open(ui: &Dashboard, latest: &Cell<Arc<()>>, url: &str) {
     })
     .is_err()
     {
-        ui.set_message(LINK_ERROR.into());
+        message(ui, LINK_ERROR);
     }
 }
 
@@ -246,7 +245,7 @@ fn late_link_failures_respect_newer_actions_and_window_close() -> Result<()> {
     assert_eq!(ui.get_message(), LINK_ERROR);
 
     let before_notice = link_failure_handler(&ui, &latest);
-    ui.set_message("Save failed".into());
+    message(&ui, "Save failed");
     before_notice(ui.clone_strong());
     assert_eq!(ui.get_message(), "Save failed");
 
@@ -254,5 +253,23 @@ fn late_link_failures_respect_newer_actions_and_window_close() -> Result<()> {
     ui.hide()?;
     before_close(ui.clone_strong());
     assert_eq!(ui.get_message(), "Save failed");
+    Ok(())
+}
+
+#[test]
+fn link_failure_preserves_a_reposted_recorder_error() -> Result<()> {
+    let ui = crate::test_dashboard()?;
+    ui.show()?;
+    let latest = Cell::default();
+    message(&ui, "Recorder offline");
+    let delayed = link_failure_handler(&ui, &latest);
+    message(&ui, "");
+    message(&ui, "Recorder offline");
+    delayed(ui.clone_strong());
+    assert_eq!(ui.get_message(), "Recorder offline");
+
+    let unchanged = link_failure_handler(&ui, &latest);
+    unchanged(ui.clone_strong());
+    assert_eq!(ui.get_message(), LINK_ERROR);
     Ok(())
 }
