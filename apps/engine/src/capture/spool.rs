@@ -30,6 +30,15 @@ pub(super) fn valid_id(s: &str) -> bool {
 }
 const INIT: &str = "init.mp4";
 
+// Only absence permits recovery to proceed without a run or decoder
+// configuration. A dangling link is a conflict too.
+fn optional_metadata(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        result => result.map(Some),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Segments {
     Transport,
@@ -45,12 +54,15 @@ impl Segments {
         }
     }
 
-    fn on_disk(dir: &Path) -> Self {
-        if dir.join(INIT).is_file() {
-            Self::Fragmented
-        } else {
-            Self::Transport
-        }
+    fn on_disk(dir: &Path) -> Result<Self> {
+        let Some(init) = optional_metadata(&dir.join(INIT))? else {
+            return Ok(Self::Transport);
+        };
+        ensure!(
+            init.is_file() && init.len() > 0,
+            "Invalid recording decoder configuration"
+        );
+        Ok(Self::Fragmented)
     }
 
     fn extension(self) -> &'static str {
@@ -63,15 +75,25 @@ impl Segments {
     pub fn part(self, index: u32) -> String {
         format!("p{index:09}{}", self.extension())
     }
+
+    pub fn advance(self, dir: &Path, closed: &mut u32) -> Result<()> {
+        while let Some(meta) = optional_metadata(&dir.join(self.part(*closed)))? {
+            ensure!(
+                meta.is_file() && meta.len() > 0,
+                "Invalid or empty recording segment"
+            );
+            *closed += 1;
+        }
+        Ok(())
+    }
 }
 pub(super) fn managed_job(name: &str) -> bool {
     name.strip_prefix("Clip-")
         .or_else(|| name.strip_prefix("Session-"))
         .is_some_and(valid_id)
 }
-pub(super) fn range_on_disk(dir: &Path) -> Result<Option<(u32, u32)>> {
-    let segments = Segments::on_disk(dir);
-    let mut bounds: Option<(u32, u32)> = None;
+pub(super) fn segment_end(dir: &Path, segments: Segments) -> Result<u32> {
+    let mut end = 0;
     for entry in fs::read_dir(dir)? {
         let name = entry?.file_name();
         let Some(n) = name
@@ -82,9 +104,9 @@ pub(super) fn range_on_disk(dir: &Path) -> Result<Option<(u32, u32)>> {
         else {
             continue;
         };
-        bounds = Some(bounds.map_or((n, n + 1), |(a, b)| (a.min(n), b.max(n + 1))));
+        end = end.max(n + 1);
     }
-    Ok(bounds)
+    Ok(end)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -136,16 +158,34 @@ fn read_intent(dir: &Path) -> Result<Intent> {
     );
     Ok(intent)
 }
+fn segment_size(path: &Path) -> Result<u64> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_file() && meta.len() > 0,
+        "Invalid or empty recording segment"
+    );
+    Ok(meta.len())
+}
+
 fn pin_file(run: &Path, job: &Path, name: &str) -> Result<()> {
     let dest = job.join(name);
-    if !dest.is_file() {
-        let src = run.join(name);
-        if fs::hard_link(&src, &dest).is_err() {
-            // exFAT has no hard links. Publish the copy only when every packet is on disk.
-            let tmp = job.join("link.tmp");
-            fs::copy(src, &tmp)?;
-            fs::rename(tmp, dest)?;
+    if let Some(meta) = optional_metadata(&dest)? {
+        ensure!(meta.is_file(), "Invalid recording pin");
+        if meta.len() > 0 {
+            return Ok(());
         }
+    }
+    let src = run.join(name);
+    let bytes = segment_size(&src)?;
+    if fs::hard_link(&src, &dest).is_err() {
+        // Repair an empty pin or copy on filesystems without hard links.
+        // Keep the old entry in place until the copy is complete.
+        let tmp = job.join("link.tmp");
+        ensure!(
+            fs::copy(src, &tmp)? == bytes,
+            "Incomplete recording segment"
+        );
+        fs::rename(tmp, dest)?;
     }
     Ok(())
 }
@@ -185,6 +225,29 @@ impl Job {
             next,
             failed: false,
         })
+    }
+    pub fn recover(&mut self, run: &Path) -> Result<()> {
+        // Resolve both locations before persisting a possibly shorter end.
+        // Either copy of init.mp4 identifies fragments in both directories.
+        let mut segments = Segments::on_disk(&self.dir)?;
+        let run_meta = optional_metadata(run)?;
+        if let Some(meta) = &run_meta {
+            ensure!(meta.is_dir(), "Invalid recording run directory");
+            if Segments::on_disk(run)? == Segments::Fragmented {
+                segments = Segments::Fragmented;
+            }
+        }
+        let mut closed = segment_end(&self.dir, segments)?;
+        if run_meta.is_some() {
+            closed = closed.max(segment_end(run, segments)?);
+        }
+        let end = self.intent.end.unwrap_or(closed as f64).min(closed as f64);
+        ensure!(end > self.intent.start as f64, "No completed GOP survived");
+        self.pin(run, closed)?;
+        if self.intent.end != Some(end) {
+            self.finish_at(end)?;
+        }
+        Ok(())
     }
     pub fn finish_at(&mut self, time: f64) -> Result<()> {
         let end = self.intent.end.replace(time);
@@ -228,10 +291,10 @@ impl Job {
         }
         // Pin decoder configuration before any fragment, including on a
         // nonzero replay cut. Recovery can then operate without the live run.
-        if run.join(INIT).is_file() {
+        if Segments::on_disk(run)? == Segments::Fragmented {
             pin_file(run, &self.dir, INIT)?;
         }
-        let segments = Segments::on_disk(&self.dir);
+        let segments = Segments::on_disk(&self.dir)?;
         while self.next < limit {
             pin_file(run, &self.dir, &segments.part(self.next))?;
             self.next += 1;
@@ -283,7 +346,7 @@ fn export_with_capacity(
         return Ok((final_path, kind.into()));
     }
     // Both segment formats retain one clock across cuts.
-    let segments = Segments::on_disk(job);
+    let segments = Segments::on_disk(job)?;
     let fragmented = segments == Segments::Fragmented;
     let version = if fragmented { 7 } else { 3 };
     let mut list = BufWriter::new(fs::File::create(job.join("inputs.m3u8"))?);
@@ -295,11 +358,11 @@ fn export_with_capacity(
     let mut bytes = 0u64;
     if fragmented {
         writeln!(list, "#EXT-X-MAP:URI=\"{INIT}\"")?;
-        bytes = fs::metadata(job.join(INIT))?.len();
+        bytes = segment_size(&job.join(INIT))?;
     }
     for i in spec.start..count {
         let name = segments.part(i);
-        bytes += fs::metadata(job.join(&name))?.len();
+        bytes += segment_size(&job.join(&name))?;
         writeln!(list, "#EXTINF:1.0,\n{name}")?;
     }
     writeln!(list, "#EXT-X-ENDLIST")?;
@@ -434,7 +497,7 @@ mod tests {
         fs::write(run.join(INIT), b"decoder configuration")?;
         fs::write(run.join(Segments::Fragmented.part(8)), b"fragment")?;
         fs::write(run.join("p000000009.m4s.tmp"), b"in progress")?;
-        assert_eq!(range_on_disk(&run)?, Some((8, 9)));
+        assert_eq!(segment_end(&run, Segments::Fragmented)?, 9);
         let mut job = Job::create(parent.path(), "Clip", id(), 8, Some(8.5), None)?;
         job.pin(&run, 9)?;
         fs::remove_dir_all(&run)?;

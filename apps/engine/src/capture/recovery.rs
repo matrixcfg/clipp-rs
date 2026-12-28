@@ -2,7 +2,7 @@ use super::{
     Capture, CaptureEvent, MAX_JOBS,
     spool::{self, Job},
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use std::fs;
 
 impl Capture {
@@ -37,21 +37,7 @@ impl Capture {
                 }
             };
             let run = self.spool.join("runs").join(&job.intent.run);
-            let recovery = (|| -> Result<()> {
-                let linked = spool::range_on_disk(&job.dir)?.map_or(0, |(_, n)| n);
-                let in_run = if run.is_dir() {
-                    spool::range_on_disk(&run)?.map_or(0, |(_, n)| n)
-                } else {
-                    0
-                };
-                let closed = linked.max(in_run);
-                let end = job.intent.end.unwrap_or(closed as f64).min(closed as f64);
-                ensure!(end > job.intent.start as f64, "No completed GOP survived");
-                job.finish_at(end)?;
-                job.pin(&run, closed)?;
-                Ok(())
-            })();
-            if let Err(e) = recovery {
+            if let Err(e) = job.recover(&run) {
                 protect.insert(job.intent.run.clone());
                 job.failed = true;
                 self.events
@@ -73,6 +59,75 @@ impl Capture {
                 fs::remove_dir_all(entry.path())?;
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spool::Segments;
+
+    #[test]
+    fn recovery_keeps_the_requested_end_until_every_pin_succeeds() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let restart = || Capture::new(root.path().into(), root.path().into());
+        let spool = restart()?.spool;
+        let id = spool::id();
+        let run = spool.join("runs").join(&id);
+        let mut job = Job::create(&spool.join("jobs"), "Session", id, 0, Some(6.25), None)?;
+        fs::create_dir(&run)?;
+        for n in 0..4 {
+            fs::write(run.join(Segments::Transport.part(n)), b"pinned")?;
+        }
+        job.pin(&run, 4)?;
+        let gap = run.join(Segments::Transport.part(4));
+        fs::write(run.join(Segments::Transport.part(5)), b"later")?;
+        for empty in [false, true] {
+            if empty {
+                fs::write(&gap, b"")?;
+            }
+            let capture = restart()?;
+            assert!(capture.jobs[0].failed && run.is_dir());
+            assert!(capture.check_update_exports(false).is_err());
+            assert_eq!(Job::load(job.dir.clone())?.intent.end, Some(6.25));
+        }
+        fs::write(gap, b"repaired")?;
+        fs::write(run.join(Segments::Transport.part(6)), b"last")?;
+        assert!(restart()?.jobs[0].ready());
+        assert_eq!(
+            fs::read(job.dir.join(Segments::Transport.part(6)))?,
+            b"last"
+        );
+        assert!(!run.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_checks_the_run_and_uses_the_pinned_fragment_format() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let restart = || Capture::new(root.path().into(), root.path().into());
+        let spool = restart()?.spool;
+        let id = spool::id();
+        let run = spool.join("runs").join(&id);
+        let job = Job::create(&spool.join("jobs"), "Clip", id, 3, Some(4.5), None)?;
+        fs::write(job.dir.join("init.mp4"), b"decoder")?;
+        fs::write(job.dir.join(Segments::Fragmented.part(3)), b"pinned")?;
+        fs::write(&run, b"not a directory")?;
+        assert!(restart()?.jobs[0].failed);
+        assert_eq!(Job::load(job.dir.clone())?.intent.end, Some(4.5));
+        fs::remove_file(&run)?;
+        fs::create_dir(&run)?;
+        let tail = Segments::Fragmented.part(4);
+        fs::write(run.join(&tail), b"last half")?;
+        fs::create_dir(run.join("init.mp4"))?;
+        assert!(restart()?.jobs[0].failed);
+        assert_eq!(Job::load(job.dir.clone())?.intent.end, Some(4.5));
+        fs::remove_dir(run.join("init.mp4"))?;
+        assert!(restart()?.jobs[0].ready());
+        assert_eq!(Job::load(job.dir.clone())?.intent.end, Some(4.5));
+        assert_eq!(fs::read(job.dir.join(tail))?, b"last half");
+        assert!(!run.exists());
         Ok(())
     }
 }
