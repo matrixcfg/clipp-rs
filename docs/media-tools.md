@@ -117,6 +117,9 @@ retry. If a pinned segment differs from the original, recovery keeps both.
 
 An interruption before the final rename can leave a complete `.partial`
 file. Recovery verifies it against the saved digest before publication.
+An empty regular file can remain if the recorder stopped just after
+reserving the name. Recovery moves that entry aside, checks it is still
+empty and remuxes into a newly reserved file.
 If the recorder stopped before saving the digest, or the job predates
 checkpoints, recovery remuxes a separate reference MP4. It compares
 streams, packets and video seek points, keeping the existing file and
@@ -127,3 +130,7 @@ Recovery keeps the journal if an existing bookmark file conflicts with
 an unconfirmed save or if the library cannot read all the saved marks.
 It preserves valid edits made after publication. The library waits for
 the capture job to finish before indexing a newly discovered recording.
+Once publication is verified, the worker moves the whole job out of the
+active queue before removing its pins. If cleanup stops partway through,
+the library can still index the recording and startup can finish cleanup
+using a separate receipt.

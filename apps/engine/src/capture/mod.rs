@@ -488,10 +488,14 @@ impl Capture {
                 }
             }
         }
-        self.start_export(spool::export);
+        self.start_export(spool::export, |dir| fs::remove_dir_all(dir));
     }
 
-    fn start_export(&mut self, export: fn(&Path, &Path, &Path) -> Result<(PathBuf, String)>) {
+    fn start_export(
+        &mut self,
+        export: fn(&Path, &Path, &Path) -> Result<(PathBuf, String)>,
+        cleanup: fn(&Path) -> std::io::Result<()>,
+    ) {
         if self.exporter.is_none()
             && let Some(j) = self.jobs.iter().find(|j| j.ready())
         {
@@ -500,7 +504,10 @@ impl Capture {
                 dir.clone(),
                 thread::spawn(move || {
                     let (path, kind) = export(&dir, &tools, &media)?;
-                    Ok((path, kind, fs::remove_dir_all(dir)))
+                    // A failed rename leaves the active job intact for retry.
+                    // Only the retired copy may be recursively removed.
+                    let retired = spool::retire(&dir)?;
+                    Ok((path, kind, spool::cleanup_retired(&retired, cleanup)))
                 }),
             ));
         }
@@ -548,8 +555,8 @@ impl Capture {
             if !drained && self.exporter.as_ref().is_some_and(|(dir, _)| *dir == path) {
                 continue;
             }
-            if entry.file_type()?.is_dir()
-                && spool::managed_job(&entry.file_name().to_string_lossy())
+            if spool::managed_job(&entry.file_name().to_string_lossy())
+                && entry.file_type()?.is_dir()
             {
                 ensure!(
                     !drained && self.jobs.iter().any(|job| job.dir == path),
@@ -652,11 +659,14 @@ mod tests {
             .media
             .join(dir.file_name().unwrap())
             .with_extension("mp4");
-        capture.start_export(|dir, _, media| {
-            let path = media.join(dir.file_name().unwrap()).with_extension("mp4");
-            fs::write(&path, b"published")?;
-            Ok((path, "clip".into()))
-        });
+        capture.start_export(
+            |dir, _, media| {
+                let path = media.join(dir.file_name().unwrap()).with_extension("mp4");
+                fs::write(&path, b"published")?;
+                Ok((path, "clip".into()))
+            },
+            |dir| fs::remove_dir_all(dir),
+        );
         let (_, worker) = capture.exporter.as_ref().unwrap();
         let start = Instant::now();
         while !worker.is_finished() {

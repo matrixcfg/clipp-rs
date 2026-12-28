@@ -112,6 +112,92 @@ pub(super) fn managed_job(name: &str) -> bool {
         .or_else(|| name.strip_prefix("Session-"))
         .is_some_and(valid_id)
 }
+
+// Neither an empty reservation nor an entire job may replace another entry.
+#[cfg(windows)]
+use crate::storage::publish_new as move_new;
+
+#[cfg(target_os = "linux")]
+fn move_new(source: &Path, target: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, source, CWD, target, RenameFlags::NOREPLACE).map_err(Into::into)
+}
+
+pub(super) const RETIRED: &str = ".retired-";
+
+// Keep the receipt outside the tree being removed. Even if cleanup has
+// already removed intent.json, the original job name is free for indexing.
+pub(super) fn retire(job: &Path) -> Result<PathBuf> {
+    let name = job
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| managed_job(n))
+        .context("Invalid recording job")?;
+    ensure!(
+        fs::symlink_metadata(job)?.is_dir(),
+        "Invalid recording directory"
+    );
+    let root = job.with_file_name(format!("{RETIRED}{}", id()));
+    fs::create_dir(&root)?;
+    let receipt = root.join("published");
+    let mut file = fs::File::create_new(&receipt)?;
+    let result = file
+        .write_all(name.as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) = result.and_then(|_| move_new(job, &root.join(name))) {
+        // A failed move never authorizes deleting a competing directory.
+        let _ = fs::remove_file(receipt);
+        let _ = fs::remove_dir(root);
+        return Err(error.into());
+    }
+    Ok(root)
+}
+
+pub(super) fn cleanup_retired(
+    root: &Path,
+    remove: fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind::InvalidData};
+    let receipt = root.join("published");
+    if !fs::symlink_metadata(root)?.is_dir() {
+        return Err(Error::new(
+            InvalidData,
+            "Unknown recording cleanup directory",
+        ));
+    }
+    let Some(meta) = optional_metadata(&receipt)? else {
+        // A matching directory name alone is not proof of ownership.
+        return Ok(());
+    };
+    if !meta.is_file() || meta.len() > 64 + "Session-".len() as u64 {
+        return Err(Error::new(InvalidData, "Invalid recording cleanup receipt"));
+    }
+    let name = fs::read_to_string(&receipt)?;
+    if !managed_job(&name) {
+        return Err(Error::new(InvalidData, "Invalid recording cleanup receipt"));
+    }
+    let pins = root.join(name);
+    if let Some(meta) = optional_metadata(&pins)? {
+        if !meta.is_dir() {
+            return Err(Error::new(
+                InvalidData,
+                "Invalid retired recording directory",
+            ));
+        }
+        // Cleanup may already have removed the intent. If it survived,
+        // leave unreadable journals and links alone.
+        if let Some(intent) = optional_metadata(&pins.join("intent.json"))?
+            && (!intent.is_file() || read_intent(&pins).is_err())
+        {
+            return Err(Error::new(InvalidData, "Invalid retired recording intent"));
+        }
+        remove(&pins)?;
+    }
+    fs::remove_file(receipt)?;
+    fs::remove_dir(root)
+}
+
 fn segment_end(dir: &Path, segments: Segments) -> Result<u32> {
     scan_segments(dir, segments, |_, _| Ok(()))
 }
@@ -727,6 +813,133 @@ mod tests {
     }
 
     #[test]
+    fn retirement_never_replaces_an_entry_or_sweeps_unrecognized_jobs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let jobs = root.path().join("spool/jobs");
+        fs::create_dir_all(&jobs)?;
+        let active = jobs.join("Session-a-b-c");
+        let unrelated = jobs.join(".retired-a-b-c");
+        let invalid = unrelated.join("Clip-d-e-f");
+        fs::create_dir_all(&invalid)?;
+        fs::create_dir(&active)?;
+        fs::write(active.join("intent.json"), b"{")?;
+        fs::write(invalid.join("intent.json"), b"{")?;
+        let partial = root.path().join("empty");
+        let other = root.path().join("taken");
+        fs::File::create_new(&partial)?;
+        fs::write(&other, b"preserve")?;
+        assert!(move_new(&partial, &other).is_err());
+        assert!(partial.exists());
+        assert_eq!(fs::read(other)?, b"preserve");
+        let empty = jobs.join("empty");
+        fs::create_dir(&empty)?;
+        assert!(move_new(&active, &empty).is_err());
+        for marker in [None, Some("../Session-a-b-c"), Some("Clip-d-e-f")] {
+            if let Some(contents) = marker {
+                fs::write(unrelated.join("published"), contents)?;
+            }
+            let mut capture = crate::capture::Capture::new(root.path().into(), root.path().into())?;
+            capture.stop()?;
+            assert!(capture.check_update_exports(true).is_err());
+            assert_eq!(fs::read(active.join("intent.json"))?, b"{");
+            assert_eq!(fs::read(invalid.join("intent.json"))?, b"{");
+            assert!(empty.is_dir());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
+    fn restart_reclaims_an_empty_reservation_without_writing_through_links() -> Result<()> {
+        let tools = fixture_tools()?;
+        let root = tempfile::tempdir()?;
+        let media = root.path().join("media");
+        let jobs = root.path().join("spool/jobs");
+        fs::create_dir_all(&jobs)?;
+        fs::create_dir(&media)?;
+        let job = encoded_session(&jobs, &tools, "libx264", 0, 2.75)?;
+        let partial = partial_path(&job.dir, &media);
+        let path = media
+            .join(job.dir.file_name().unwrap())
+            .with_extension("mp4");
+        let empty = root.path().join("empty");
+        fs::File::create_new(&empty)?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&empty, &partial)?;
+            assert!(export(&job.dir, &tools, &media).is_err());
+            assert!(partial.is_symlink());
+            assert!(!path.exists());
+            fs::remove_file(&partial)?;
+        }
+        // A crash immediately after create_new leaves no bytes to verify.
+        fs::hard_link(&empty, &partial)?;
+        let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
+        capture.stop()?;
+        capture.check_update_exports(true)?;
+        assert_eq!(fs::metadata(empty)?.len(), 0);
+        assert!(!job.dir.exists() && !partial.exists());
+        let video = probe_recording(&tools, &path, Segments::Transport, 2.75)?;
+        assert!((video.seconds - 2.75).abs() < 0.1);
+        assert_eq!(
+            fs::read(path.with_extension("bookmarks.json"))?,
+            br#"{"timestamps_ms":[1000]}"#
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
+    fn verified_recording_is_visible_when_pin_cleanup_is_interrupted() -> Result<()> {
+        let tools = fixture_tools()?;
+        for remove_intent in [true, false] {
+            let root = tempfile::tempdir()?;
+            let jobs = root.path().join("spool/jobs");
+            fs::create_dir_all(&jobs)?;
+            let job = encoded_session(&jobs, &tools, "libx264", 0, 2.75)?;
+            let id = job.dir.file_name().unwrap().to_str().unwrap();
+            let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
+            capture.start_export(
+                export,
+                if remove_intent {
+                    |dir| {
+                        fs::remove_file(dir.join("intent.json"))?;
+                        Err(std::io::Error::other("cleanup interrupted"))
+                    }
+                } else {
+                    |_| Err(std::io::Error::other("cleanup interrupted"))
+                },
+            );
+            capture.stop()?;
+            assert!(matches!(capture.poll().as_slice(),
+                [crate::capture::CaptureEvent::Completed { .. }, crate::capture::CaptureEvent::Error(message)]
+                if message.contains("cleanup interrupted")));
+            capture.check_update_exports(true)?;
+            let retired = fs::read_dir(&jobs)?.next().unwrap()?.path().join(id);
+            assert_eq!(retired.join("intent.json").exists(), !remove_intent);
+            assert!(retired.join("p000000002.ts").is_file());
+            drop(capture);
+            // The library scan can run first, before capture retries cleanup.
+            let library = crate::storage::Library::open(
+                root.path().to_owned(),
+                tools.join(clipp_protocol::media::executable("ffmpeg")),
+                tools.join(clipp_protocol::media::executable("ffprobe")),
+            )
+            .unwrap();
+            library.recover().unwrap();
+            assert_eq!(library.detail(id).unwrap().bookmarks_ms, [1000]);
+            assert!(!job.dir.exists());
+            let mut restart = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
+            restart.stop()?;
+            restart.check_update_exports(true)?;
+            assert!(restart.poll().is_empty());
+            assert_eq!(fs::read_dir(&jobs)?.count(), 0);
+            assert!(library.detail(id).unwrap().path.is_file());
+        }
+        Ok(())
+    }
+
+    #[test]
     #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
     fn interrupted_publication_preserves_the_uncheckpointed_partial_and_marks() -> Result<()> {
         let tools = fixture_tools()?;
@@ -928,7 +1141,8 @@ mod tests {
         let competing = fs::read(&replacement)?;
         fs::write(&path, &competing)?;
         fs::write(&sidecar, br#"{"timestamps_ms":[33]}"#)?;
-        fs::remove_dir_all(&other.dir)?;
+        // The verified job was retired but its pins still need cleanup.
+        let retired = retire(&other.dir)?;
         let newest = replacement.file_stem().unwrap().to_str().unwrap();
         let id = path.file_stem().unwrap().to_str().unwrap();
         // The library scan can run before capture recovery. Simulate a full
@@ -949,6 +1163,9 @@ mod tests {
             Ok(capture)
         };
         assert!(recover()?.check_update_exports(true).is_err());
+        assert!(!retired.exists());
+        assert!(library.detail(newest).unwrap().path.is_file());
+        assert_eq!(fs::read(&path)?, competing);
         assert_eq!(read_intent(&job.dir)?.timestamps_ms, [1000]);
         fs::write(&path, original)?;
         fs::write(&sidecar, marks)?;

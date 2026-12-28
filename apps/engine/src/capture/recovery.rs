@@ -17,6 +17,19 @@ impl Capture {
             }
             let name = entry.file_name();
             let name = name.to_string_lossy();
+            if name
+                .strip_prefix(spool::RETIRED)
+                .is_some_and(spool::valid_id)
+            {
+                if let Err(e) =
+                    spool::cleanup_retired(&entry.path(), |pins| fs::remove_dir_all(pins))
+                {
+                    self.events.push(CaptureEvent::Error(format!(
+                        "Cleaning completed export: {e}"
+                    )));
+                }
+                continue;
+            }
             if !spool::managed_job(&name) {
                 continue;
             }

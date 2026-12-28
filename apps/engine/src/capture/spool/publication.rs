@@ -1,8 +1,8 @@
 mod seek;
 
 use super::{
-    Intent, Recording, Segments, optional_metadata, partial_path, persist, probe_recording,
-    same_contents,
+    Intent, Recording, Segments, id, move_new, optional_metadata, partial_path, persist,
+    probe_recording, same_contents,
 };
 use anyhow::{Context, Result, ensure};
 use clipp_protocol::media::{executable, file_input, media_command, run_media};
@@ -83,6 +83,26 @@ fn verify_legacy(
     Ok(last_timestamp(video.seconds))
 }
 
+// Never pass an existing file to FFmpeg for writing. Move a zero-byte
+// reservation aside first, then check the moved entry in case it changed.
+fn existing_partial(path: &Path) -> Result<bool> {
+    let Some(meta) = optional_metadata(path)? else {
+        return Ok(false);
+    };
+    ensure!(meta.is_file(), "Invalid recording partial");
+    if meta.len() != 0 {
+        return Ok(true);
+    }
+    let empty = path.with_extension(format!("empty-{}", id()));
+    move_new(path, &empty)?;
+    if !fs::symlink_metadata(&empty).is_ok_and(|m| m.is_file() && m.len() == 0) {
+        move_new(&empty, path)?;
+        anyhow::bail!("Recording partial changed during recovery");
+    }
+    fs::remove_file(empty)?;
+    Ok(false)
+}
+
 pub(super) fn finish(
     job: &Path,
     tools: &Path,
@@ -98,7 +118,7 @@ pub(super) fn finish(
         let partial = partial_path(job, media);
         // A crash can leave the only complete MP4 here even before the
         // checkpoint. Only arm cleanup for a file created by this attempt.
-        let temp = if optional_metadata(&partial)?.is_some() {
+        let temp = if existing_partial(&partial)? {
             let mut temp = TempPath::try_from_path(partial)?;
             temp.disable_cleanup(true);
             temp
