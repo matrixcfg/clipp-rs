@@ -49,6 +49,7 @@ fn recording(root: &Path, time: f64) -> Result<Capture> {
         games: Timeline::default(),
         id,
         dir,
+        started: Instant::now() - Duration::from_secs_f64(time),
         encoder,
         segments,
         first: 0,
@@ -69,11 +70,15 @@ fn failed_final_lookup_keeps_the_stop_for_restart() -> Result<()> {
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
         assert_eq!(line, "q\n");
-        if Path::new("publish").exists() {
-            if Path::new(TAIL).is_dir() {
-                fs::remove_dir(TAIL)?;
+        for n in 4..7 {
+            let part = Segments::Transport.part(n);
+            let pending = format!("{part}.tmp");
+            if Path::new(&pending).exists() {
+                if Path::new(&part).is_dir() {
+                    fs::remove_dir(&part)?;
+                }
+                fs::rename(pending, part)?;
             }
-            fs::rename("publish", TAIL)?;
         }
         return Ok(());
     }
@@ -88,7 +93,7 @@ fn failed_final_lookup_keeps_the_stop_for_restart() -> Result<()> {
             run.encoder.progress.lock().unwrap().time = 6.75;
         }
         let dir = run.dir.clone();
-        fs::write(dir.join("publish"), b"last half")?;
+        fs::write(dir.join(format!("{TAIL}.tmp")), b"last half")?;
         // Force a real metadata error in the controller. The writer still
         // has its working directory and can publish during drain.
         run.dir.push("\0");
@@ -121,7 +126,7 @@ fn a_failed_initial_scan_cannot_cap_a_session_or_replay() -> Result<()> {
         let mut capture = recording(root.path(), 7.5)?;
         let run = capture.run.as_ref().unwrap();
         fs::create_dir(run.dir.join(TAIL))?;
-        fs::write(run.dir.join("publish"), b"late")?;
+        fs::write(run.dir.join(format!("{TAIL}.tmp")), b"late")?;
         for n in 5..8 {
             fs::write(run.dir.join(run.segments.part(n)), b"more")?;
         }
@@ -142,6 +147,57 @@ fn a_failed_initial_scan_cannot_cap_a_session_or_replay() -> Result<()> {
         assert_eq!(fs::read(job.dir.join(TAIL))?, b"late");
         assert_eq!(fs::read(job.dir.join("p000000007.ts"))?, b"more");
     }
+    Ok(())
+}
+
+#[test]
+fn delayed_publication_preserves_session_and_replay_cutoffs() -> Result<()> {
+    for explicit in [false, true] {
+        let root = tempfile::tempdir()?;
+        let mut capture = recording(root.path(), 6.25)?;
+        capture.bookmark()?;
+        capture.save(3)?;
+        if explicit {
+            capture.stop_session()?;
+        }
+        let run = capture.run.as_ref().unwrap();
+        // Either Replay continues past both requests or the writer publishes
+        // the missing segments only when it receives Stop.
+        if explicit {
+            run.encoder.progress.lock().unwrap().time = 8.25;
+        }
+        let (limit, suffix) = if explicit { (9, "") } else { (7, ".tmp") };
+        for n in 4..limit {
+            let part = run.segments.part(n);
+            fs::write(run.dir.join(format!("{part}{suffix}")), b"later")?;
+        }
+        capture.finish_run()?;
+        assert_eq!(capture.jobs[0].intent.timestamps_ms, [6250]);
+        assert_eq!(capture.jobs[1].intent.start, 3);
+        for job in &capture.jobs {
+            assert!(job.ready());
+            assert_eq!(Job::load(job.dir.clone())?.intent.end, Some(6.25));
+            assert_eq!(fs::read(job.dir.join("p000000006.ts"))?, b"later");
+            assert!(!job.dir.join("p000000007.ts").exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn impossible_output_time_cannot_queue_a_distant_replay() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut capture = recording(root.path(), 6.25)?;
+    let run = capture.run.as_ref().unwrap();
+    run.encoder
+        .progress
+        .lock()
+        .unwrap()
+        .record(format!("out_time_us={}", i64::MAX));
+    capture.save(3)?;
+    assert_eq!(capture.jobs[1].intent.end, Some(5.99));
+    capture.finish_run()?;
+    assert!(capture.jobs.iter().all(Job::ready));
     Ok(())
 }
 

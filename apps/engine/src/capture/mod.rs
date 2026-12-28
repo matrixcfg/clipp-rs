@@ -42,6 +42,7 @@ struct Run {
     games: Timeline,
     id: String,
     dir: PathBuf,
+    started: Instant,
     encoder: Encoder,
     segments: Segments,
     first: u32,
@@ -68,29 +69,21 @@ impl Run {
         self.last_frame_at.elapsed() >= Duration::from_secs(2)
     }
     fn position(&self) -> f64 {
-        self.encoder.position().clamp(
-            self.closed.saturating_sub(1) as f64,
-            self.closed as f64 + Self::MAX_PROGRESS_LEAD,
-        )
+        // Audio interleaving can hold back several complete video segments.
+        // Use the segment ceiling only for impossible progress (for example
+        // a wall-clock jump in FFmpeg's input timestamps).
+        let mut time = self.encoder.position();
+        if time > self.started.elapsed().as_secs_f64() + Self::MAX_PROGRESS_LEAD {
+            time = time.min(self.closed as f64 + Self::MAX_PROGRESS_LEAD);
+        }
+        time.max(self.closed.saturating_sub(1) as f64)
     }
 
     fn requested_end(&mut self) -> f64 {
-        let scan = self.scan();
-        let time = self
-            .encoder
-            .position()
-            .max(self.closed.saturating_sub(1) as f64);
-        // Never cap a save against a failed lookup. Pinning will retry the
-        // missing range on the next tick or after the encoder drains.
-        if scan.is_err() || time <= self.closed as f64 + Self::MAX_PROGRESS_LEAD {
-            return time;
-        }
-        // A missing entry can also hide later segments. Confirm the progress
-        // ceiling without advancing the contiguous prefix used for pruning.
-        match spool::segment_end(&self.dir, self.segments) {
-            Ok(last) => time.min(last.max(self.closed) as f64 + Self::MAX_PROGRESS_LEAD),
-            Err(_) => time,
-        }
+        // The confirmed prefix still supplies a lower bound if a lookup
+        // fails. The next tick or final scan must retry before cleanup.
+        let _ = self.scan();
+        self.position()
     }
 }
 type Export = thread::JoinHandle<Result<(PathBuf, String, std::io::Result<()>)>>;
@@ -229,6 +222,7 @@ impl Capture {
             let initial_game = initial_exe
                 .clone()
                 .filter(|exe| self.detector.game(Some(exe.as_path())).is_some());
+            let started = Instant::now();
             match Encoder::spawn(&dir, settings, &input, name, initial_game) {
                 Ok(encoder) => {
                     let mut games = Timeline::default();
@@ -238,6 +232,7 @@ impl Capture {
                         games,
                         id,
                         dir,
+                        started,
                         encoder,
                         segments: Segments::for_codec(format.codec()),
                         first: 0,
