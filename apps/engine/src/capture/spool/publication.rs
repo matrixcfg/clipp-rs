@@ -1,3 +1,5 @@
+mod seek;
+
 use super::{
     Intent, Recording, Segments, optional_metadata, partial_path, persist, probe_recording,
     same_contents,
@@ -61,9 +63,9 @@ fn verify_legacy(
         return Ok(last_timestamp(expected.seconds));
     }
     let video = probe_recording(tools, path, Segments::on_disk(job)?, expected.seconds)?;
-    let last = expected
+    let frames = expected
         .frames
-        .and_then(|n| n.checked_sub(1))
+        .filter(|&n| n > 0)
         .context("Missing video frames")?;
     // FFmpeg 6 can subtract the edit-list offset from the last video
     // packet on a second stream copy. Bound it to one AAC packet plus
@@ -74,7 +76,8 @@ fn verify_legacy(
         video.frames == expected.frames
             && (video.start.context("Missing video start")? - start).abs() <= 0.002
             && (expected.seconds - video.seconds).abs() <= offset + 0.002
-            && packets(tools, &reference, last)? == packets(tools, path, last)?,
+            && seek::sync_samples(&reference, frames)? == seek::sync_samples(path, frames)?
+            && packets(tools, &reference, frames - 1)? == packets(tools, path, frames - 1)?,
         "Recording does not match saved segments"
     );
     Ok(last_timestamp(video.seconds))

@@ -867,6 +867,59 @@ mod tests {
 
     #[test]
     #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
+    fn legacy_retry_preserves_pins_and_marks_when_only_the_seek_index_is_damaged() -> Result<()> {
+        let tools = fixture_tools()?;
+        let root = tempfile::tempdir()?;
+        let media = root.path().join("media");
+        let jobs = root.path().join("spool/jobs");
+        fs::create_dir_all(&jobs)?;
+        fs::create_dir(&media)?;
+        let mut job = encoded_session(&jobs, &tools, "libx264", 0, 5.)?;
+        job.bookmark(4.5)?;
+        let (path, _) = export(&job.dir, &tools, &media)?;
+        persist(&job.dir, &job.intent)?;
+        let sidecar = path.with_extension("bookmarks.json");
+        fs::remove_file(&sidecar)?;
+
+        // Change only the container index, leaving all 150 samples intact.
+        let original = fs::read(&path)?;
+        let index = original
+            .windows(4)
+            .position(|b| b == b"stss")
+            .context("Missing fixture stss")?;
+        let entries = index + 12;
+        let mut missing = original.clone();
+        missing[index..index + 4].copy_from_slice(b"free");
+        let mut shifted = original.clone();
+        let mut zero_based = original.clone();
+        for (i, sample) in [1u32, 31, 61, 91, 121].into_iter().enumerate() {
+            let pos = entries + 4 * i;
+            assert_eq!(original[pos..pos + 4], sample.to_be_bytes());
+            zero_based[pos..pos + 4].copy_from_slice(&(sample - 1).to_be_bytes());
+        }
+        shifted[entries + 16..entries + 20].copy_from_slice(&122u32.to_be_bytes());
+        let recover = || -> Result<_> {
+            let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
+            capture.stop()?;
+            Ok(capture)
+        };
+        for damaged in [missing, shifted, zero_based] {
+            fs::write(&path, &damaged)?;
+            assert!(recover()?.check_update_exports(true).is_err());
+            assert_eq!(fs::read(&path)?, damaged);
+            assert!(!sidecar.exists());
+            assert!(job.dir.join("p000000004.ts").is_file());
+            assert_eq!(read_intent(&job.dir)?.timestamps_ms, [1000, 4500]);
+        }
+        fs::write(&path, &original)?;
+        recover()?.check_update_exports(true)?;
+        assert!(!job.dir.exists());
+        assert_eq!(fs::read(sidecar)?, br#"{"timestamps_ms":[1000,4500]}"#);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
     fn legacy_retry_checks_packets_and_restores_missing_marks() -> Result<()> {
         let tools = fixture_tools()?;
         let root = tempfile::tempdir()?;

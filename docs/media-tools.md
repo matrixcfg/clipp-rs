@@ -120,4 +120,4 @@ file. Recovery verifies it against the saved digest before publication.
 Verified recordings can recover missing bookmarks without remuxing. A
 conflict before bookmark publication is confirmed keeps the journal for
 retry. Older jobs without a digest need temporary space for a reference
-MP4 so recovery can compare their streams and packets.
+MP4 so recovery can compare their streams, packets and video seek points.
