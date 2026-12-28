@@ -105,13 +105,19 @@ During warm-up only available footage can be saved.
 pruning, falling back to copy and rename. One worker remuxes continuous
 timestamps to MP4 with stream copy, checks the codec and verifies duration
 with ffprobe. It saves the finished file's size and SHA-256 digest in the
-intent before publishing the MP4, then publishes session bookmarks. Neither
-step replaces an existing file.
+intent before publishing the MP4, then publishes and confirms the session
+bookmarks. Neither step replaces an existing file.
 
-**Restart.** Windows job objects stop child encoders on exit. Recover requested
-exports and sessions through the last complete segment. The unfinished GOP
-can be lost. Unsaved replay history expires. Failed exports keep their intent
-and segments for retry on the next launch. If a pinned segment differs from
-the original, recovery keeps both copies. A verified MP4 can recover missing
-bookmarks without remuxing. Older jobs without a digest need temporary space
-for a reference MP4 so recovery can compare their streams and packets.
+**Restart.** Windows job objects stop child encoders on exit. On Linux,
+recovery waits up to four seconds for a previous encoder to drain. It
+rechecks the last complete segment before committing the recovered range,
+respecting any requested stop time. The unfinished GOP can be lost. Unsaved
+replay history expires. Failed exports keep their intent and segments for
+retry. If a pinned segment differs from the original, recovery keeps both.
+
+An interruption before the final rename can leave a complete `.partial`
+file. Recovery verifies it against the saved digest before publication.
+Verified recordings can recover missing bookmarks without remuxing. A
+conflict before bookmark publication is confirmed keeps the journal for
+retry. Older jobs without a digest need temporary space for a reference
+MP4 so recovery can compare their streams and packets.

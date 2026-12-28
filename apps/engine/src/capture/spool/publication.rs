@@ -1,4 +1,7 @@
-use super::{Intent, Segments, optional_metadata, persist, probe_recording, same_contents};
+use super::{
+    Intent, Recording, Segments, optional_metadata, partial_path, persist, probe_recording,
+    same_contents,
+};
 use anyhow::{Context, Result, ensure};
 use clipp_protocol::media::{executable, file_input, media_command, run_media};
 use same_file::Handle;
@@ -12,6 +15,16 @@ pub(super) struct Output {
     pub(super) bytes: u64,
     sha256: [u8; 32],
     last_ms: u64,
+}
+
+impl Output {
+    fn verify(&self, file: &fs::File) -> Result<()> {
+        ensure!(
+            file.metadata()?.len() == self.bytes && digest(file)? == self.sha256,
+            "Recording does not match the saved export"
+        );
+        Ok(())
+    }
 }
 
 fn digest(mut input: impl io::Read) -> io::Result<[u8; 32]> {
@@ -36,14 +49,46 @@ fn open_final(path: &Path) -> Result<Handle> {
     Ok(Handle::from_file(options.open(path)?)?)
 }
 
+// Old jobs have no checkpoint. Prove identity from the pinned range.
+fn verify_legacy(
+    job: &Path,
+    tools: &Path,
+    path: &Path,
+    meta: &fs::Metadata,
+    (reference, expected): (TempPath, Recording),
+) -> Result<u64> {
+    if same_contents(path, meta, &reference)? {
+        return Ok(last_timestamp(expected.seconds));
+    }
+    let video = probe_recording(tools, path, Segments::on_disk(job)?, expected.seconds)?;
+    let last = expected
+        .frames
+        .and_then(|n| n.checked_sub(1))
+        .context("Missing video frames")?;
+    // FFmpeg 6 can subtract the edit-list offset from the last video
+    // packet on a second stream copy. Bound it to one AAC packet plus
+    // millisecond rounding and keep every payload and PTS/DTS check.
+    let start = expected.start.context("Missing reference video start")?;
+    let offset = start.clamp(0., 0.024);
+    ensure!(
+        video.frames == expected.frames
+            && (video.start.context("Missing video start")? - start).abs() <= 0.002
+            && (expected.seconds - video.seconds).abs() <= offset + 0.002
+            && packets(tools, &reference, last)? == packets(tools, path, last)?,
+        "Recording does not match saved segments"
+    );
+    Ok(last_timestamp(video.seconds))
+}
+
 pub(super) fn finish(
     job: &Path,
     tools: &Path,
     path: &Path,
     intent: &mut Intent,
     session: bool,
-    remux: impl FnOnce(&Intent) -> Result<(TempPath, f64)>,
+    remux: impl FnOnce(&Intent) -> Result<(TempPath, Recording)>,
 ) -> Result<()> {
+    let media = path.parent().context("Missing media directory")?;
     let (staged, file, meta, last_ms) = if let Some(meta) = optional_metadata(path)? {
         ensure!(
             meta.is_file() && meta.len() > 0,
@@ -51,55 +96,63 @@ pub(super) fn finish(
         );
         let file = open_final(path)?;
         let last_ms = if let Some(output) = &intent.output {
-            ensure!(
-                meta.len() == output.bytes && digest(file.as_file())? == output.sha256,
-                "Recording does not match the saved export"
-            );
+            output.verify(file.as_file())?;
             output.last_ms
         } else {
-            // Old jobs have no checkpoint. Prove identity from the pinned range.
-            let (reference, duration) = remux(intent)?;
-            if same_contents(path, &meta, &reference)? {
-                last_timestamp(duration)
-            } else {
-                let seconds = probe_recording(tools, path, Segments::on_disk(job)?, duration)?;
-                ensure!(
-                    (duration - seconds).abs() <= 0.002
-                        && packets(tools, &reference)? == packets(tools, path)?,
-                    "Recording does not match saved segments"
-                );
-                last_timestamp(seconds)
-            }
+            verify_legacy(job, tools, path, &meta, remux(intent)?)?
         };
         (None, file, meta, last_ms)
     } else {
-        let (temp, duration) = remux(intent)?;
+        let partial = partial_path(job, media);
+        let (mut temp, last_ms) = if let Some(output) = &intent.output {
+            // A crash between checkpoint and rename can leave the only
+            // complete recording here. Never truncate it or replace its proof.
+            let temp = if let Some(meta) = optional_metadata(&partial)? {
+                ensure!(meta.is_file(), "Invalid recording partial");
+                let mut temp = TempPath::try_from_path(partial)?;
+                temp.disable_cleanup(true);
+                temp
+            } else {
+                remux(intent)?.0
+            };
+            (temp, output.last_ms)
+        } else {
+            let (temp, recording) = remux(intent)?;
+            (temp, last_timestamp(recording.seconds))
+        };
         let file = Handle::from_file(fs::File::open(&temp)?)?;
         let meta = file.as_file().metadata()?;
         ensure!(meta.len() > 0, "Empty recording");
-        let last_ms = last_timestamp(duration);
-        // Commit the identity of this exact mux before it can become visible.
-        // A restart after the rename needs neither remux space nor the same tools.
-        intent.output = Some(Output {
-            bytes: meta.len(),
-            sha256: digest(file.as_file())?,
-            last_ms,
-        });
-        persist(job, intent)?;
+        if let Some(output) = &intent.output {
+            output.verify(file.as_file())?;
+        } else {
+            intent.output = Some(Output {
+                bytes: meta.len(),
+                sha256: digest(file.as_file())?,
+                last_ms,
+            });
+            intent.bookmarks_published = false;
+            persist(job, intent)?;
+        }
+        temp.disable_cleanup(true);
         (Some(temp), file, meta, last_ms)
     };
 
     let sidecar = path.with_extension("bookmarks.json");
     let marks = if session {
-        prepare_bookmarks(&sidecar, &intent.timestamps_ms, last_ms, staged.is_some())?
+        let confirmed = staged.is_none() && intent.bookmarks_published;
+        Bookmarks::prepare(&sidecar, &intent.timestamps_ms, last_ms, confirmed)?
     } else {
         None
     };
+    if marks.is_some() && intent.bookmarks_published {
+        // A replacement may win the no-replace race on a missing sidecar.
+        intent.bookmarks_published = false;
+        persist(job, intent)?;
+    }
     if let Some(temp) = staged {
         temp.persist_noclobber(path)?;
     }
-    // A competing file must never receive this session's timestamps. If
-    // interrupted here, the intent still contains all marks for the retry.
     let verify = || -> Result<Handle> {
         let current = open_final(path)?;
         let now = current.as_file().metadata()?;
@@ -111,8 +164,9 @@ pub(super) fn finish(
     };
     let _published = verify()?;
     if let Some(marks) = marks {
-        marks.persist_noclobber(sidecar)?;
-        verify()?;
+        marks.publish(&sidecar, || verify().map(drop))?;
+        intent.bookmarks_published = true;
+        persist(job, intent)?;
     }
     Ok(())
 }
@@ -121,41 +175,79 @@ fn last_timestamp(duration: f64) -> u64 {
     ((duration * 1000.) as u64).saturating_sub(1)
 }
 
-fn prepare_bookmarks(
-    path: &Path,
-    timestamps: &[u64],
-    last_ms: u64,
-    new_video: bool,
-) -> Result<Option<NamedTempFile>> {
-    let existing = optional_metadata(path)?;
-    if let Some(meta) = &existing {
-        ensure!(meta.is_file(), "Invalid recording bookmarks");
-        if !new_video {
-            // The published session may already have user edits.
-            return Ok(None);
+struct Bookmarks {
+    data: Vec<u8>,
+    temp: Option<NamedTempFile>,
+}
+
+impl Bookmarks {
+    fn prepare(
+        path: &Path,
+        timestamps: &[u64],
+        last_ms: u64,
+        confirmed: bool,
+    ) -> Result<Option<Self>> {
+        let existing = optional_metadata(path)?;
+        if let Some(meta) = &existing {
+            ensure!(
+                meta.is_file() && meta.len() > 0,
+                "Invalid recording bookmarks"
+            );
+            if confirmed {
+                // User edits are authoritative only after confirmed publication.
+                return Ok(None);
+            }
         }
+        let timestamps_ms: Vec<_> = timestamps.iter().map(|&n| n.min(last_ms)).collect();
+        let data = serde_json::to_vec(&serde_json::json!({"timestamps_ms":timestamps_ms}))?;
+        let mut marks = Self { data, temp: None };
+        if existing.is_some() {
+            marks.check(path)?;
+        } else {
+            use std::io::Write;
+            let mut tmp = NamedTempFile::new_in(path.parent().context("Missing media directory")?)?;
+            tmp.write_all(&marks.data)?;
+            tmp.as_file().sync_all()?;
+            marks.temp = Some(tmp);
+        }
+        Ok(Some(marks))
     }
-    let timestamps_ms: Vec<_> = timestamps.iter().map(|&n| n.min(last_ms)).collect();
-    let data = serde_json::to_vec(&serde_json::json!({"timestamps_ms":timestamps_ms}))?;
-    if let Some(meta) = existing {
-        // Older versions published bookmarks first. Reuse only matching orphans.
+
+    fn check(&self, path: &Path) -> Result<()> {
+        let meta = fs::symlink_metadata(path)?;
         ensure!(
-            meta.len() == data.len() as u64 && fs::read(path)? == data,
+            meta.is_file() && meta.len() == self.data.len() as u64 && fs::read(path)? == self.data,
             "Conflicting recording bookmarks"
         );
-        return Ok(None);
+        Ok(())
     }
-    use std::io::Write;
-    let mut tmp = NamedTempFile::new_in(path.parent().context("Missing media directory")?)?;
-    tmp.write_all(&data)?;
-    tmp.as_file().sync_all()?;
-    Ok(Some(tmp))
+
+    fn publish(mut self, path: &Path, verify_video: impl FnOnce() -> Result<()>) -> Result<()> {
+        let ours = self
+            .temp
+            .take()
+            .map(|temp| temp.persist_noclobber(path))
+            .transpose()?;
+        self.check(path)?;
+        if let Err(error) = verify_video() {
+            // Unix allows replacing an open MP4. Retract only an unchanged
+            // file we just installed, never a pre-existing or edited sidecar.
+            if let Some(file) = ours
+                && Handle::from_file(file)? == Handle::from_path(path)?
+                && self.check(path).is_ok()
+            {
+                fs::remove_file(path)?;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
 }
 
 // Older muxers round the initial edit-list offset differently. Keep the
 // relative timeline, stream descriptors, decoder configuration and every
 // packet's payload hash. Stream the potentially large report into one digest.
-fn packets(tools: &Path, path: &Path) -> Result<Vec<u8>> {
+fn packets(tools: &Path, path: &Path, last: u64) -> Result<Vec<u8>> {
     let mut command = media_command(&tools.join(executable("ffmpeg")));
     command.args(["-v", "error", "-nostdin", "-xerror"]);
     file_input(&mut command, path, "mov")
@@ -164,7 +256,11 @@ fn packets(tools: &Path, path: &Path) -> Result<Vec<u8>> {
             "0",
             "-c",
             "copy",
-            "-bsf",
+            "-bsf:v",
+            &format!(
+                r"setts=pts=PTS-STARTPTS:dts=DTS-STARTDTS:duration=if(eq(N\,{last})\,1\,DURATION)"
+            ),
+            "-bsf:a",
             "setts=pts=PTS-STARTPTS:dts=DTS-STARTDTS",
         ])
         .args(["-f", "framehash", "-hash", "sha256", "pipe:1"]);
@@ -177,4 +273,35 @@ fn packets(tools: &Path, path: &Path) -> Result<Vec<u8>> {
         |stdout| digest(stdout).map(Vec::from),
     )
     .map_err(anyhow::Error::msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replaced_video_only_retracts_new_unedited_bookmarks() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("session.bookmarks.json");
+        let prepare = || Bookmarks::prepare(&path, &[4500], 4999, false)?.context("missing marks");
+        let replaced = || anyhow::bail!("video replaced");
+        assert!(prepare()?.publish(&path, replaced).is_err());
+        assert!(!path.exists());
+        let old = br#"{"timestamps_ms":[4500]}"#;
+        fs::write(&path, old)?;
+        assert!(prepare()?.publish(&path, replaced).is_err());
+        assert_eq!(fs::read(&path)?, old);
+        fs::remove_file(&path)?;
+        let edited = br#"{"timestamps_ms":[3500]}"#;
+        assert!(
+            prepare()?
+                .publish(&path, || {
+                    fs::write(&path, edited)?;
+                    replaced()
+                })
+                .is_err()
+        );
+        assert_eq!(fs::read(path)?, edited);
+        Ok(())
+    }
 }
