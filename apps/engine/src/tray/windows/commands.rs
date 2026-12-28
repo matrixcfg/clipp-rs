@@ -120,7 +120,7 @@ type BindResult = Result<Option<BindingChange>, String>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BindingChange {
-    id_block: usize,
+    revision: u64,
     previous: Hotkeys,
     saved: Arc<OnceLock<bool>>,
 }
@@ -131,7 +131,7 @@ impl BindingChange {
     }
 
     pub(super) fn hotkey(&self, active: &Hotkeys, slot: usize, event: Event) -> Option<Event> {
-        if active.id_block != self.id_block || active.keys[slot] == self.previous.keys[slot] {
+        if active.revision != self.revision || active.keys[slot] == self.previous.keys[slot] {
             return Some(event);
         }
         match self.saved.get() {
@@ -146,17 +146,12 @@ impl BindingChange {
         active: &mut Hotkeys,
         replace: impl FnOnce(Hotkeys, Hotkeys) -> Result<()>,
     ) -> Result<()> {
-        if active.id_block != self.id_block {
+        if active.revision != self.revision {
             return Ok(());
         }
         // The Windows queue may have drained while settings were being saved.
         self.previous.changes_since_drain = active.changes_since_drain + 1;
-        let result = replace(*active, self.previous);
-        *active = self.previous;
-        if result.is_err() {
-            active.keys = Keys::default();
-        }
-        result
+        active.install(self.previous, replace)
     }
 }
 
@@ -188,12 +183,11 @@ impl Edit {
             return Ok(None);
         };
         let change = BindingChange {
-            id_block: new.id_block,
+            revision: new.revision,
             previous: restored,
             saved: Arc::default(),
         };
-        let result = replace(*active, new);
-        *active = new;
+        let result = active.install(new, &mut replace);
         let error = match result {
             Ok(()) if !self.expired() && self.reply.send(Ok(Some(change.clone()))).is_ok() => {
                 return Ok(Some(change));
@@ -219,15 +213,19 @@ mod tests {
     use super::*;
     use crate::tray::{
         bindings, validate,
-        windows::{hotkey_action, hotkey_event, recorder_event},
+        windows::{hotkey_event, recorder_event, replace_with},
     };
     use std::{cell::Cell, thread, time::Duration};
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F7, VK_F8};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F7, VK_F8, VK_F9};
 
     const TIMEOUT: Duration = Duration::from_secs(3);
 
     fn keys(save: &str) -> Keys {
         validate(save, "", "", "").unwrap()
+    }
+
+    fn dispatch(active: &Hotkeys, id: i32, key: u16) -> Option<Event> {
+        hotkey_event(active, None, id as usize, (key as isize) << 16)
     }
 
     fn bind(
@@ -313,6 +311,116 @@ mod tests {
         expire();
         bind(&commands, &mut active, keys("F9"), |_, _| Ok(())).unwrap();
         assert_eq!(active.keys, keys("F9"));
+    }
+
+    #[test]
+    fn queued_session_stop_survives_an_unrelated_edit_and_rollback() {
+        let commands = Commands::new();
+        let mut active = Hotkeys::new(Keys::default());
+        let old = validate("F7", "F9", "", "").unwrap();
+        let new = validate("F8", "F9", "", "").unwrap();
+        bind(&commands, &mut active, old, |_, _| Ok(()))
+            .unwrap()
+            .unwrap()
+            .commit();
+        // Windows queued the session press before the tray processed the edit.
+        let queued = active.id(1);
+        let retired = active.id(0);
+        let stop = (VK_F9 as isize) << 16;
+        let replace = |old, new| {
+            replace_with(
+                old,
+                new,
+                |id| {
+                    assert_ne!(id, queued, "unregistered the session shortcut");
+                },
+                |id, _| {
+                    assert_ne!(id, queued, "re-registered the session shortcut");
+                    true
+                },
+            )
+        };
+        let change = bind(&commands, &mut active, new, replace).unwrap();
+        let temporary = active.id(0);
+        assert!(matches!(
+            hotkey_event(&active, change.as_ref(), queued as usize, stop),
+            Some(Event::Toggle)
+        ));
+        commands.restore(change, || true).unwrap();
+        let Some(Command::Restore(undo)) = commands.next() else {
+            panic!("lost restoration")
+        };
+        undo.apply(&mut active, replace).unwrap();
+        assert!(matches!(
+            dispatch(&active, queued, VK_F9),
+            Some(Event::Toggle)
+        ));
+        assert!(dispatch(&active, retired, VK_F7).is_none());
+        assert!(dispatch(&active, temporary, VK_F8).is_none());
+    }
+
+    #[test]
+    fn simultaneous_swap_preserves_other_registrations_even_if_recovery_fails() {
+        use std::{cell::RefCell, collections::BTreeMap};
+
+        let old = validate("F7", "F9", "F8", "").unwrap();
+        let swapped = validate("F8", "F9", "F7", "").unwrap();
+        for fail in [false, true] {
+            let mut active = Hotkeys::new(old);
+            let session = active.id(1);
+            let registered = |set: Hotkeys| {
+                set.keys
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, key)| Some((set.id(i), key?)))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            let live = RefCell::new(registered(active));
+            let replace = |old, new: Hotkeys| {
+                replace_with(
+                    old,
+                    new,
+                    |id| {
+                        assert_ne!(id, session);
+                        assert!(live.borrow_mut().remove(&id).is_some());
+                    },
+                    |id, chord| {
+                        let mut live = live.borrow_mut();
+                        assert!(
+                            !live.values().any(|key| *key == chord),
+                            "chord still registered"
+                        );
+                        if fail && id == new.id(2) {
+                            // Fail the second registration on both the attempt and rollback.
+                            return false;
+                        }
+                        assert!(live.insert(id, chord).is_none());
+                        true
+                    },
+                )
+            };
+            let change = bind(&Commands::new(), &mut active, swapped, replace);
+            if fail {
+                assert!(change.unwrap_err().contains("could not be restored"));
+                assert_eq!(active.keys, validate("", "F9", "", "").unwrap());
+            } else {
+                change.unwrap().unwrap().commit();
+                assert_eq!(active.keys, swapped);
+                assert!(matches!(
+                    dispatch(&active, active.id(0), VK_F8),
+                    Some(Event::Save)
+                ));
+                assert!(matches!(
+                    dispatch(&active, active.id(2), VK_F7),
+                    Some(Event::Bookmark)
+                ));
+            }
+            assert_eq!(live.into_inner(), registered(active));
+            assert!(matches!(
+                dispatch(&active, session, VK_F9),
+                Some(Event::Toggle)
+            ));
+        }
     }
 
     #[test]
@@ -426,10 +534,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(
-            hotkey_action(&active, rejected as usize, (VK_F8 as isize) << 16),
-            0
-        );
+        assert!(dispatch(&active, rejected, VK_F8).is_none());
         let error = finish_bind(&commands, &mut active, retry, |_, new| {
             ensure!(new.keys != keys("F8"), "busy");
             Ok(())
@@ -490,7 +595,6 @@ mod tests {
     fn abandoned_session_presses_stay_stale_across_rollback_and_immediate_retry() {
         let previous = validate("", "F9", "", "").unwrap();
         let requested = validate("", "F8", "", "").unwrap();
-        let f8 = (VK_F8 as isize) << 16;
         for restore_fails in [false, true] {
             let commands = Commands::new();
             let result = commands
@@ -511,7 +615,7 @@ mod tests {
             let notice = edit.apply(&mut active, |_, new| {
                 calls.push(new.keys);
                 if let Some(waiting) = receiver.take() {
-                    queued.extend([new.id(1) as usize; 2]);
+                    queued.extend([new.id(1); 2]);
                     assert_eq!(
                         waiting.recv_timeout(Duration::ZERO),
                         Err(mpsc::RecvTimeoutError::Timeout)
@@ -532,14 +636,17 @@ mod tests {
             );
             assert_eq!(notice.is_err(), restore_fails);
             // The pump handles only one Windows message between edits.
-            assert_eq!(hotkey_action(&active, queued.pop_front().unwrap(), f8), 0);
+            assert!(dispatch(&active, queued.pop_front().unwrap(), VK_F8).is_none());
             bind(&commands, &mut active, requested, |_, new| {
-                queued.push_back(new.id(1) as usize);
+                queued.push_back(new.id(1));
                 Ok(())
             })
             .unwrap();
-            assert_eq!(hotkey_action(&active, queued.pop_front().unwrap(), f8), 0);
-            assert_eq!(hotkey_action(&active, queued.pop_front().unwrap(), f8), 3);
+            assert!(dispatch(&active, queued.pop_front().unwrap(), VK_F8).is_none());
+            assert!(matches!(
+                dispatch(&active, queued.pop_front().unwrap(), VK_F8),
+                Some(Event::Toggle)
+            ));
         }
     }
 
@@ -549,8 +656,8 @@ mod tests {
         let mut active = Hotkeys::new(keys("F7"));
         let requested = keys("F8");
         while let Some((new, restored)) = active.edit(requested) {
-            assert!(active.id(5) < new.id(0) && new.id(5) < restored.id(0));
-            assert!(restored.id(5) <= 0xbfff);
+            assert!(active.id(0) < new.id(0) && new.id(0) < restored.id(0));
+            assert!(restored.id(0) <= 0xbfff);
             if restored.edit(requested).is_none() {
                 let undo = bind(&commands, &mut active, requested, |_, _| Ok(()))
                     .unwrap()
@@ -568,8 +675,7 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(error, "Tray is unavailable");
-        let f7 = (VK_F7 as isize) << 16;
-        assert_eq!(hotkey_action(&active, last as usize, f7), 2);
+        assert!(matches!(dispatch(&active, last, VK_F7), Some(Event::Save)));
         active.queue_drained();
         let error = bind(&commands, &mut active, requested, |_, new| {
             ensure!(new.keys != requested, "busy");
@@ -578,8 +684,11 @@ mod tests {
         .unwrap_err();
         assert_eq!(error, "busy");
         assert!(active.id(0) < last);
-        assert_eq!(hotkey_action(&active, last as usize, f7), 0);
-        assert_eq!(hotkey_action(&active, active.id(0) as usize, f7), 2);
+        assert!(dispatch(&active, last, VK_F7).is_none());
+        assert!(matches!(
+            dispatch(&active, active.id(0), VK_F7),
+            Some(Event::Save)
+        ));
     }
 
     #[test]
@@ -599,19 +708,16 @@ mod tests {
             assert_eq!(calls.len(), 2);
             assert_eq!(calls[0].keys, requested);
             assert_eq!(calls[1].keys, keys("F7"));
-            assert_eq!(
-                hotkey_action(&active, calls[0].id(0) as usize, (VK_F8 as isize) << 16),
-                0
-            );
+            assert!(dispatch(&active, calls[0].id(0), VK_F8).is_none());
             if restore_fails {
                 assert_eq!(active.keys, Keys::default());
                 assert_eq!(error, "busy; previous shortcuts could not be restored");
             } else {
                 assert_eq!(active.keys, keys("F7"));
-                assert_eq!(
-                    hotkey_action(&active, calls[1].id(0) as usize, (VK_F7 as isize) << 16),
-                    2
-                );
+                assert!(matches!(
+                    dispatch(&active, calls[1].id(0), VK_F7),
+                    Some(Event::Save)
+                ));
                 assert_eq!(error, "busy");
             }
         }

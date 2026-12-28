@@ -90,33 +90,44 @@ fn native(chord: Chord) -> (u32, u32) {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Hotkeys {
     keys: Keys,
-    id_block: usize,
-    changes_since_drain: usize,
+    generations: [u16; 6],
+    revision: u64,
+    changes_since_drain: u16,
 }
 
 impl Hotkeys {
     fn new(keys: Keys) -> Self {
         Self {
             keys,
-            id_block: 0,
+            generations: [0; 6],
+            revision: 0,
             changes_since_drain: 0,
         }
     }
 
     fn id(&self, slot: usize) -> i32 {
-        (self.id_block * self.keys.len() + slot + 1) as i32
+        (usize::from(self.generations[slot]) * self.keys.len() + slot + 1) as i32
     }
 
     fn edit(&self, keys: Keys) -> Option<(Self, Self)> {
-        // Reserve distinct application IDs for both the attempt and any rollback.
-        // Until the queue empties, even a failed registration can have messages in it.
-        let blocks = 0xbfff / self.keys.len();
+        // Each action has its own sequence of IDs. Reserve two steps for
+        // changed slots so neither the attempt nor its rollback can reuse
+        // an ID while a message for that registration might still be queued.
+        let blocks = (0xbfff / self.keys.len()) as u16;
         if self.changes_since_drain + 2 >= blocks {
             return None;
         }
-        let advance = |n, keys| Self {
-            keys,
-            id_block: (self.id_block + n) % blocks,
+        let advance = |n, next| Self {
+            keys: next,
+            generations: std::array::from_fn(|i| {
+                let generation = self.generations[i];
+                if keys[i] == self.keys[i] {
+                    generation
+                } else {
+                    (generation + n) % blocks
+                }
+            }),
+            revision: self.revision + u64::from(n),
             changes_since_drain: self.changes_since_drain + n,
         };
         Some((advance(1, keys), advance(2, self.keys)))
@@ -125,20 +136,24 @@ impl Hotkeys {
     fn queue_drained(&mut self) {
         self.changes_since_drain = 0;
     }
-}
 
-fn hotkey_action(active: &Hotkeys, id: WPARAM, chord: LPARAM) -> u32 {
-    let slot = id.wrapping_sub(active.id(0) as usize);
-    let Some(Some(binding)) = active.keys.get(slot) else {
-        return 0;
-    };
-    let (mods, key) = native(*binding);
-    // MOD_NOREPEAT controls registration, not the physical chord in WM_HOTKEY.
-    let received = chord as u32 | MOD_NOREPEAT;
-    if received != (key << 16) | mods {
-        return 0;
+    fn install(
+        &mut self,
+        mut next: Self,
+        replace: impl FnOnce(Self, Self) -> Result<()>,
+    ) -> Result<()> {
+        let result = replace(*self, next);
+        if result.is_err() {
+            // Partial registrations were removed. The unchanged ones are still live.
+            for (key, old) in next.keys.iter_mut().zip(self.keys) {
+                if *key != old {
+                    *key = None;
+                }
+            }
+        }
+        *self = next;
+        result
     }
-    [2, 3, 5, 6, 7, 8][slot]
 }
 
 fn recorder_event(action: u32) -> Option<Event> {
@@ -161,26 +176,55 @@ fn hotkey_event(
     id: WPARAM,
     chord: LPARAM,
 ) -> Option<Event> {
-    let event = recorder_event(hotkey_action(active, id, chord))?;
+    let slot = id.checked_sub(1)? % active.keys.len();
+    let (mods, key) = native(active.keys[slot]?);
+    // MOD_NOREPEAT controls registration, not the physical chord in WM_HOTKEY.
+    let received = chord as u32 | MOD_NOREPEAT;
+    if id != active.id(slot) as usize || received != (key << 16) | mods {
+        return None;
+    }
+    let event = recorder_event([2, 3, 5, 6, 7, 8][slot])?;
     match edit {
-        Some(edit) => edit.hotkey(active, id - active.id(0) as usize, event),
+        Some(edit) => edit.hotkey(active, slot, event),
         None => Some(event),
     }
 }
 
 fn replace(hwnd: HWND, old: Hotkeys, new: Hotkeys) -> Result<()> {
-    for i in 0..old.keys.len() {
-        unsafe { UnregisterHotKey(hwnd, old.id(i)) };
-    }
-    for (i, key) in new.keys.into_iter().enumerate() {
-        if let Some((mods, k)) = key.map(native)
-            && unsafe { RegisterHotKey(hwnd, new.id(i), mods, k) } == 0
-        {
-            for j in 0..i {
-                unsafe {
-                    UnregisterHotKey(hwnd, new.id(j));
-                }
+    replace_with(
+        old,
+        new,
+        |id| unsafe {
+            UnregisterHotKey(hwnd, id);
+        },
+        |id, binding| {
+            let (mods, key) = native(binding);
+            unsafe { RegisterHotKey(hwnd, id, mods, key) != 0 }
+        },
+    )
+}
+
+fn replace_with(
+    old: Hotkeys,
+    new: Hotkeys,
+    mut unregister: impl FnMut(i32),
+    mut register: impl FnMut(i32, Chord) -> bool,
+) -> Result<()> {
+    let mut clear_changed = |set: Hotkeys, end: usize| {
+        for i in 0..end {
+            if old.keys[i] != new.keys[i] && set.keys[i].is_some() {
+                unregister(set.id(i));
             }
+        }
+    };
+    // Free all moved chords before registering any of them, including swaps.
+    clear_changed(old, old.keys.len());
+    for (i, key) in new.keys.into_iter().enumerate() {
+        if key != old.keys[i]
+            && let Some(binding) = key
+            && !register(new.id(i), binding)
+        {
+            clear_changed(new, i);
             let action = [
                 "replay",
                 "session",
@@ -442,11 +486,15 @@ fn function_key_maps_to_win32_registration() {
     let mods = MOD_CONTROL | MOD_ALT;
     assert_eq!(native(active.keys[1].unwrap()), (mods | MOD_NOREPEAT, 119));
     let chord = (119 << 16) | mods as LPARAM;
-    assert_eq!(hotkey_action(&active, 2, chord), 3);
-    assert_eq!(hotkey_action(&active, 2, chord | MOD_NOREPEAT as LPARAM), 3);
-    assert_eq!(hotkey_action(&active, 2, chord ^ MOD_ALT as LPARAM), 0);
+    let press = |id, chord| hotkey_event(&active, None, id, chord);
+    assert!(matches!(press(2, chord), Some(Event::Toggle)));
+    assert!(matches!(
+        press(2, chord | MOD_NOREPEAT as LPARAM),
+        Some(Event::Toggle)
+    ));
+    assert!(press(2, chord ^ MOD_ALT as LPARAM).is_none());
     for id in [0, 1, 3, 7, usize::MAX] {
-        assert_eq!(hotkey_action(&active, id, chord), 0);
+        assert!(press(id, chord).is_none());
     }
 }
 
