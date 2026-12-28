@@ -25,6 +25,11 @@ pub(crate) fn replay_policy() -> super::ReplayPolicy {
     }
 }
 
+pub(crate) fn can_resume_auto_game(selection: Option<&Binding>) -> bool {
+    // Wayland uses portal grants and never selects an X11 game.
+    crate::linux::wayland() || target::game_ended(selection, x11::current_ticket)
+}
+
 pub(super) fn sources(
     offers: &WindowOffers,
     _selected: Option<&Binding>,

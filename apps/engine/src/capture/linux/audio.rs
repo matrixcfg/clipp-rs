@@ -116,6 +116,13 @@ mod tests {
             desktop_audio: clipp_protocol::APPLICATION_AUDIO.into(),
             ..Default::default()
         };
-        assert!(prepare(&settings).is_err());
+        let message = prepare(&settings)
+            .err()
+            .expect("application audio rejected")
+            .to_string();
+        assert!(
+            message.starts_with("Application-only audio is unavailable"),
+            "{message}"
+        );
     }
 }

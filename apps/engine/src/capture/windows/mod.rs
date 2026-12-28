@@ -27,6 +27,10 @@ pub(crate) fn replay_policy() -> super::ReplayPolicy {
     }
 }
 
+pub(crate) fn can_resume_auto_game(_selection: Option<&Binding>) -> bool {
+    true
+}
+
 pub(super) fn sources(
     offers: &WindowOffers,
     selected: Option<&Binding>,
