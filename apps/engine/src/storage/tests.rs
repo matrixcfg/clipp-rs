@@ -786,7 +786,28 @@ fn video_import_export_thumbnail_and_recording_recovery() {
     drop(lib);
 
     let lib = open();
+    let spool = root.join("spool");
+    let jobs = spool.join("jobs");
+    for parent in [&spool, &jobs] {
+        fs::write(parent, b"not a directory").unwrap();
+        assert_eq!(
+            lib.ingest_recording(&orphan, "session").unwrap_err(),
+            "Cannot verify the capture jobs directory"
+        );
+        fs::remove_file(parent).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(destination.path(), parent).unwrap();
+            assert!(lib.ingest_recording(&orphan, "session").is_err());
+            fs::remove_file(parent).unwrap();
+        }
+        fs::create_dir(parent).unwrap();
+    }
+    // Missing jobs or spool directories are normal before the first capture.
+    fs::remove_dir(&jobs).unwrap();
     lib.recover().unwrap();
+    assert!(lib.has_clip("Session-abcd-ef-1").unwrap());
+    fs::remove_dir(&spool).unwrap();
     lib.ingest_recording(&orphan, "session").unwrap();
     assert_eq!(lib.list(false, 0, 10).unwrap().len(), 2);
     let session = lib.detail("Session-abcd-ef-1").unwrap();
