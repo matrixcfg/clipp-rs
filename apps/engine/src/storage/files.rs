@@ -130,6 +130,17 @@ pub(super) struct VerifiedMedia {
     pub digest: [u8; 32],
 }
 
+// Compare the link set across the last shared scan without keeping a file
+// descriptor per screenshot. A rename can change it without changing nlink.
+#[derive(PartialEq, Eq)]
+pub(super) struct LinkState {
+    pub count: u64,
+    #[cfg(unix)]
+    stamp: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    stamp: (u32, u32, u32, i64),
+}
+
 impl VerifiedMedia {
     fn options() -> OpenOptions {
         let mut options = File::options();
@@ -247,24 +258,60 @@ impl VerifiedMedia {
         delete_entry(path, None, Some(self))
     }
 
+    pub(super) fn snapshot(path: &Path) -> io::Result<Option<LinkState>> {
+        match Self::options().open(path) {
+            Ok(file) => Self::link_state(&file).map(Some),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn links(&self) -> io::Result<LinkState> {
+        Self::link_state(&self.file)
+    }
+
     #[cfg(unix)]
-    pub(super) fn links(&self) -> io::Result<u64> {
+    fn link_state(file: &File) -> io::Result<LinkState> {
         use std::os::unix::fs::MetadataExt;
-        Ok(self.file.metadata()?.nlink())
+        let meta = file.metadata()?;
+        Ok(LinkState {
+            count: meta.nlink(),
+            stamp: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })
     }
 
     #[cfg(windows)]
-    pub(super) fn links(&self) -> io::Result<u64> {
+    fn link_state(file: &File) -> io::Result<LinkState> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+            BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
+            GetFileInformationByHandleEx,
         };
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: The pinned handle and the output buffer remain valid throughout the call.
-        if unsafe { GetFileInformationByHandle(self.file.as_raw_handle(), &mut info) } == 0 {
+        let mut basic = FILE_BASIC_INFO::default();
+        // SAFETY: The handle stays open and both buffers match their information class.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+            || (info.nNumberOfLinks > 1
+                && unsafe {
+                    GetFileInformationByHandleEx(
+                        file.as_raw_handle(),
+                        FileBasicInfo,
+                        (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                        size_of_val(&basic) as u32,
+                    )
+                } == 0)
+        {
             return Err(io::Error::last_os_error());
         }
-        Ok(u64::from(info.nNumberOfLinks))
+        Ok(LinkState {
+            count: u64::from(info.nNumberOfLinks),
+            stamp: (
+                info.dwVolumeSerialNumber,
+                info.nFileIndexHigh,
+                info.nFileIndexLow,
+                basic.ChangeTime,
+            ),
+        })
     }
 
     pub(super) fn remove_alias(&self, staging: &Path, media: &Path) -> io::Result<()> {

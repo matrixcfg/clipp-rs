@@ -120,15 +120,11 @@ impl Library {
     pub fn recover(&self) -> Result<(), String> {
         self.clean_share_cache();
         let media = self.managed_dir("media")?;
-        let batch = super::PurgeBatch::default();
-        for id in self.item_ids("SELECT id FROM clips WHERE trashed=2", [])? {
-            if let Err(error) = self.purge_with(&id, &batch) {
+        let deleting = self.item_ids("SELECT id FROM clips WHERE trashed=2", [])?;
+        let batch = super::PurgeBatch::new(&deleting);
+        for id in &deleting {
+            if let Err(error) = self.purge_with(id, &batch) {
                 eprintln!("Could not finish permanent deletion for {id}: {error}");
-            }
-        }
-        for result in self.finish_purges(batch) {
-            if let Err(error) = result {
-                eprintln!("Could not finish screenshot deletion: {error}");
             }
         }
         let cache = Stages::default();

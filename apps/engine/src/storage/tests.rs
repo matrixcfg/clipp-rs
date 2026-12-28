@@ -747,6 +747,88 @@ fn unverifiable_deletions_do_not_block_other_budget_evictions() {
     assert!(!lib.has_clip("Clip-b").unwrap());
 }
 
+#[test]
+fn indexed_recording_waits_for_capture_retirement_before_any_purge() {
+    for (id, trashed) in [("Clip-a", 0), ("Session-b", 1), ("Session-c", 2)] {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+        let jobs = dir.path().join("spool/jobs");
+        let job = jobs.join(id);
+        fs::create_dir_all(&job).unwrap();
+        fs::write(job.join("intent.json"), b"unresolved").unwrap();
+        let media = dir.path().join("media").join(format!("{id}.mp4"));
+        let marks = media.with_extension("bookmarks.json");
+        fs::write(&media, b"other").unwrap();
+        fs::write(&marks, b"marks").unwrap();
+        fs::write(lib.thumbnail_path(id), b"jpg").unwrap();
+        lib.db.execute(
+            "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready,trashed,trashed_ms)
+             VALUES(?1,'Old',?1||'.mp4',?2,1,1,5,1,?3,1),
+                   ('Clip-d','Latest','Clip-d.mp4','clip',1,2,1<<30,1,0,NULL)",
+            rusqlite::params![id, if trashed == 0 { "clip" } else { "session" }, trashed]
+        ).unwrap();
+        if trashed == 1 {
+            assert!(lib.expire_trash_at(1, 86_400_002).is_err());
+            assert!(lib.purge(id).is_err());
+        }
+        lib.recover().unwrap();
+        assert!(lib.enforce_budget(1, "Clip-d").is_err());
+        assert_eq!(
+            lib.db
+                .query_row("SELECT trashed FROM clips WHERE id=?1", [id], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            trashed
+        );
+        assert_eq!(fs::read(&media).unwrap(), b"other");
+        assert_eq!(fs::read(&marks).unwrap(), b"marks");
+        assert!(lib.thumbnail_path(id).is_file());
+        fs::rename(&job, jobs.join("retired")).unwrap();
+        assert_eq!(lib.enforce_budget(1, "Clip-d").unwrap(), 1 << 30);
+        assert!(!lib.has_clip(id).unwrap());
+        assert!(!media.exists() && !lib.thumbnail_path(id).exists());
+        assert_eq!(marks.exists(), id.starts_with("Clip-"));
+    }
+}
+
+#[test]
+fn recording_purge_rechecks_the_job_after_waiting_for_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+    let jobs = dir.path().join("spool/jobs");
+    fs::create_dir_all(jobs.parent().unwrap()).unwrap();
+    fs::write(&jobs, b"not a directory").unwrap();
+    let path = dir.path().join("media/Session-a.mp4");
+    let marks = path.with_extension("bookmarks.json");
+    fs::write(&path, b"other").unwrap();
+    fs::write(&marks, b"marks").unwrap();
+    lib.db
+        .execute_batch(
+            "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready,trashed)
+         VALUES('Session-a','Old','Session-a.mp4','session',1,1,5,1,1);",
+        )
+        .unwrap();
+    assert!(lib.purge("Session-a").is_err());
+    fs::remove_file(&jobs).unwrap();
+    let job = jobs.join("Session-a");
+    let writer = Library::open_catalog(lib.root.clone()).unwrap();
+    writer.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    lib.db
+        .busy_handler(Some(move |_| {
+            fs::create_dir_all(&job).unwrap();
+            writer.db.execute_batch("COMMIT").unwrap();
+            true
+        }))
+        .unwrap();
+    assert!(lib.purge("Session-a").is_err());
+    lib.recover().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"other");
+    assert_eq!(fs::read(&marks).unwrap(), b"marks");
+    fs::rename(jobs.join("Session-a"), jobs.join("retired")).unwrap();
+    lib.recover().unwrap();
+    assert!(!path.exists() && !marks.exists());
+}
+
 #[cfg(windows)]
 #[test]
 fn budget_retries_locked_media_and_thumbnail_before_evicting_another_clip() {

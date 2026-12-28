@@ -14,9 +14,8 @@ use anyhow::Context;
 use clipp_protocol::Clip;
 use files::{VerifiedMedia, delete_managed, valid_media_name};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use screenshot::Stages;
+use screenshot::PurgeBatch;
 use std::{
-    cell::RefCell,
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -53,12 +52,6 @@ pub struct Library {
     db: Connection,
     ffmpeg: PathBuf,
     ffprobe: PathBuf,
-}
-
-#[derive(Default)]
-struct PurgeBatch {
-    stages: Stages,
-    unconfirmed: RefCell<Vec<(String, u64)>>,
 }
 
 impl Library {
@@ -183,17 +176,14 @@ impl Library {
                  ORDER BY trashed DESC,created_ms,id",
                 [newest],
             )?;
-            let batch = PurgeBatch::default();
-            for id in ids {
-                if let Some(size) = self.purge_item(&id, true, &batch)? {
+            let batch = PurgeBatch::new(&ids);
+            for id in &ids {
+                if let Some(size) = self.purge_item(id, true, &batch)? {
                     used = used.saturating_sub(size);
                     if used <= limit {
                         break;
                     }
                 }
-            }
-            for result in self.finish_purges(batch) {
-                result?;
             }
         }
         Ok(used.saturating_add(pending))
@@ -249,13 +239,12 @@ impl Library {
 
     pub fn trash_batch(&self, action: clipp_protocol::TrashAction) -> Result<String, String> {
         use clipp_protocol::TrashAction;
-        type Operation<'a> = &'a dyn Fn(&str) -> Result<(), String>;
-        let batch = PurgeBatch::default();
-        let delete = |id: &str| self.purge_with(id, &batch);
+        type Operation<'a> = &'a dyn Fn(&str, &PurgeBatch<'_>) -> Result<(), String>;
+        let delete = |id: &str, batch: &PurgeBatch<'_>| self.purge_with(id, batch);
         let reversible = matches!(action, TrashAction::Move(_) | TrashAction::Restore(_));
         let (ids, operation, success): (_, Operation, _) = match action {
-            TrashAction::Move(ids) => (ids, &|id| self.trash(id), "Moved to Trash"),
-            TrashAction::Restore(ids) => (ids, &|id| self.restore(id), "Restored from Trash"),
+            TrashAction::Move(ids) => (ids, &|id, _| self.trash(id), "Moved to Trash"),
+            TrashAction::Restore(ids) => (ids, &|id, _| self.restore(id), "Restored from Trash"),
             TrashAction::Delete(ids) => (ids, &delete, "Deleted from Trash"),
             TrashAction::Empty => {
                 let mut query = checked(
@@ -267,6 +256,7 @@ impl Library {
                 (ids, &delete, "Deleted from Trash")
             }
         };
+        let batch = PurgeBatch::new(&ids);
         let mut failures = 0;
         let mut first_error = None;
         let mut record = |result: Result<(), String>| {
@@ -284,7 +274,7 @@ impl Library {
             {
                 attempted.reserve(chunk.len());
                 for id in chunk {
-                    attempted.push(operation(id));
+                    attempted.push(operation(id, &batch));
                     if tx.is_autocommit() {
                         break;
                     }
@@ -300,11 +290,10 @@ impl Library {
             for id in chunk {
                 match attempted.next() {
                     Some(Err(error)) => record(Err(error)),
-                    _ => record(operation(id)),
+                    _ => record(operation(id, &batch)),
                 }
             }
         }
-        self.finish_purges(batch).for_each(record);
         if let Some(error) = first_error {
             return Err(format!("{failures} of {} failed. {error}", ids.len()));
         }
@@ -320,20 +309,43 @@ impl Library {
     }
 
     pub fn purge(&self, id: &str) -> Result<(), String> {
-        let batch = PurgeBatch::default();
-        self.purge_with(id, &batch)?;
-        self.finish_purges(batch).collect()
+        self.purge_with(id, &PurgeBatch::default())
     }
 
-    fn purge_with(&self, id: &str, batch: &PurgeBatch) -> Result<(), String> {
+    fn purge_with(&self, id: &str, batch: &PurgeBatch<'_>) -> Result<(), String> {
         self.purge_item(id, false, batch)?
             .ok_or("Clip changed before deletion")?;
         Ok(())
     }
 
+    // Older versions could index an export before its capture job retired.
+    // Neither the MP4 nor its bookmarks are ours to delete during verification.
+    fn ensure_recording_released(&self, id: &str) -> Result<(), String> {
+        let mut path = self.root.clone();
+        for component in ["spool", "jobs"] {
+            path.push(component);
+            match path.symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error.to_string()),
+                Ok(meta) if meta.is_dir() => (),
+                Ok(_) => return Err("Cannot verify the capture jobs directory".into()),
+            }
+        }
+        match path.join(id).symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.to_string()),
+            Ok(_) => Err("Recording is pending capture verification".into()),
+        }
+    }
+
     // Skip known conflicts during eviction. Propagate I/O failures so a lock
     // or partial deletion never causes us to remove a second, healthy file.
-    fn purge_item(&self, id: &str, evict: bool, batch: &PurgeBatch) -> Result<Option<u64>, String> {
+    fn purge_item(
+        &self,
+        id: &str,
+        evict: bool,
+        batch: &PurgeBatch<'_>,
+    ) -> Result<Option<u64>, String> {
         let (filename, bytes, trashed, digest) = checked(
             self.db
                 .query_row(
@@ -360,6 +372,9 @@ impl Library {
         let thumb = self.managed_dir("thumbnails")?.join(format!("{id}.jpg"));
         let staged =
             id.starts_with("Screenshot-") || id.starts_with("Import-") || id.starts_with("Edit-");
+        if !staged {
+            self.ensure_recording_released(id)?;
+        }
         let verified = if staged {
             match VerifiedMedia::for_deletion(&media, bytes, digest, trashed == 2) {
                 Err(e) if evict && e.kind() == std::io::ErrorKind::InvalidData => return Ok(None),
@@ -380,12 +395,12 @@ impl Library {
         {
             return Ok(None);
         }
-        let (stages, recheck) = if id.starts_with("Screenshot-") {
-            self.purge_screenshot_stages(&dir, id, bytes, verified.as_ref(), &batch.stages)?
+        let stages = if id.starts_with("Screenshot-") {
+            self.purge_screenshot_stages(&dir, id, bytes, verified.as_ref(), batch)?
         } else if staged {
-            (self.staging_paths(&dir, id, bytes, &batch.stages)?, false)
+            self.staging_paths(&dir, id, bytes, &batch.initial)?
         } else {
-            (Vec::new(), false)
+            Vec::new()
         };
         for stage in stages {
             let output = verified
@@ -396,39 +411,14 @@ impl Library {
         if let Some(output) = verified {
             checked(output.delete(&media))?;
         } else if !staged {
+            // The reservation can wait on another SQLite writer.
+            self.ensure_recording_released(id)?;
             checked(delete_managed(&media))?;
         }
         checked(delete_managed(&thumb))?;
         if id.starts_with("Session-") || id.starts_with("Edit-") {
             checked(delete_managed(&media.with_extension("bookmarks.json")))?;
         }
-        if recheck {
-            batch.unconfirmed.borrow_mut().push((id.to_owned(), bytes));
-        } else {
-            self.retire_deletion(id, &media, bytes)?;
-        }
-        Ok(Some(bytes))
-    }
-
-    // Missing finals and external hard links can make a cached miss inconclusive.
-    // Keep trashed=2 until a single fresh scan after all file removals rules out
-    // surviving aliases, including case-only renames on sensitive filesystems.
-    fn finish_purges(&self, batch: PurgeBatch) -> impl Iterator<Item = Result<(), String>> {
-        let fresh = Stages::default();
-        batch
-            .unconfirmed
-            .into_inner()
-            .into_iter()
-            .map(move |(id, bytes)| {
-                let dir = self.managed_dir("media")?;
-                if !self.screenshot_stages(&dir, &id, &fresh)?.is_empty() {
-                    return Err("Cannot verify the remaining screenshot stage".into());
-                }
-                self.retire_deletion(&id, &dir.join(format!("{id}.png")), bytes)
-            })
-    }
-
-    fn retire_deletion(&self, id: &str, media: &Path, bytes: u64) -> Result<(), String> {
         let tx = checked(self.db.unchecked_transaction())?;
         checked(tx.execute("DELETE FROM clips WHERE id=?1 AND trashed=2", [id]))?;
         // A writer may have delayed the DELETE. Keep ownership if a staging
@@ -440,7 +430,8 @@ impl Library {
                 }
             }
         }
-        checked(tx.commit())
+        checked(tx.commit())?;
+        Ok(Some(bytes))
     }
 
     fn managed_dir(&self, dir: &str) -> Result<PathBuf, String> {

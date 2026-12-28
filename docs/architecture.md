@@ -184,7 +184,9 @@ The media worker checks for expiry at startup and hourly. On upgrade, the first
 library open timestamps previously undated Trash entries. A disconnected
 library disables expiry in the fallback library.
 Permanent deletion journals the operation and removes only managed
-library files. Startup reconciles pending imports, captures and deletions.
+library files. An outstanding capture job protects its recording and bookmarks
+from deletion even if an earlier engine already indexed the recording.
+Startup reconciles pending imports, captures and deletions.
 [Library](../apps/engine/src/storage/mod.rs) · [Job queues](../apps/engine/src/work.rs) · [Files and backups](data-and-privacy.md)
 
 The journal fingerprints the staged output of imports, edits and screenshots.
@@ -195,6 +197,8 @@ link to a deleted image. Startup leaves it in place without indexing it.
 If a video journal insert fails, the worker can remove the file it still
 holds open. Startup leaves unindexed import and edit stages in place because
 their names alone cannot prove that they still belong to the failed save.
+Screenshot purges verify staging aliases while the PNG is still present.
+The worker credits space to the budget only after the catalog deletion commits.
 
 ### Clip editing
 
