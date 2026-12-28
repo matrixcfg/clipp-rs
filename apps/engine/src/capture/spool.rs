@@ -106,6 +106,17 @@ impl Segments {
     pub fn part(self, index: u32) -> String {
         format!("p{index:09}{}", self.extension())
     }
+
+    pub fn advance(self, dir: &Path, closed: &mut u32) -> Result<()> {
+        while let Some(meta) = optional_metadata(&dir.join(self.part(*closed)))? {
+            ensure!(
+                meta.is_file() && meta.len() > 0,
+                "Invalid or empty recording segment"
+            );
+            *closed += 1;
+        }
+        Ok(())
+    }
 }
 pub(super) fn managed_job(name: &str) -> bool {
     name.strip_prefix("Clip-")
@@ -197,7 +208,7 @@ pub(super) fn cleanup_retired(
     fs::remove_dir(root)
 }
 
-fn segment_end(dir: &Path, segments: Segments) -> Result<u32> {
+pub(super) fn segment_end(dir: &Path, segments: Segments) -> Result<u32> {
     scan_segments(dir, segments, |_, _| Ok(()))
 }
 

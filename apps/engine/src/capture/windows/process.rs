@@ -198,6 +198,9 @@ impl Drop for Encoder {
 }
 
 #[cfg(test)]
+mod stop_tests;
+
+#[cfg(test)]
 mod tests {
     use super::super::source_failure;
     use super::*;
