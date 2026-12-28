@@ -15,19 +15,21 @@ struct Item {
     bytes: usize,
 }
 
-fn sample(id: &str, title: &str, game: &str, data: &[u8], duration: &str, bytes: usize) -> Item {
+fn sample(
+    id: &str,
+    title: &str,
+    (game, icon): &(&str, Image),
+    data: &[u8],
+    duration: &str,
+    bytes: usize,
+) -> Item {
     let thumbnail = Image::load_from_data(data, Some("webp")).unwrap();
     Item {
         card: ClipCard {
             id: id.into(),
             title: title.into(),
-            game: game.into(),
-            game_icon: if game == "Veloren" {
-                Image::load_from_data(include_bytes!("../icons/mountains.svg"), Some("svg"))
-                    .unwrap()
-            } else {
-                racing_icon()
-            },
+            game: (*game).into(),
+            game_icon: icon.clone(),
             duration: duration.into(),
             thumbnail,
             has_thumbnail: true,
@@ -159,13 +161,18 @@ impl Library {
 
 pub fn connect(ui: &Dashboard) {
     let store = ui.global::<Store>();
+    let racing = (RACING_GAME, racing_icon());
+    let veloren = (
+        "Veloren",
+        Image::load_from_data(include_bytes!("../icons/mountains.svg"), Some("svg")).unwrap(),
+    );
     let library = Rc::new(Library {
         ui: ui.as_weak(),
         items: RefCell::new(vec![
             sample(
                 "riviera",
                 "Riviera drive",
-                RACING_GAME,
+                &racing,
                 include_bytes!("../../public/media/riviera.webp"),
                 "0:35",
                 include_bytes!("../../public/media/riviera.mp4").len(),
@@ -173,7 +180,7 @@ pub fn connect(ui: &Dashboard) {
             sample(
                 "summit",
                 "At the summit",
-                "Veloren",
+                &veloren,
                 include_bytes!("../../public/media/summit.webp"),
                 "",
                 include_bytes!("../../public/media/summit.webp").len(),
@@ -181,7 +188,7 @@ pub fn connect(ui: &Dashboard) {
             sample(
                 "glider",
                 "Night flight",
-                "Veloren",
+                &veloren,
                 include_bytes!("../../public/media/glider.webp"),
                 "",
                 include_bytes!("../../public/media/glider.webp").len(),
@@ -189,7 +196,7 @@ pub fn connect(ui: &Dashboard) {
             sample(
                 "cockpit",
                 "Behind the wheel",
-                RACING_GAME,
+                &racing,
                 include_bytes!("../../public/media/cockpit.webp"),
                 "0:08",
                 include_bytes!("../../public/media/cockpit.mp4").len(),
@@ -197,7 +204,7 @@ pub fn connect(ui: &Dashboard) {
             sample(
                 "courtyard",
                 "LaFerrari",
-                RACING_GAME,
+                &racing,
                 include_bytes!("../../public/media/courtyard.webp"),
                 "",
                 include_bytes!("../../public/media/courtyard.webp").len(),
@@ -222,10 +229,15 @@ pub fn connect(ui: &Dashboard) {
     store.on_favorite_clip(move |id, favorite| {
         if let Some(item) = lib.items.borrow_mut().iter_mut().find(|r| r.card.id == id) {
             item.card.favorite = favorite;
+            let ui = lib.ui.unwrap();
+            let store = ui.global::<Store>();
+            if ui.get_player_open() && store.get_selected_clip().id == id {
+                store.set_selected_clip(item.card.clone());
+            }
         }
         lib.render();
     });
-    store.set_game_options(strings(&[RACING_GAME, "Veloren"]));
+    store.set_game_options(strings(&[racing.0, veloren.0]));
     store.on_matching_games(|games, query| {
         let query = query.to_lowercase();
         games
@@ -291,7 +303,6 @@ pub fn connect(ui: &Dashboard) {
         let ui = lib.ui.unwrap();
         let store = ui.global::<Store>();
         let image = item.card.duration.is_empty();
-        stop();
         store.set_preview_id(Default::default());
         store.set_preview_frame(Image::default());
         store.set_selected_clip(item.card.clone());
@@ -303,7 +314,9 @@ pub fn connect(ui: &Dashboard) {
         store.set_player_fullscreen(fullscreen);
         ui.set_playback_ready(!image);
         ui.set_message(Default::default());
-        if !image {
+        if image {
+            stop();
+        } else {
             play(&id);
         }
     });

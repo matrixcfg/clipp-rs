@@ -137,6 +137,17 @@ impl Preview {
         ui.set_time_label(format!("{} / {}", clock(time), clock(duration)).into());
     }
 
+    pub fn media_failed(&self, preview: bool) {
+        if preview {
+            let store = self.0.global::<Store>();
+            store.set_preview_id(Default::default());
+            store.set_preview_frame(Default::default());
+        } else {
+            self.0.set_playing(false);
+            self.0.set_playback_ready(false);
+        }
+    }
+
     pub fn preview_progress(&self, progress: f32, muted: bool) {
         let store = self.0.global::<Store>();
         store.set_preview_progress(progress);
