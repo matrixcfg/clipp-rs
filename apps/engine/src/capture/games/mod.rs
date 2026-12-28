@@ -123,6 +123,13 @@ fn title_key(title: &str) -> String {
         .collect()
 }
 
+fn is_godot_pack(path: &Path) -> bool {
+    fs::File::open(path).is_ok_and(|mut file| {
+        let mut signature = [0; 4];
+        file.read_exact(&mut signature).is_ok() && signature == *b"GDPC"
+    })
+}
+
 fn installed_executable(exe: &Path) -> Option<(String, Option<StoreId>)> {
     let dir = exe.parent()?;
     let stem = exe.file_stem()?.to_str()?;
@@ -172,13 +179,7 @@ fn installed_executable(exe: &Path) -> Option<(String, Option<StoreId>)> {
     let unreal = lower.ends_with("-win64-shipping")
         && dir.ends_with("Binaries/Win64")
         && dir.parent()?.parent()?.join("Content/Paks").is_dir();
-    let godot = fs::File::open(exe.with_extension("pck"))
-        .ok()
-        .is_some_and(|mut f| {
-            let mut head = [0; 4];
-            f.read_exact(&mut head).is_ok() && head == *b"GDPC"
-        });
-    let layout = unity || unreal || godot;
+    let layout = unity || unreal || is_godot_pack(&exe.with_extension("pck"));
     for folder in dir.ancestors().take(6).filter(|p| p.parent().is_some()) {
         if let Some(common) = folder.parent()
             && common
@@ -264,6 +265,19 @@ fn gog_title(dir: &Path, exe: &Path, exe_name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn godot_recognition_requires_a_complete_pack_signature() {
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("Pilot.exe");
+        let pack = exe.with_extension("pck");
+        for bytes in [b"GDP".as_slice(), b"XGDPC"] {
+            fs::write(&pack, bytes).unwrap();
+            assert!(installed_title(&exe).is_none());
+        }
+        fs::write(pack, b"GDPCdata").unwrap();
+        assert_eq!(installed_title(&exe), Some(("Pilot".into(), None)));
+    }
 
     #[test]
     fn automatic_capture_respects_presets_without_hiding_registered_games() {
