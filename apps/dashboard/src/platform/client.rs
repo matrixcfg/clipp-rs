@@ -62,6 +62,7 @@ pub enum Update {
     UpdaterResult(Result<(), String>),
     PresetResult(std::path::PathBuf, bool, Result<(), String>),
     SettingsResult(Result<(), String>),
+    MicrophoneSettled,
     ShortcutsResult(Result<(), String>),
     Library {
         browse: Browse,
@@ -279,6 +280,8 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                 if let Err(error) = configure(|settings| settings.microphone = id) {
                     send(Update::Message(error));
                 }
+                // A failed or redundant request may produce no new Status.
+                after_status = Some(Update::MicrophoneSettled);
             }
             Some(Job::SaveShortcuts(shortcuts)) => {
                 let result = configure(|settings| shortcuts.apply(settings));

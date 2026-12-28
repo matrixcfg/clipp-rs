@@ -261,7 +261,17 @@ pub(crate) fn update_sources(
         ui.get_mic_index(),
         &settings.microphone,
     );
-    let pending_mode = (ui.get_target_index() < 0).then(|| ui.global::<Store>().get_source_mode());
+    let store = ui.global::<Store>();
+    let pending_mode = (ui.get_target_index() < 0).then(|| store.get_source_mode());
+    if store.get_pending_microphones() > 0 {
+        // A device refresh can move the requested microphone to another row.
+        let requested = current
+            .microphones
+            .get(store.get_requested_microphone() as usize);
+        let index =
+            requested.and_then(|mic| sources.microphones.iter().position(|v| v.id == mic.id));
+        store.set_requested_microphone(index.map_or(-1, |i| i as i32));
+    }
     let names = std::iter::once(SharedString::from("Choose a running app"))
         .chain(
             sources

@@ -403,18 +403,87 @@ mod tests {
         press(ui, Key::Return);
     }
 
+    fn pick_microphone(ui: &Dashboard, key: Key) {
+        ui.set_recorder_menu_open(true);
+        let menu = ui.get_video_overlay();
+        choose(ui, menu.x + 230., menu.y + 229., key);
+    }
+
+    #[test]
+    fn quick_microphone_queues_reversals_before_confirmation() -> anyhow::Result<()> {
+        use crate::platform::client::Update;
+
+        let ui = dashboard(SettingsSection::Audio)?;
+        let store = ui.global::<Store>();
+        let (tx, jobs) = mpsc::sync_channel(2);
+        let (updates, rx) = mpsc::channel();
+        let app = app::bind_dashboard(&ui, None, tx, rx);
+        app.borrow_mut().settings = Some(Settings::default());
+        app.borrow_mut().update_sources(
+            &ui,
+            Sources {
+                microphones: [("", "Off"), ("default", "Default microphone")]
+                    .map(|(id, label)| Choice {
+                        id: id.into(),
+                        label: label.into(),
+                    })
+                    .into(),
+                ..Default::default()
+            },
+        );
+
+        let settle = |mic: Option<&str>| -> anyhow::Result<()> {
+            let reply = if let Some(id) = mic {
+                Update::Status(serde_json::from_value(serde_json::json!({
+                    "pid": 7, "settings": { "microphone": id }, "capture": {},
+                    "last_event": "", "library_revision": 0, "jobs": 0
+                }))?)
+            } else {
+                // A rejection leaves the status unchanged, so there is no status update.
+                Update::Message("Rejected".into())
+            };
+            updates.send(reply).unwrap();
+            updates.send(Update::MicrophoneSettled).unwrap();
+            ui.invoke_dispatch();
+            Ok(())
+        };
+
+        for result in [Some(""), None] {
+            pick_microphone(&ui, Key::Home);
+            assert!(jobs.try_recv().is_err());
+            pick_microphone(&ui, Key::End);
+            pick_microphone(&ui, Key::Home);
+            assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id == "default"));
+            assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id.is_empty()));
+            assert_eq!(store.get_active_microphone(), 0);
+            assert_eq!(ui.get_mic_index(), 0);
+
+            settle(Some("default"))?;
+            assert_eq!(store.get_active_microphone(), 1);
+            pick_microphone(&ui, Key::Home);
+            assert!(jobs.try_recv().is_err(), "Off is already queued");
+            settle(result)?;
+        }
+
+        assert_eq!(ui.get_message(), "Rejected");
+        assert_eq!(store.get_active_microphone(), 1);
+        pick_microphone(&ui, Key::End);
+        assert!(jobs.try_recv().is_err());
+        pick_microphone(&ui, Key::Home);
+        assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id.is_empty()));
+        settle(Some(""))?;
+        assert_eq!(store.get_active_microphone(), 0);
+        assert_eq!(ui.get_mic_index(), 0);
+        Ok(())
+    }
+
     #[test]
     fn quick_microphone_follows_changes_from_audio_settings() -> anyhow::Result<()> {
         let ui = dashboard(SettingsSection::Audio)?;
         let store = ui.global::<Store>();
         let (tx, requests) = mpsc::channel();
         store.on_quick_microphone(move |index| tx.send(index).unwrap());
-        let pick_default = || {
-            ui.set_recorder_menu_open(true);
-            let menu = ui.get_video_overlay();
-            choose(&ui, menu.x + 230., menu.y + 229., Key::End);
-        };
-        pick_default();
+        pick_microphone(&ui, Key::End);
         assert_eq!(requests.try_recv(), Ok(1));
         assert_eq!(store.get_active_microphone(), 0);
 
@@ -426,7 +495,7 @@ mod tests {
         assert_eq!(ui.get_mic_index(), 0);
         store.set_active_microphone(ui.get_mic_index());
         assert!(requests.try_recv().is_err());
-        pick_default();
+        pick_microphone(&ui, Key::End);
         assert_eq!(requests.try_recv(), Ok(1));
         Ok(())
     }
