@@ -127,6 +127,9 @@ impl Catalog {
                 index(&mut catalog.stores, key, id);
             }
             for exe in entry.executables {
+                if exe.name.contains('\0') {
+                    continue;
+                }
                 let path = if cfg!(unix) && exe.os == "win32" && exe.name.contains('\\') {
                     exe.name.replace('\\', "/")
                 } else {
@@ -138,11 +141,10 @@ impl Catalog {
             }
         }
         ensure!(
-            catalog
-                .stores
-                .values()
-                .chain(catalog.files.values())
-                .any(Option::is_some),
+            catalog.files.values().any(Option::is_some)
+                || catalog.stores.iter().any(|(store, game)| {
+                    game.is_some() && (cfg!(windows) || matches!(store, StoreId::Steam(_)))
+                }),
             "Discord catalog has no unambiguous matches"
         );
         Ok(catalog)
@@ -351,6 +353,9 @@ mod tests {
         for rows in [
             json!([{"id":"1","name":"Bad SKU","third_party_skus":[{"distributor":"steam","id":"bad"}]}]),
             json!([{"id":"2","name":"No file","executables":[{"os":"win32","name":""}]}]),
+            json!([{"id":"5","name":"Bad file","executables":[{"os":"win32","name":"bad\0game.exe"}]}]),
+            #[cfg(target_os = "linux")]
+            json!([{"id":"6","name":"Epic only","third_party_skus":[{"distributor":"epic","id":"1234"}]}]),
             json!([
                 {"id":"3","name":"First","executables":[{"os":"win32","name":"game.exe"}]},
                 {"id":"4","name":"Second","executables":[{"os":"win32","name":"Game.exe"}]}
