@@ -207,6 +207,9 @@ impl Engine {
             !restart || !state.recording,
             "Stop the current session before changing capture settings"
         );
+        #[cfg(windows)]
+        let shortcuts = self.tray.edit(&next)?;
+        #[cfg(not(windows))]
         self.tray.bind(&next)?;
         let apply = (|| -> Result<()> {
             let arm = restart
@@ -236,6 +239,14 @@ impl Engine {
             Ok(())
         })();
         if let Err(e) = apply {
+            #[cfg(windows)]
+            let e = match self.tray.restore(shortcuts) {
+                Ok(()) => e,
+                Err(error) => {
+                    anyhow::anyhow!("{e:#}. Could not signal shortcut restoration: {error:#}")
+                }
+            };
+            #[cfg(not(windows))]
             let _ = self.tray.bind(&self.settings);
             if !restart {
                 return Err(e);
@@ -282,6 +293,10 @@ impl Engine {
             self.game_finder = Default::default();
         }
         self.settings = next;
+        #[cfg(windows)]
+        if let Some(edit) = shortcuts {
+            edit.commit();
+        }
         // Release an automatic selection only after the new preset is saved.
         // Manually selected windows remain available for screenshots.
         self.selected_window =

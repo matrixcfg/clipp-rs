@@ -17,6 +17,8 @@ use std::{fs, path::PathBuf, sync::mpsc, time::Duration};
 
 pub(crate) enum Event {
     Request(Box<Command>, Reply),
+    #[cfg(windows)]
+    PendingHotkey(Box<Event>, std::sync::Arc<std::sync::OnceLock<bool>>),
     Save,
     SaveAndBookmark,
     AlternateReplay,
@@ -26,6 +28,18 @@ pub(crate) enum Event {
     Quit,
     Notice(String),
     Updated(Box<Result<updates::Completion>>),
+}
+
+#[cfg(windows)]
+impl Event {
+    // The controller finishes the settings request before reading the next
+    // event. Keep the original queue position without waiting on the tray.
+    pub(crate) fn committed(self) -> Option<Self> {
+        match self {
+            Self::PendingHotkey(event, saved) => (saved.get() == Some(&true)).then_some(*event),
+            event => Some(event),
+        }
+    }
 }
 
 fn shared_capture_key(
@@ -350,6 +364,10 @@ pub(crate) fn run() -> Result<()> {
             }
         } else {
             rx.recv()?
+        };
+        #[cfg(windows)]
+        let Some(event) = event.committed() else {
+            continue;
         };
         match event {
             Event::Quit => break,
