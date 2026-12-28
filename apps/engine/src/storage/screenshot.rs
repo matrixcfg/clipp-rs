@@ -142,8 +142,6 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media_process::{invoke, media_command};
-    use std::time::Duration;
 
     #[cfg(windows)]
     #[test]
@@ -184,6 +182,23 @@ mod tests {
         assert_eq!(fs::read(foreign).unwrap(), b"keep");
     }
 
+    fn write_screenshot_fixture(path: &Path) {
+        // Keep both dimensions odd and exceed the thumbnail width limit by one pixel.
+        let (width, height) = (641, 359);
+        let mut pixels = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                pixels.extend_from_slice(&[x as u8, y as u8, (x ^ y) as u8]);
+            }
+        }
+        let mut encoder = png::Encoder::new(File::create_new(path).unwrap(), width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_compression(png::Compression::Fastest);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&pixels).unwrap();
+        writer.finish().unwrap();
+    }
+
     #[test]
     fn screenshot_lifecycle_preserves_recordings_and_original_bytes() {
         let (ffmpeg, ffprobe) = super::super::tests::media_tools();
@@ -202,32 +217,7 @@ mod tests {
             )
             .unwrap();
         let staging = stage(root);
-        invoke(
-            media_command(&ffmpeg)
-                .args([
-                    "-nostdin",
-                    "-v",
-                    "error",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "testsrc=s=641x359",
-                    "-frames:v",
-                    "1",
-                    "-threads",
-                    "1",
-                    "-c:v",
-                    "png",
-                    "-f",
-                    "image2",
-                    "-update",
-                    "1",
-                ])
-                .arg(&staging),
-            "FFmpeg",
-            Duration::from_secs(5),
-        )
-        .unwrap();
+        write_screenshot_fixture(&staging);
         let original = fs::read(&staging).unwrap();
         library
             .save_screenshot(&staging, Some("Test Game".into()))
