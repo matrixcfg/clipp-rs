@@ -204,27 +204,30 @@ const issueFooter = `Please [open an issue](${url}/issues/new) to report bugs or
 export function notesFor(version, source) {
   packageVersion(version);
   const sections = source.replaceAll('\r\n', '\n').split(/^ {0,3}##[ \t]+/m).slice(1);
-  const entries = sections.filter(section => !/^Unreleased[ \t]*(?:\n|$)/.test(section)).map(section => {
-    const [heading, ...lines] = section.split('\n');
+  const versions = [];
+  let notes = '';
+  for (const section of sections) {
+    if (/^Unreleased[ \t]*(?:\n|$)/.test(section)) continue;
+    const [heading] = section.split('\n', 1);
     const match = /^\[v([^\]]+)\]/.exec(heading);
     const title = heading.trimEnd().replace(/[ \t]+/g, ' ');
     if (!match || !title.startsWith(releaseHeading(match[1]).slice(3) + ' ') || !/ \d{4}-\d\d-\d\d$/.test(title))
       fail('Use a linked version and ISO date for every changelog release heading.');
     packageVersion(match[1]);
-    return { version: match[1], notes: lines.join('\n').trim() };
-  });
-  for (let i = 1; i < entries.length; i++) {
-    if (compareVersions(entries[i - 1].version, entries[i].version) <= 0) fail('Changelog versions must descend without duplicates.');
+    if (!versions.length) notes = section.slice(heading.length).trim();
+    versions.push(match[1]);
   }
-  if (entries[0]?.version !== version) fail('The newest changelog entry must match the release.');
-  const notes = entries[0].notes;
+  for (let i = 1; i < versions.length; i++) {
+    if (compareVersions(versions[i - 1], versions[i]) <= 0) fail('Changelog versions must descend without duplicates.');
+  }
+  if (versions[0] !== version) fail('The newest changelog entry must match the release.');
   const lines = notes.split('\n').map(line => line.trim());
   if (notes.length > 16000 || !lines.some(line => line && !/^#{1,6}(?:\s|$)/.test(line)))
     fail('Write release notes with content of at most 16000 characters.');
   if (lines.some(line => line === issueFooter || line.startsWith(`Changelog: ${url}/compare/`) || line.startsWith(`Changelog: ${url}/commits/`)))
     fail('Omit the generated release footers.');
-  const previous = entries.slice(1).find(entry => version.includes('-') || !entry.version.includes('-'));
-  const change = previous ? `compare/v${previous.version}...v${version}` : `commits/v${version}`;
+  const previous = versions.find((entry, i) => i > 0 && (version.includes('-') || !entry.includes('-')));
+  const change = previous ? `compare/v${previous}...v${version}` : `commits/v${version}`;
   return `${notes}\n\nChangelog: ${url}/${change}\n\n${issueFooter}\n`;
 }
 
