@@ -1,6 +1,8 @@
 mod copy_tick;
 mod output;
+mod retry;
 pub(super) use output::Output;
+pub(super) use retry::Retry;
 
 use super::{App, message};
 use crate::{
@@ -8,6 +10,7 @@ use crate::{
     features::library::timestamp,
     platform::filmstrip::{self, Filmstrip, Info, Sample},
 };
+use anyhow::Result;
 use clipp_protocol::MAX_EDIT_TITLE_CHARS;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{cell::RefCell, rc::Rc};
@@ -69,6 +72,22 @@ impl Range {
             self.end = at.max(self.offset(self.start, 1)).min(self.duration);
             self.cursor = self.offset(self.end, -1).max(self.start);
         }
+    }
+
+    fn playback_cursor(
+        &self,
+        position: f64,
+        pause: impl FnOnce() -> Result<()>,
+        seek: impl FnOnce(f64) -> Result<()>,
+    ) -> Result<u64> {
+        let cursor = ((position * 1e6) as u64).min(self.duration);
+        if cursor < self.end {
+            return Ok(cursor);
+        }
+        let last = self.offset(self.end, -1).max(self.start);
+        pause()?;
+        seek(last as f64 / 1e6)?;
+        Ok(last)
     }
 
     fn show_cursor(&self, editor: &Editor) {
@@ -182,13 +201,57 @@ impl App {
             return;
         };
         let editor = ui.global::<Editor>();
-        if let (Some(info), Some(player)) = (edit.info, &mut self.player) {
+        self.editor_retry.close_editor(edit.range.cursor);
+        if ui.get_playback_ready()
+            && let (Some(info), Some(player)) = (edit.info, &mut self.player)
+        {
             let _ = player.select_audio(&info, 0, ui.get_muted());
         }
         editor.set_active(false);
         editor.set_ready(false);
         editor.set_frames(Default::default());
-        self.player_interval(ui, 125);
+        if self.player.is_some() {
+            self.player_interval(ui, 125);
+        } else {
+            self.player_timer.stop();
+        }
+    }
+
+    pub(super) fn begin_editor_retry(&mut self) {
+        if let Some(edit) = &self.editor {
+            self.editor_retry = Retry::Opening(edit.range.cursor);
+        }
+    }
+
+    pub(super) fn restore_editor_playback(&mut self, ui: &Dashboard) {
+        use retry::Action;
+        let Some(player) = &mut self.player else {
+            return;
+        };
+        let cursor = self.editor.as_ref().map(|edit| edit.range.cursor);
+        let track = self
+            .editor
+            .as_ref()
+            .and_then(|edit| edit.info.as_ref())
+            .map(|info| (info, ui.global::<Editor>().get_track()));
+        let restoring = matches!(self.editor_retry, Retry::Opening(_)) && ui.get_playback_ready();
+        let result = self
+            .editor_retry
+            .tick(ui.get_playback_ready(), cursor, track, |action| {
+                match action {
+                    Action::Hold => ui.set_playing(false),
+                    Action::Pause => player.pause()?,
+                    Action::Seek(seconds) => player.seek_seconds(seconds)?,
+                    Action::RestoreMute => player.set_muted(ui.get_muted())?,
+                    Action::Select((info, index)) => Self::select_track(ui, player, info, index),
+                }
+                Ok(())
+            });
+        if let Err(error) = result {
+            self.fail_player(ui, error);
+        } else if restoring && let Some(edit) = &mut self.editor {
+            edit.pending_scrub = false;
+        }
     }
 
     pub(super) fn tick_editor(&mut self, ui: &Dashboard) {
@@ -196,7 +259,15 @@ impl App {
         let editor = ui.global::<Editor>();
         // Drafts arrive before final frames. Publish at most one image per cell per tick.
         let mut pending = [const { None }; filmstrip::CELLS];
-        for sample in edit.strip.iter().flat_map(|strip| strip.samples.try_iter()) {
+        while let Some(strip) = &edit.strip {
+            let sample = match strip.samples.try_recv() {
+                Ok(sample) => sample,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    edit.strip = None;
+                    break;
+                }
+            };
             match sample {
                 Sample::Draft(index, pixels) => pending[index] = Some(pixels),
                 Sample::Frame(index, pixels) => {
@@ -228,6 +299,13 @@ impl App {
                     .set_row_data(index, slint::Image::from_rgb8(pixels));
             }
         }
+        // A replacement player starts at zero. Keep the draft's cursor until it is ready.
+        if !ui.get_playback_ready() {
+            if self.player.is_none() && edit.strip.is_none() {
+                self.player_timer.stop();
+            }
+            return;
+        }
         // A drag can deliver hundreds of moves per second. Submit only the
         // latest frame when Media Foundation has finished the previous seek.
         if edit.pending_scrub {
@@ -242,18 +320,25 @@ impl App {
             && !player.seeking()
             && player.playing()
         {
-            let range = &mut edit.range;
-            range.cursor = ((player.position() * 1e6) as u64).min(range.duration);
-            if range.cursor >= range.end {
-                range.cursor = range.offset(range.end, -1).max(range.start);
-                let _ = player
-                    .pause()
-                    .and_then(|_| player.seek_seconds(range.cursor as f64 / 1e6));
-            }
-            range.show_cursor(&editor);
-            if range.cursor > edit.view.1 || range.cursor < edit.view.0 {
-                self.change_view(ui, View::Follow);
-            }
+            let cursor = edit.range.playback_cursor(
+                player.position(),
+                || player.pause(),
+                |at| player.seek_seconds(at),
+            );
+            self.update_playback_cursor(ui, cursor);
+        }
+    }
+
+    fn update_playback_cursor(&mut self, ui: &Dashboard, cursor: Result<u64>) {
+        let cursor = match cursor {
+            Ok(cursor) => cursor,
+            Err(error) => return self.fail_player(ui, error),
+        };
+        let Some(edit) = &mut self.editor else { return };
+        edit.range.cursor = cursor;
+        edit.range.show_cursor(&ui.global::<Editor>());
+        if cursor > edit.view.1 || cursor < edit.view.0 {
+            self.change_view(ui, View::Follow);
         }
     }
 
@@ -378,11 +463,14 @@ impl App {
         edit.frames = frames;
         edit.received = received;
         edit.show_view(&ui.global::<Editor>());
+        if edit.strip.is_some() && !self.player_timer.running() {
+            self.player_interval(ui, 25);
+        }
     }
 
     fn preview_edit(&mut self, ui: &Dashboard, restart: bool) {
         let Some(edit) = &mut self.editor else { return };
-        if edit.info.is_none() {
+        if edit.info.is_none() || !ui.get_playback_ready() {
             return;
         }
         edit.pending_scrub = false;
@@ -423,10 +511,24 @@ impl App {
     }
 
     fn listen(&mut self, ui: &Dashboard, index: i32) {
+        if !ui.get_playback_ready() {
+            return;
+        }
         if let (Some(info), Some(player)) = (
             self.editor.as_ref().and_then(|e| e.info.as_ref()),
             &mut self.player,
-        ) && player
+        ) {
+            Self::select_track(ui, player, info, index);
+        }
+    }
+
+    fn select_track(
+        ui: &Dashboard,
+        player: &mut crate::platform::player::Player,
+        info: &Info,
+        index: i32,
+    ) {
+        if player
             .select_audio(info, index as usize, ui.get_muted())
             .is_err()
         {
@@ -536,6 +638,139 @@ mod tests {
             end: 10_010_000,
             cursor: 0,
         }
+    }
+
+    #[test]
+    fn selection_end_seeks_only_after_pausing_and_reports_the_last_frame() -> Result<()> {
+        let range = Range {
+            end: 5_005_000,
+            ..range()
+        };
+        assert_eq!(
+            range.playback_cursor(4., || panic!("early pause"), |_| panic!("early seek"))?,
+            4_000_000
+        );
+        let paused = std::cell::Cell::new(false);
+        let mut sought = None;
+        let cursor = range.playback_cursor(
+            5.005,
+            || {
+                paused.set(true);
+                Ok(())
+            },
+            |at| {
+                assert!(paused.get());
+                sought = Some(at);
+                Ok(())
+            },
+        )?;
+        assert_eq!(sought, Some(4.988317));
+        assert_eq!(cursor, 4_988_317);
+        Ok(())
+    }
+
+    #[test]
+    fn selection_end_pause_failure_skips_seek_and_keeps_draft() -> Result<()> {
+        check_selection_failure(
+            || anyhow::bail!("pause failed"),
+            |_| panic!("seek after failed pause"),
+            "pause failed",
+        )
+    }
+
+    #[test]
+    fn selection_end_seek_failure_keeps_draft() -> Result<()> {
+        check_selection_failure(|| Ok(()), |_| anyhow::bail!("seek failed"), "seek failed")
+    }
+
+    fn check_selection_failure(
+        pause: impl FnOnce() -> Result<()>,
+        seek: impl FnOnce(f64) -> Result<()>,
+        error: &str,
+    ) -> Result<()> {
+        use crate::platform::client::Job;
+        use clipp_protocol::{EditOutput, Quality};
+        use std::sync::mpsc;
+
+        let ui = crate::test_dashboard()?;
+        let (tx, jobs) = mpsc::sync_channel(1);
+        let app = crate::app::bind_dashboard(&ui, None, tx, mpsc::channel().1);
+        let editor = ui.global::<Editor>();
+        // An empty path forces retry to fail before any media can play.
+        app.borrow_mut().selected = Some(serde_json::from_value(serde_json::json!({
+            "id": "test", "title": "Original", "kind": "clip",
+            "path": "", "duration_ms": 10010, "created_ms": 0, "bytes": 0
+        }))?);
+        app.borrow_mut().start_editor(&ui, None, 4_004_000);
+        {
+            let mut app = app.borrow_mut();
+            let edit = app.editor.as_mut().unwrap();
+            edit.range.start = 1_001_000;
+            edit.range.end = 5_005_000;
+            edit.range.frame = range().frame;
+            edit.range.show(&editor);
+            edit.view = (3_003_000, 4_504_500);
+            edit.show_view(&editor);
+            edit.info = Some(Info {
+                frame_us: edit.range.frame,
+                audio: vec![(1, "Game".into())],
+                #[cfg(windows)]
+                streams: 2,
+            });
+        }
+        editor.set_ready(true);
+        editor.set_title("Unfinished trim".into());
+        editor.set_quality(2);
+        editor.set_tracks(ModelRc::new(VecModel::from(vec![
+            "Game".into(),
+            "No audio".into(),
+        ])));
+        editor.set_track(1);
+        ui.set_playback_ready(true);
+        ui.set_playing(true);
+        ui.set_muted(true);
+        let cursor = {
+            let app = app.borrow();
+            let edit = app.editor.as_ref().unwrap();
+            edit.range.playback_cursor(5.1, pause, seek)
+        };
+        app.borrow_mut().update_playback_cursor(&ui, cursor);
+        assert_eq!(ui.get_playback_error(), error);
+        let check_draft = || {
+            let app = app.borrow();
+            let edit = app.editor.as_ref().unwrap();
+            assert!(editor.get_active() && editor.get_ready());
+            assert_eq!(editor.get_frames().row_count(), filmstrip::CELLS);
+            assert!(!ui.get_playback_ready() && !ui.get_playing() && ui.get_muted());
+            assert_eq!((edit.range.start, edit.range.end), (1_001_000, 5_005_000));
+            assert_eq!(edit.view, (3_003_000, 4_504_500));
+            assert_eq!(edit.range.cursor, 4_004_000);
+            assert_eq!(editor.get_cursor(), 4.004);
+            assert_eq!(editor.get_clock(), time(4_004_000));
+            assert_eq!(editor.get_title(), "Unfinished trim");
+            assert_eq!((editor.get_quality(), editor.get_track()), (2, 1));
+        };
+        check_draft();
+        ui.invoke_dispatch();
+        assert!(!app.borrow().player_timer.running());
+        editor.invoke_preview();
+        ui.global::<Store>().invoke_retry_playback();
+        assert!(!ui.get_playback_error().is_empty());
+        assert_ne!(ui.get_playback_error(), error);
+        check_draft();
+        editor.invoke_save();
+        let Job::Render(request, _) = jobs.try_recv()? else {
+            panic!("expected a render request");
+        };
+        assert_eq!((request.start_us, request.end_us), (1_001_000, 5_005_000));
+        assert!(
+            matches!(request.output, EditOutput::Library { title } if title == "Unfinished trim")
+        );
+        assert!(matches!(request.quality, Quality::Compact));
+        assert_eq!(request.audio, None);
+        editor.invoke_close();
+        assert!(!editor.get_active() && !app.borrow().player_timer.running());
+        Ok(())
     }
 
     #[test]
