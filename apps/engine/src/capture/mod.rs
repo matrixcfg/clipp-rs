@@ -9,7 +9,8 @@ mod spool;
 #[cfg(windows)]
 mod windows;
 pub(crate) use platform::{
-    Binding, GameFinder, Selector, WindowOffers, available_space, replay_policy, screenshot,
+    Binding, GameFinder, Selector, WindowOffers, available_space, can_resume_auto_game,
+    replay_policy, screenshot,
 };
 #[cfg(windows)]
 use windows as platform;

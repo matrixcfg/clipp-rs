@@ -94,6 +94,17 @@ pub(crate) struct Binding {
     pub(crate) executable: Option<PathBuf>,
 }
 
+// Unlike a liveness check, a failed sync is not evidence that the game ended.
+pub(super) fn game_ended(
+    selection: Option<&Binding>,
+    current_ticket: impl FnOnce(u32) -> Result<Option<Ticket>>,
+) -> bool {
+    selection.is_some_and(|binding| {
+        let ticket = binding.ticket;
+        current_ticket(ticket.xid).is_ok_and(|current| current != Some(ticket))
+    })
+}
+
 impl Binding {
     pub fn alive(&self) -> bool {
         Selector::Window(self.ticket).check().is_ok()
@@ -229,4 +240,23 @@ impl GameFinder {
         }
         Ok(None)
     }
+}
+
+#[test]
+fn automatic_replay_requires_a_confirmed_window_exit() {
+    let ticket = Ticket { xid: 42, id: 7 };
+    let binding = Binding {
+        ticket,
+        executable: None,
+    };
+    let selected = Some(&binding);
+    assert!(!game_ended(selected, |xid| {
+        assert_eq!(xid, ticket.xid);
+        Ok(Some(ticket))
+    }));
+    assert!(game_ended(selected, |_| Ok(None)));
+    let reused = Ticket { id: 8, ..ticket };
+    assert!(game_ended(selected, |_| Ok(Some(reused))));
+    assert!(!game_ended(selected, |_| anyhow::bail!("X11 sync failed")));
+    assert!(!game_ended(None, |_| panic!("no window to query")));
 }

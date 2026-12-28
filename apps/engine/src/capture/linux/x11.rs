@@ -53,6 +53,10 @@ pub(super) fn desktop() -> Result<MutexGuard<'static, Desktop>> {
     Ok(desktop)
 }
 
+pub(super) fn current_ticket(xid: Window) -> Result<Option<Ticket>> {
+    Ok(desktop()?.watched.get(&xid).copied())
+}
+
 impl Desktop {
     fn open() -> Result<Self> {
         let (connection, screen) = x11rb::connect(None)?;
