@@ -40,14 +40,14 @@ def object_path(kind, sender, token):
 
 
 class ScreenCast(dbus.service.Object):
-    def __init__(self, runtime: Path, node, serial):
+    def __init__(self, runtime: Path, video_source):
         dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
         self.bus = dbus.SessionBus()
         self.owner = dbus.service.BusName("org.freedesktop.portal.Desktop", self.bus)
         super().__init__(self.bus, DESKTOP)
         self.remote = runtime / "pipewire-0"
-        self.node = node
-        self.serial = serial
+        self.video_source = video_source
+        self.stale_serial = False
         self.requests = 0
         self.opened = 0
         self.kind = WINDOW
@@ -100,9 +100,11 @@ class ScreenCast(dbus.service.Object):
         properties = dbus.Dictionary(signature="sv")
         if self.kind is not None:
             properties["source_type"] = dbus.UInt32(self.kind)
-        if self.serial is not None:
-            properties["pipewire-serial"] = dbus.UInt64(self.serial)
-        streams = dbus.Array([(dbus.UInt32(self.node), properties)], signature="(ua{sv})")
+        self.video, node, serial = self.video_source(self.requests)
+        if self.stale_serial:
+            serial += 10000
+        properties["pipewire-serial"] = dbus.UInt64(serial)
+        streams = dbus.Array([(dbus.UInt32(node), properties)], signature="(ua{sv})")
         self.token = f"grant-{self.opened}"
         return self.reply(sender, options, {"streams": streams, "restore_token": self.token},
                           defer=self.defer_start)
