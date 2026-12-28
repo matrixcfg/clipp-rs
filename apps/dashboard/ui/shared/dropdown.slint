@@ -21,6 +21,8 @@ export component DropDown inherits Rectangle {
     in property <[string]> model;
     in property <image> toolbar-icon;
     in-out property <int> current-index;
+    // Controlled selections must keep their one-way binding to the owner.
+    in property <bool> controlled;
     in property <length> menu-top: 4px;
     in property <length> menu-bottom: DropdownViewport.height - 4px;
     in property <length> menu-right: DropdownViewport.width - 4px;
@@ -65,7 +67,7 @@ export component DropDown inherits Rectangle {
 
     function choose(index: int) {
         if index >= 0 && index < root.model.length && index != root.current-index {
-            root.current-index = index;
+            if !root.controlled { root.current-index = index; }
             root.selected(index);
         }
     }

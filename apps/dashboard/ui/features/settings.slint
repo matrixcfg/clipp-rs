@@ -157,6 +157,7 @@ export component Settings inherits Rectangle {
                 SettingRow {
                     label: "Capture mode"; last: Store.portal-capture && !Store.remembered-display;
                     if Store.portal-capture: DropDown {
+                        controlled: true;
                         model: ["Desktop", "Window"]; current-index: Store.source-mode == 2 ? 1 : 0;
                         accessible-label: "Capture mode";
                         selected(index) => { Store.select-mode(index == 1 ? 2 : 0); Store.save-settings(); }

@@ -364,14 +364,127 @@ fn needs_notice(event: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Job, settings, storage_fraction, storage_size};
+    use super::{Dashboard, Job, settings, storage_fraction, storage_size};
     use crate::{AppPage, SettingsSection, Store, Theme, app};
-    use clipp_protocol::{AppTheme, Settings};
+    use clipp_protocol::{AppTheme, Choice, Settings, Sources};
     use slint::{
         ComponentHandle,
         platform::{Key, PointerEventButton, WindowEvent},
     };
     use std::sync::mpsc;
+
+    fn dashboard(section: SettingsSection) -> anyhow::Result<Dashboard> {
+        let ui = crate::test_dashboard()?;
+        ui.window().set_size(slint::LogicalSize::new(1170., 760.));
+        ui.set_connected(true);
+        let store = ui.global::<Store>();
+        store.set_page(AppPage::Settings);
+        store.set_settings_section(section);
+        ui.show()?;
+        Ok(ui)
+    }
+
+    fn press(ui: &Dashboard, key: impl Into<slint::SharedString>) {
+        let text = key.into();
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+    }
+
+    fn choose(ui: &Dashboard, x: f32, y: f32, key: Key) {
+        let position = slint::LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        press(ui, key);
+        press(ui, Key::Return);
+    }
+
+    #[test]
+    fn quick_microphone_follows_changes_from_audio_settings() -> anyhow::Result<()> {
+        let ui = dashboard(SettingsSection::Audio)?;
+        let store = ui.global::<Store>();
+        let (tx, requests) = mpsc::channel();
+        store.on_quick_microphone(move |index| tx.send(index).unwrap());
+        let pick_default = || {
+            ui.set_recorder_menu_open(true);
+            let menu = ui.get_video_overlay();
+            choose(&ui, menu.x + 230., menu.y + 229., Key::End);
+        };
+        pick_default();
+        assert_eq!(requests.try_recv(), Ok(1));
+        assert_eq!(store.get_active_microphone(), 0);
+
+        // Confirm the request, then turn the microphone off from Audio while the menu is hidden.
+        ui.set_recorder_menu_open(false);
+        ui.set_mic_index(1);
+        store.set_active_microphone(1);
+        choose(&ui, 800., 250., Key::Home);
+        assert_eq!(ui.get_mic_index(), 0);
+        store.set_active_microphone(ui.get_mic_index());
+        assert!(requests.try_recv().is_err());
+        pick_default();
+        assert_eq!(requests.try_recv(), Ok(1));
+        Ok(())
+    }
+
+    #[test]
+    fn portal_mode_can_be_reselected_after_rollback() -> anyhow::Result<()> {
+        let ui = dashboard(SettingsSection::Capture)?;
+        let store = ui.global::<Store>();
+        let mut sources = Sources {
+            targets: ["display:0", "portal:window"]
+                .map(|id| Choice {
+                    id: id.into(),
+                    label: id.into(),
+                })
+                .into(),
+            ..Default::default()
+        };
+        let saved = Settings::default();
+        settings::populate(&ui, &saved, &mut sources);
+        assert!(store.get_portal_capture());
+        let weak = ui.as_weak();
+        let choices = sources.clone();
+        store.on_select_mode(move |mode| {
+            settings::source_mode(&weak.unwrap(), &choices, mode, None)
+        });
+        let weak = ui.as_weak();
+        let (tx, requests) = mpsc::channel();
+        store.on_save_settings(move || tx.send(weak.unwrap().get_target_index()).unwrap());
+        for attempt in 1..=2 {
+            choose(&ui, 800., 196., Key::End);
+            assert_eq!(requests.try_recv(), Ok(1), "Window selection {attempt}");
+            assert_eq!(store.get_source_mode(), 2);
+            assert!(!ui.get_source_is_window());
+            // A rejected save restores the current recorder settings.
+            settings::populate(&ui, &saved, &mut sources);
+            assert_eq!(ui.get_target_index(), 0);
+            assert_eq!(store.get_source_mode(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn offline_return_keeps_the_custom_game_prompt_for_retry() -> anyhow::Result<()> {
+        let ui = dashboard(SettingsSection::Capture)?;
+        let (tx, requests) = mpsc::channel();
+        ui.on_register_game(move |path, name| tx.send((path, name)).unwrap());
+        ui.invoke_name_custom_game("game.exe".into(), "".into());
+        press(&ui, Key::Return);
+        assert!(requests.try_recv().is_err());
+        press(&ui, "Sample");
+        ui.set_connected(false);
+        press(&ui, Key::Return);
+        assert!(requests.try_recv().is_err());
+        ui.set_connected(true);
+        press(&ui, Key::Return);
+        assert_eq!(requests.try_recv()?, ("game.exe".into(), "Sample".into()));
+        Ok(())
+    }
 
     #[test]
     fn storage_readings_distinguish_missing_from_zero() {

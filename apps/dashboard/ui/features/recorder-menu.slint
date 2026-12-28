@@ -75,6 +75,7 @@ export component RecorderMenu inherits Rectangle {
             padding-left: 10px; padding-right: 6px; height: 38px; spacing: 10px;
             Text { text: "Microphone"; color: Theme.text; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; }
             if !root.recording && Store.preset-mic-label == "": DropDown {
+                controlled: true;
                 y: (parent.height - self.height) / 2; width: 162px; model: Store.mic-options; current-index: Store.active-microphone;
                 menu-top: root.absolute-position.y + 6px; menu-bottom: root.absolute-position.y + root.height - 6px;
                 menu-right: root.absolute-position.x + root.width - 6px;
