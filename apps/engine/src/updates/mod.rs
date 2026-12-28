@@ -42,7 +42,7 @@ use std::{
     time::Duration,
 };
 use tempfile::TempDir;
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 const PREFS: &str = "update-settings.json";
 const PREFS_LIMIT: u64 = 4096;
@@ -143,6 +143,26 @@ pub(crate) fn resume_after_failure(
 struct Progress {
     received: AtomicU64,
     length: AtomicU64,
+}
+
+async fn run_job<T>(
+    phase: Phase,
+    deadline: Instant,
+    mut stop: watch::Receiver<bool>,
+    job: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    const TIMED_OUT: &str = "Update operation timed out";
+    let completed = tokio::select! {
+        biased;
+        _ = stop.changed() => bail!("Update cancelled"),
+        result = tokio::time::timeout_at(deadline, job) => result.context(TIMED_OUT)??,
+    };
+    // Tokio polls the job first. Synchronous preparation can finish in one
+    // poll after the deadline. Drop that result before it can drain capture.
+    if phase == Phase::Installing {
+        ensure!(Instant::now() < deadline, TIMED_OUT);
+    }
+    Ok(completed)
 }
 
 async fn stage(
@@ -302,26 +322,27 @@ impl Updates {
         F: FnOnce(watch::Receiver<bool>, Arc<Progress>) -> T + Send + 'static,
         T: Future<Output = Result<Completion>>,
     {
-        let (cancel, mut stop) = watch::channel(false);
+        let (cancel, stop) = watch::channel(false);
         let events = self.events.clone();
         let progress = Arc::new(Progress::default());
         let active = progress.clone();
-        let worker = thread::Builder::new().name("release-update".into()).spawn(move || {
-            let result = (|| {
-                let run = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-                let result = run.block_on(async {
-                    let job = work(stop.clone(), active);
-                    tokio::select! {
-                        biased;
-                        _ = stop.changed() => bail!("Update cancelled"),
-                        r = tokio::time::timeout(Duration::from_secs(seconds), job) => r.context("Update operation timed out")?,
-                    }
-                });
-                run.shutdown_timeout(Duration::from_millis(100));
-                result
-            })();
-            let _ = events.send(Event::Updated(Box::new(result)));
-        });
+        let worker = thread::Builder::new()
+            .name("release-update".into())
+            .spawn(move || {
+                let result = (|| {
+                    let run = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    let result = run.block_on(async {
+                        let deadline = Instant::now() + Duration::from_secs(seconds);
+                        let job = work(stop.clone(), active);
+                        run_job(phase, deadline, stop, job).await
+                    });
+                    run.shutdown_timeout(Duration::from_millis(100));
+                    result
+                })();
+                let _ = events.send(Event::Updated(Box::new(result)));
+            });
         if let Err(e) = worker {
             let e = anyhow::Error::from(e).context("Start the update worker");
             self.failed(&e);
@@ -440,5 +461,78 @@ impl Updates {
             Err(e) => self.failed(&e),
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn synchronous_preparation_only_hands_off_before_the_deadline() -> Result<()> {
+        let (_cancel, stop) = watch::channel(false);
+        for late in [false, true] {
+            let stage = tempfile::tempdir()?;
+            let path = stage.path().to_owned();
+            let deadline = if late {
+                Instant::now()
+            } else {
+                Instant::now() + Duration::from_secs(120)
+            };
+            let mut ran = false;
+            let prepared = run_job(Phase::Installing, deadline, stop.clone(), async {
+                ran = true;
+                Ok(stage)
+            })
+            .await;
+            assert!(ran);
+            if late {
+                assert_eq!(
+                    prepared.unwrap_err().to_string(),
+                    "Update operation timed out"
+                );
+            } else {
+                let ready = prepared?;
+                assert!(path.is_dir());
+                drop(ready);
+            }
+            assert!(!path.try_exists()?);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelling_preparation_drops_the_job_before_polling_it() -> Result<()> {
+        let (cancel, stop) = watch::channel(false);
+        let stage = tempfile::tempdir()?;
+        let path = stage.path().to_owned();
+        cancel.send_replace(true);
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let result: Result<()> = run_job(Phase::Installing, deadline, stop, async move {
+            drop(stage);
+            panic!("cancelled preparation ran");
+        })
+        .await;
+        assert_eq!(result.unwrap_err().to_string(), "Update cancelled");
+        assert!(!path.try_exists()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_preparation_times_out_and_ready_failures_keep_their_cause() {
+        let (_cancel, stop) = watch::channel(false);
+        let deadline = Instant::now();
+        let pending = std::future::pending::<Result<()>>();
+        let timeout = run_job(Phase::Installing, deadline, stop.clone(), pending).await;
+        assert_eq!(
+            timeout.unwrap_err().to_string(),
+            "Update operation timed out"
+        );
+
+        let failed: Result<()> = run_job(Phase::Installing, deadline, stop, async {
+            bail!("verification failed")
+        })
+        .await;
+        assert_eq!(failed.unwrap_err().to_string(), "verification failed");
     }
 }

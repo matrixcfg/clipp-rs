@@ -13,6 +13,35 @@ fn prepare_test(root: &Path) -> Result<Prepared> {
 }
 
 #[test]
+fn late_preparation_drops_the_staged_bundle_before_recorder_handoff() -> Result<()> {
+    use crate::{
+        runtime::Event,
+        updates::{Completion, Updates},
+    };
+    use clipp_protocol::UpdatePhase;
+
+    let root = tempfile::tempdir()?;
+    let prepared = prepare_test(root.path())?;
+    let staging = prepared.staging.path().to_owned();
+    let installed = prepared.installed.clone();
+    let (events, rx) = std::sync::mpsc::sync_channel(1);
+    let mut updates = Updates::new(root.path(), events);
+    updates.start(UpdatePhase::Installing, 0, move |_, _| async move {
+        Ok(Completion::Prepared(prepared))
+    })?;
+    let Event::Updated(result) = rx.recv_timeout(Duration::from_secs(5))? else {
+        panic!("unexpected event")
+    };
+    assert!(!staging.try_exists()?);
+    assert!(updates.finish(*result).is_none());
+    let status = updates.status();
+    assert_eq!(status.phase, UpdatePhase::Error);
+    assert_eq!(status.message, "Update operation timed out");
+    assert_eq!(fs::read(installed.join("version"))?, b"old");
+    Ok(())
+}
+
+#[test]
 fn disk_image_snapshot_is_private_and_rejects_redirects() -> Result<()> {
     let stage = tempfile::tempdir()?;
     let source = stage.path().join("package");
