@@ -1,7 +1,33 @@
 use super::{App, message};
 use crate::{Dashboard, Shortcuts, features::settings, platform::client::Job};
-use clipp_protocol::{Command, Sources, Status};
-use slint::ComponentHandle;
+use clipp_protocol::{Choice, Command, Sources, Status};
+use slint::{ComponentHandle, SharedString};
+
+#[derive(Default)]
+pub(super) struct PresetDevice {
+    id: Option<String>,
+    // The form appends placeholders after the devices reported by the recorder.
+    reported: usize,
+}
+
+impl PresetDevice {
+    fn label(&self, choices: &[Choice]) -> SharedString {
+        let Some(id) = self.id.as_deref() else {
+            return SharedString::default();
+        };
+        let fallback = if id.is_empty() {
+            "Off"
+        } else {
+            "Preset device"
+        };
+        choices
+            .iter()
+            .take(self.reported)
+            .find(|c| c.id == id)
+            .map_or(fallback, |c| c.label.as_str())
+            .into()
+    }
+}
 
 impl App {
     // Keep the latest queued choice visible across intermediate recorder replies.
@@ -112,28 +138,13 @@ impl App {
         );
         let off = status.capture["preset_mode"] == "off";
         store.set_preset_off(off);
-        let source_label = |key: &str, list: &[clipp_protocol::Choice]| {
-            status.capture[key]
-                .as_str()
-                .map_or_else(Default::default, |id| {
-                    list.iter()
-                        .find(|c| c.id == id)
-                        .map_or(
-                            if id.is_empty() {
-                                "Off"
-                            } else {
-                                "Preset device"
-                            },
-                            |c| c.label.as_str(),
-                        )
-                        .into()
-                })
-        };
-        store.set_preset_mic_label(source_label("preset_microphone", &self.sources.microphones));
-        store.set_preset_system_label(source_label(
-            "preset_system_audio",
-            &self.sources.desktop_audio,
-        ));
+        self.preset_microphone.id = status.capture["preset_microphone"]
+            .as_str()
+            .map(str::to_owned);
+        self.preset_system_audio.id = status.capture["preset_system_audio"]
+            .as_str()
+            .map(str::to_owned);
+        self.refresh_preset_labels(ui);
         let recording = status.capture["recording"].as_bool().unwrap_or(false);
         let replay = status.settings.replay_enabled;
         ui.set_connecting(false);
@@ -164,6 +175,8 @@ impl App {
             }
         }
         if fresh {
+            // A write can succeed even when its follow-up status was lost.
+            self.reconcile_preset_editor(&store);
             message(ui, "");
             if let Some(id) = self.pending_clip.take() {
                 self.open(ui, &id);
@@ -212,12 +225,15 @@ impl App {
                 settings::capture_caption(ui, current, &self.sources);
             }
         }
-        if let Some(n) = status.capture["effective_replay_seconds"].as_u64() {
-            ui.set_replay_duration(n as i32);
-        }
-        if let Some(q) = status.capture["effective_quality"].as_str() {
-            store.set_recording_quality(q.into());
-        }
+        // Save follows the active preset, even when a rejected edit repopulates the form.
+        let seconds = status.capture["effective_replay_seconds"]
+            .as_u64()
+            .unwrap_or(u64::from(current.replay_seconds));
+        ui.set_replay_duration(seconds as i32);
+        store.set_recording_quality(status.capture["effective_quality"].as_str().map_or_else(
+            || format!("{}p · {} FPS", current.height, current.fps).into(),
+            Into::into,
+        ));
         self.sync_pending_settings(ui);
     }
 
@@ -234,9 +250,20 @@ impl App {
 
     pub(super) fn update_sources(&mut self, ui: &Dashboard, sources: Sources) {
         self.sources_checked = Some(std::time::Instant::now());
+        self.preset_microphone.reported = sources.microphones.len();
+        self.preset_system_audio.reported = sources.desktop_audio.len();
         if let Some(settings) = &self.settings {
             settings::update_sources(ui, settings, &mut self.sources, sources);
+        } else {
+            self.sources = sources;
         }
+        self.refresh_preset_labels(ui);
+    }
+
+    fn refresh_preset_labels(&self, ui: &Dashboard) {
+        let store = ui.global::<crate::Store>();
+        store.set_preset_mic_label(self.preset_microphone.label(&self.sources.microphones));
+        store.set_preset_system_label(self.preset_system_audio.label(&self.sources.desktop_audio));
     }
 
     pub(super) fn save_settings(&mut self, ui: &Dashboard) {

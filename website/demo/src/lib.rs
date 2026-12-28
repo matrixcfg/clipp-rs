@@ -53,6 +53,7 @@ pub struct Preview(Dashboard);
 
 #[wasm_bindgen]
 impl Preview {
+    #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(constructor)]
     pub fn launch() -> Result<Preview, JsValue> {
         // Spawn the event loop so winit returns control to the JavaScript host.
