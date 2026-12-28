@@ -323,7 +323,7 @@ impl VerifiedMedia {
         #[cfg(windows)]
         return publish_new(staging, media);
         #[cfg(unix)]
-        publish_or_link(rename_exclusive(staging, media), || {
+        on_unsupported(rename_exclusive(staging, media), || {
             fs::hard_link(staging, media)?;
             self.remove_alias(staging, media)
         })
@@ -493,22 +493,22 @@ pub(crate) fn publish_new(source: &Path, target: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn rename_exclusive(source: &Path, target: &Path) -> rustix::io::Result<()> {
+pub(crate) fn rename_exclusive(source: &Path, target: &Path) -> rustix::io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     renameat_with(CWD, source, CWD, target, RenameFlags::NOREPLACE)
 }
 
 #[cfg(unix)]
-fn publish_or_link(
-    rename: rustix::io::Result<()>,
-    link: impl FnOnce() -> io::Result<()>,
+pub(crate) fn on_unsupported(
+    result: rustix::io::Result<()>,
+    fallback: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     use rustix::io::Errno;
-    match rename {
+    match result {
         Ok(()) => Ok(()),
-        // Never retry conflicts or permission failures with a replacing rename.
+        // Never retry conflicts, permission failures or I/O errors.
         Err(e) if [Errno::NOSYS, Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&e) => {
-            link()
+            fallback()
         }
         Err(e) => Err(e.into()),
     }
@@ -516,7 +516,7 @@ fn publish_or_link(
 
 #[cfg(unix)]
 pub(crate) fn publish_new(source: &Path, target: &Path) -> io::Result<()> {
-    publish_or_link(rename_exclusive(source, target), || {
+    on_unsupported(rename_exclusive(source, target), || {
         fs::hard_link(source, target)?;
         let _ = fs::remove_file(source);
         Ok(())
@@ -534,7 +534,7 @@ mod tests {
         let stage = dir.path().join("stage");
         let target = dir.path().join("target");
         fs::write(&stage, b"saved").unwrap();
-        publish_or_link(rename_exclusive(&stage, &target), || {
+        on_unsupported(rename_exclusive(&stage, &target), || {
             panic!("exclusive rename should not need a hard link")
         })
         .unwrap();
@@ -565,13 +565,13 @@ mod tests {
         fs::write(&stage, b"saved").unwrap();
         let link = || fs::hard_link(&stage, &target);
         for error in [Errno::ACCESS, Errno::EXIST, Errno::IO, Errno::XDEV] {
-            assert!(publish_or_link(Err(error), link).is_err());
+            assert!(on_unsupported(Err(error), link).is_err());
             assert!(!target.exists());
         }
-        publish_or_link(Err(Errno::NOTSUP), link).unwrap();
+        on_unsupported(Err(Errno::NOTSUP), link).unwrap();
         fs::remove_file(&stage).unwrap();
         fs::write(&stage, b"other").unwrap();
-        assert!(publish_or_link(Err(Errno::NOSYS), link).is_err());
+        assert!(on_unsupported(Err(Errno::NOSYS), link).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"saved");
         assert_eq!(fs::read(&stage).unwrap(), b"other");
     }

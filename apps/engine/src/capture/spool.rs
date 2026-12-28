@@ -283,9 +283,11 @@ fn publish_job(dir: &Path, write_intent: impl FnOnce(&Path) -> Result<()>) -> Re
     let mut journal = "intent.new";
     let result = write_intent(&stage).and_then(|()| {
         journal = "intent.json";
+        #[cfg(windows)]
+        crate::storage::publish_new(&stage, dir)?;
         #[cfg(unix)]
-        fs::File::open(&stage)?.sync_all()?;
-        crate::storage::publish_new(&stage, dir).map_err(Into::into)
+        publish_directory(&stage, dir, crate::storage::rename_exclusive)?;
+        Ok(())
     });
     if result.is_err() {
         // Never sweep unexpected entries or touch a competing destination.
@@ -293,6 +295,29 @@ fn publish_job(dir: &Path, write_intent: impl FnOnce(&Path) -> Result<()>) -> Re
         let _ = fs::remove_dir(stage);
     }
     result
+}
+
+#[cfg(unix)]
+fn publish_directory(
+    stage: &Path,
+    dir: &Path,
+    rename: impl FnOnce(&Path, &Path) -> rustix::io::Result<()>,
+) -> std::io::Result<()> {
+    use crate::storage::on_unsupported;
+    // The journal itself is already synced. Some mounts cannot sync directories.
+    on_unsupported(rustix::fs::fsync(fs::File::open(stage)?), || Ok(()))?;
+    on_unsupported(rename(stage, dir), || {
+        // Directories cannot be hard-linked. Reserve the final name exclusively
+        // before moving the synced file. A crash between these two calls can
+        // leave an empty job, which recovery must continue to protect.
+        create_private_dir(dir)?;
+        if let Err(e) = fs::rename(stage.join("intent.json"), dir.join("intent.json")) {
+            let _ = fs::remove_dir(dir);
+            return Err(e);
+        }
+        let _ = fs::remove_dir(stage);
+        Ok(())
+    })
 }
 
 fn read_intent(dir: &Path) -> Result<Intent> {
@@ -1605,6 +1630,55 @@ mod tests {
         assert_eq!(saved.intent.timestamps_ms, job.intent.timestamps_ms);
         assert_eq!(saved.intent.timestamps_ms.last(), Some(&4_096_000));
         assert!(saved.bookmark(4101.).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn job_creation_first_appears_under_an_unmanaged_name() -> Result<()> {
+        use rustix::fs::inotify::{self, CreateFlags, Reader, WatchFlags};
+
+        let jobs = tempfile::tempdir()?;
+        let events = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)?;
+        inotify::add_watch(&events, jobs.path(), WatchFlags::CREATE)?;
+        Job::create(jobs.path(), "Session", id(), 4, None, None)?;
+
+        // Inspect the first mkdir without racing the writer or waiting for events.
+        let mut buf = [std::mem::MaybeUninit::uninit(); 512];
+        let mut reader = Reader::new(events, &mut buf);
+        assert!(!managed_job(reader.next()?.file_name().unwrap().to_str()?));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_unsupported_directory_renames_reserve_a_fresh_job() -> Result<()> {
+        use rustix::io::Errno;
+
+        let root = tempfile::tempdir()?;
+        let stage = root.path().join("stage");
+        let dir = root.path().join("Session-a-b-c");
+        create_private_dir(&stage)?;
+        let publish = |error| publish_directory(&stage, &dir, |_, _| Err(error));
+
+        // A failed journal move must release only the empty reservation.
+        let err = publish(Errno::INVAL).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(!dir.exists());
+        let intent: Intent = serde_json::from_str(r#"{"run":"1-2-3","start":4,"end":null}"#)?;
+        persist(&stage, &intent)?;
+        for error in [Errno::EXIST, Errno::ACCESS, Errno::PERM, Errno::IO] {
+            let err = publish(error).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(error.raw_os_error()));
+            assert!(!dir.exists());
+        }
+        fs::create_dir(&dir)?;
+        let err = publish(Errno::NOTSUP).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        fs::remove_dir(&dir)?;
+        publish(Errno::INVAL)?;
+        assert!(!stage.exists());
+        assert_eq!(Job::load(dir)?.intent.start, 4);
         Ok(())
     }
 

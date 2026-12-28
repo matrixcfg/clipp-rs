@@ -9,6 +9,8 @@ pub(crate) mod settings;
 mod tests;
 mod video;
 pub(crate) use files::publish_new;
+#[cfg(unix)]
+pub(crate) use files::{on_unsupported, rename_exclusive};
 
 use anyhow::Context;
 use clipp_protocol::Clip;
