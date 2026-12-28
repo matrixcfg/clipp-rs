@@ -37,12 +37,46 @@ fn running(process: &OwnedHandle) -> bool {
     unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_TIMEOUT }
 }
 
+fn elapsed_frames(elapsed: Duration) -> u64 {
+    (elapsed.as_nanos() * u128::from(RATE) / 1_000_000_000) as u64
+}
+
+fn decode_packet(data: &[u8], info: wasapi::BufferInfo, epoch: u64, acquired: Duration) -> Packet {
+    let frames = data.chunks_exact(size_of::<Stereo>());
+    let (start, skip) = if info.flags.timestamp_error || info.timestamp < epoch {
+        // The read completes at the end of the fallback interval. Discard any
+        // leading frames before the recording origin instead of shifting them.
+        let end = elapsed_frames(acquired);
+        let len = frames.len() as u64;
+        (end.saturating_sub(len), len.saturating_sub(end) as usize)
+    } else {
+        ((info.timestamp - epoch) * u64::from(RATE) / 10_000_000, 0)
+    };
+    let samples = frames
+        .skip(skip)
+        .map(|p| {
+            [
+                f32::from_le_bytes(p[..4].try_into().unwrap()),
+                f32::from_le_bytes(p[4..].try_into().unwrap()),
+            ]
+        })
+        .collect();
+    Packet { start, samples }
+}
+
 struct Pending {
     gain: f32,
     packets: VecDeque<Packet>,
 }
 
 impl Pending {
+    fn truncate_at(&mut self, cutoff: u64) {
+        self.packets.retain_mut(|p| {
+            p.samples.truncate(cutoff.saturating_sub(p.start) as usize);
+            !p.samples.is_empty()
+        });
+    }
+
     fn mix(&mut self, start: u64, output: &mut [Stereo], level: u8) {
         mix_packets(
             &mut self.packets,
@@ -59,11 +93,10 @@ fn retire_exited<T>(
     sources: &mut HashMap<u32, (T, Pending)>,
     draining: &mut Vec<Pending>,
     running: impl Fn(&T) -> bool,
-    now: u64,
+    cutoff: u64,
 ) {
     for (_, (_, mut pending)) in sources.extract_if(|_, (source, _)| !running(source)) {
-        // A bad timestamp in the future must not keep a retired queue alive.
-        pending.packets.retain(|p| p.start <= now);
+        pending.truncate_at(cutoff);
         if !pending.packets.is_empty() {
             draining.push(pending);
         }
@@ -320,52 +353,50 @@ impl ProcessMix {
             &mut self.sources,
             &mut self.draining,
             |source| running(&source.process),
-            (self.origin.elapsed().as_secs_f64() * f64::from(RATE)) as u64,
+            elapsed_frames(self.origin.elapsed()),
         );
         if let Some(matches) = matches {
             self.refresh_sources(matches)?;
             self.refresh = Instant::now() + Duration::from_secs(2);
         }
         for (source, pending) in self.sources.values_mut() {
+            // Exit during polling must use this block's cutoff, even though
+            // the next pass will detach the client from the PID map.
+            let live = |pending: &mut Pending| {
+                let alive = running(&source.process);
+                if !alive {
+                    pending.truncate_at(elapsed_frames(self.origin.elapsed()));
+                }
+                alive
+            };
             for _ in 0..32 {
-                if !running(&source.process) {
+                if !live(pending) {
                     break;
                 }
                 let frames = match source.capture.get_next_packet_size() {
+                    _ if !live(pending) => break,
                     Ok(None | Some(0)) => break,
-                    _ if !running(&source.process) => break,
                     Ok(Some(frames)) => frames as usize,
                     Err(error) => return Err(error.into()),
                 };
                 ensure!(frames <= RATE as usize, "Oversized WASAPI packet");
-                self.scratch.resize(frames * 8, 0);
+                self.scratch.resize(frames * size_of::<Stereo>(), 0);
                 let packet = source.capture.read_from_device(&mut self.scratch);
-                if !running(&source.process) {
+                let acquired = self.origin.elapsed();
+                if !live(pending) {
                     break;
                 }
                 let (n, info) = packet?;
-                let position = if info.flags.timestamp_error || info.timestamp < self.epoch {
-                    (self.origin.elapsed().as_secs_f64() * f64::from(RATE)) as u64
-                } else {
-                    (info.timestamp - self.epoch) * u64::from(RATE) / 10_000_000
-                };
                 if !info.flags.silent && n > 0 {
-                    let samples = self.scratch[..n as usize * 8]
-                        .chunks_exact(8)
-                        .map(|p| {
-                            [
-                                f32::from_le_bytes(p[..4].try_into().unwrap()),
-                                f32::from_le_bytes(p[4..].try_into().unwrap()),
-                            ]
-                        })
-                        .collect();
+                    let data = &self.scratch[..n as usize * size_of::<Stereo>()];
+                    let packet = decode_packet(data, info, self.epoch, acquired);
+                    if packet.samples.is_empty() {
+                        continue;
+                    }
                     if pending.packets.len() >= 64 {
                         pending.packets.pop_front();
                     }
-                    pending.packets.push_back(Packet {
-                        start: position,
-                        samples,
-                    });
+                    pending.packets.push_back(packet);
                 }
             }
             pending.mix(start, output, level);
@@ -381,6 +412,58 @@ impl ProcessMix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retirement_keeps_only_the_frames_before_the_exclusive_cutoff() {
+        let packet = |start| Packet {
+            start,
+            samples: (0..480).map(|i| [i as f32, -(i as f32) - 1.]).collect(),
+        };
+        let old = Pending {
+            gain: 1.,
+            packets: VecDeque::from([packet(48_000), packet(48_064), packet(48_096)]),
+        };
+        let mut sources = HashMap::from([(7, (false, old))]);
+        let mut draining = Vec::new();
+        retire_exited(&mut sources, &mut draining, |&alive| alive, 48_096);
+
+        let mut output = [[0.; 2]; 480];
+        let (first, rest) = output.split_at_mut(80);
+        draining[0].mix(48_000, first, 100);
+        draining[0].mix(48_080, rest, 100);
+        for (i, frame) in output[..96].iter().enumerate() {
+            assert_eq!(*frame, [i as f32, -(i as f32) - 1.]);
+        }
+        assert!(output[96..].iter().all(|s| *s == [0.; 2]));
+        assert!(draining[0].packets.is_empty());
+    }
+
+    #[test]
+    fn fallback_ends_at_acquisition_and_preserves_stereo_frames() {
+        let data: Vec<_> = (0..480)
+            .flat_map(|i| [i as f32, -(i as f32)])
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let mut info = wasapi::BufferInfo::none();
+        let epoch = 10_000_000;
+        info.timestamp = epoch + 10_000_000;
+        let acquired = Duration::from_millis(1002);
+        assert_eq!(decode_packet(&data, info, epoch, acquired).start, 48_000);
+
+        info.flags.timestamp_error = true;
+        let packet = decode_packet(&data, info, epoch, acquired);
+        assert_eq!(packet.start, 47_616);
+        assert_eq!(packet.samples.len(), 480);
+        assert_eq!(packet.samples[479], [479., -479.]);
+
+        info.flags.timestamp_error = false;
+        info.timestamp = epoch - 1;
+        let packet = decode_packet(&data, info, epoch, Duration::from_millis(2));
+        assert_eq!(packet.start, 0);
+        assert_eq!(packet.samples.len(), 96);
+        assert_eq!(packet.samples[0], [384., -384.]);
+        assert_eq!(packet.samples[95], [479., -479.]);
+    }
 
     #[test]
     fn exited_process_drains_once_across_refresh_and_pid_reuse() -> Result<()> {
