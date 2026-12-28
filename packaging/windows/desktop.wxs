@@ -92,8 +92,7 @@
           </Directory>
         </Directory>
       </Directory>
-      <?endif?>
-      <?ifndef QaNamespace?>
+      <?else?>
       <Directory Id="ProgramMenuFolder"/>
       <Directory Id="DesktopFolder"/>
       <?endif?>

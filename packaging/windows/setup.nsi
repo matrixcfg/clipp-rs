@@ -98,6 +98,18 @@ VIAddVersionKey /LANG=1033 "FileDescription" "clipp-rs Setup"
     Call ${Prefix}ParseOptions
 !macroend
 
+!macro FinishSetup
+finish:
+    SetErrorLevel $Result
+    StrCmp $Result 0 done
+    StrCmp $Result 3010 reboot
+    StrCmp $Result 1641 reboot
+    Abort
+reboot:
+    SetRebootFlag true
+done:
+!macroend
+
 !ifdef BUILD_UNINSTALLER
 Section
     WriteUninstaller "$EXEDIR\Uninstall.exe"
@@ -163,15 +175,7 @@ retry:
     !insertmacro RunSetup 'uninstall "$Previous" $EraseArg'
     StrCmp $Result 32 0 finish
     MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Choose Quit clipp-rs from the notification area and wait for your recordings to finish saving, then click Retry." /SD IDCANCEL IDRETRY retry
-finish:
-    SetErrorLevel $Result
-    StrCmp $Result 0 done
-    StrCmp $Result 3010 reboot
-    StrCmp $Result 1641 reboot
-    Abort
-reboot:
-    SetRebootFlag true
-done:
+    !insertmacro FinishSetup
 SectionEnd
 !else
 !insertmacro ParseOptions ""
@@ -208,15 +212,7 @@ retry:
         StrCmp $Result 32 0 finish
         MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Choose Quit clipp-rs from the notification area and wait for your recordings to finish saving, then click Retry." /SD IDCANCEL IDRETRY retry
     ${EndIf}
-finish:
-    SetErrorLevel $Result
-    StrCmp $Result 0 done
-    StrCmp $Result 3010 reboot
-    StrCmp $Result 1641 reboot
-    Abort
-reboot:
-    SetRebootFlag true
-done:
+    !insertmacro FinishSetup
 SectionEnd
 Section /o "Create a desktop shortcut" SecDesktop
 SectionEnd
@@ -278,7 +274,6 @@ Function .onInit
     ${If} $Mode == uninstall
         StrCmp $DesktopArg "" 0 invalid
         StrCmp $StartupArg "" 0 invalid
-        InitPluginsDir
         SetOutPath "$PLUGINSDIR"
         File /oname=Uninstall.exe "${BUILD_DIR}\Uninstall.exe"
         SetOutPath "$SYSDIR"
