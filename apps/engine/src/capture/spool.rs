@@ -274,6 +274,27 @@ fn persist(dir: &Path, intent: &Intent) -> Result<()> {
     fs::rename(stage_intent(dir, intent)?, dir.join("intent.json"))?;
     Ok(())
 }
+
+fn publish_job(dir: &Path, write_intent: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    // Recovery must treat every managed name as a possible save, even if
+    // its journal is unreadable. Keep the first checkpoint private until ready.
+    let stage = dir.with_file_name(format!(".creating-{}", id()));
+    create_private_dir(&stage)?;
+    let mut journal = "intent.new";
+    let result = write_intent(&stage).and_then(|()| {
+        journal = "intent.json";
+        #[cfg(unix)]
+        fs::File::open(&stage)?.sync_all()?;
+        crate::storage::publish_new(&stage, dir).map_err(Into::into)
+    });
+    if result.is_err() {
+        // Never sweep unexpected entries or touch a competing destination.
+        let _ = fs::remove_file(stage.join(journal));
+        let _ = fs::remove_dir(stage);
+    }
+    result
+}
+
 fn read_intent(dir: &Path) -> Result<Intent> {
     const LIMIT: u64 = 128 * 1024;
     let mut bytes = Vec::new();
@@ -356,7 +377,6 @@ impl Job {
         game: Option<String>,
     ) -> Result<Self> {
         let dir = base.join(format!("{kind}-{}", id()));
-        fs::create_dir(&dir)?;
         let intent = Intent {
             game,
             run,
@@ -366,7 +386,7 @@ impl Job {
             output: None,
             bookmarks_published: false,
         };
-        persist(&dir, &intent)?;
+        publish_job(&dir, |stage| persist(stage, &intent))?;
         Ok(Self {
             dir,
             intent,
@@ -1589,6 +1609,61 @@ mod tests {
     }
 
     #[test]
+    fn failed_initial_intent_does_not_block_updates_or_run_cleanup() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let jobs = root.path().join("spool/jobs");
+        let run = root.path().join("spool/runs/1-2-3");
+        fs::create_dir_all(&jobs)?;
+        fs::create_dir_all(&run)?;
+        let dir = jobs.join("Session-a-b-c");
+        let intent: Intent = serde_json::from_str(r#"{"run":"1-2-3","start":0,"end":null}"#)?;
+        let mut blocked = PathBuf::new();
+        let result = publish_job(&dir, |stage| {
+            assert!(!dir.exists());
+            // Block the first rename after the journal has been synced.
+            blocked = stage.join("intent.json");
+            fs::create_dir(&blocked)?;
+            persist(stage, &intent)
+        });
+        assert!(result.is_err());
+        let capture = crate::capture::Capture::new(root.path().into(), root.path().into())?;
+        assert!(!run.exists());
+        capture.check_update_exports(false)?;
+        capture.check_update_exports(true)?;
+        assert!(!dir.exists());
+        assert!(blocked.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn initial_intent_cannot_replace_a_competing_job() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let jobs = root.path().join("spool/jobs");
+        fs::create_dir_all(&jobs)?;
+        let dir = jobs.join("Clip-a-b-c");
+        let job = Job::create(&jobs, "Clip", id(), 4, Some(4.5), None)?;
+        fs::write(job.dir.join(Segments::Transport.part(4)), b"pinned")?;
+        let result = publish_job(&dir, |stage| {
+            persist(stage, &job.intent)?;
+            fs::create_dir(&dir)?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(fs::read_dir(&dir)?.next().is_none());
+        assert_eq!(fs::read_dir(&jobs)?.count(), 2);
+
+        // A legacy writer interrupted in the managed directory still needs protection.
+        fs::write(dir.join("intent.new"), b"{")?;
+        let capture = crate::capture::Capture::new(root.path().into(), root.path().into())?;
+        assert!(capture.jobs[0].ready());
+        assert_eq!(capture.jobs[0].dir, job.dir);
+        assert_eq!(capture.jobs[0].intent.end, Some(4.5));
+        assert!(capture.check_update_exports(false).is_err());
+        assert_eq!(fs::read(dir.join("intent.new"))?, b"{");
+        Ok(())
+    }
+
+    #[test]
     fn failed_checkpoint_rolls_back_to_the_recoverable_intent() -> Result<()> {
         let parent = tempfile::tempdir()?;
         let mut job = Job::create(parent.path(), "Session", id(), 0, None, None)?;
@@ -1612,11 +1687,16 @@ mod tests {
 
     #[test]
     fn recovery_bounds_intent_size_and_bookmark_count() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("clipp-intent-{}", id()));
-        fs::create_dir(&dir)?;
+        let parent = tempfile::tempdir()?;
+        let dir = parent.path();
         let path = dir.join("intent.json");
-        fs::write(&path, vec![b' '; 128 * 1024 + 1])?;
-        assert!(read_intent(&dir).is_err());
+        let mut bytes = br#"{"run":"1-2-3","start":0,"end":2}"#.to_vec();
+        bytes.resize(128 * 1024, b' ');
+        fs::write(&path, &bytes)?;
+        read_intent(dir)?;
+        bytes.push(b' ');
+        fs::write(&path, bytes)?;
+        assert!(read_intent(dir).is_err());
         let intent = Intent {
             game: None,
             run: id(),
@@ -1627,9 +1707,8 @@ mod tests {
             bookmarks_published: false,
         };
         fs::write(path, serde_json::to_vec(&intent)?)?;
-        assert!(read_intent(&dir).is_err());
-        fs::remove_dir_all(dir)?;
-        Ok(())
+        assert!(read_intent(dir).is_err());
+        parent.close().map_err(Into::into)
     }
 
     #[test]
@@ -1783,25 +1862,23 @@ mod tests {
 
     #[test]
     fn out_of_space_preserves_linked_gops_and_restartable_intent() -> Result<()> {
-        let parent = std::env::temp_dir().join(format!("clipp-space-{}", id()));
-        fs::create_dir(&parent)?;
+        let root = tempfile::tempdir()?;
+        let parent = root.path();
         let run = parent.join("input");
         fs::create_dir(&run)?;
         fs::write(run.join(Segments::Transport.part(4)), b"encoded segment")?;
-        let mut job = Job::create(&parent, "Clip", id(), 4, Some(4.5), Some("Fixture".into()))?;
+        let mut job = Job::create(parent, "Clip", id(), 4, Some(4.5), Some("Fixture".into()))?;
         job.pin(&run, 5)?;
         fs::remove_dir_all(run)?;
-        let err = export_with_capacity(&job.dir, &parent, &parent, 1).unwrap_err();
+        let err = export_with_capacity(&job.dir, parent, parent, 1).unwrap_err();
         assert!(format!("{err:#}").contains("Insufficient free space"));
         assert_eq!(
             fs::read(job.dir.join(Segments::Transport.part(4)))?,
             b"encoded segment"
         );
-        assert_eq!(Job::load(job.dir.clone())?.intent.end, Some(4.5));
-        assert_eq!(
-            Job::load(job.dir.clone())?.intent.game.as_deref(),
-            Some("Fixture")
-        );
+        let saved = Job::load(job.dir.clone())?;
+        assert_eq!(saved.intent.end, Some(4.5));
+        assert_eq!(saved.intent.game.as_deref(), Some("Fixture"));
         assert!(
             !parent
                 .join(format!(
@@ -1810,7 +1887,6 @@ mod tests {
                 ))
                 .exists()
         );
-        fs::remove_dir_all(parent)?;
-        Ok(())
+        root.close().map_err(Into::into)
     }
 }
