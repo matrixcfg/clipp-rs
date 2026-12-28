@@ -45,6 +45,19 @@ fn shared_capture_key(
     }
 }
 
+fn resume_after_update_failure(
+    commit: Result<()>,
+    resume: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let Err(update) = commit else {
+        return Ok(());
+    };
+    match resume() {
+        Ok(()) => Err(update),
+        Err(restart) => Err(update.context(format!("Could not resume recording ({restart:#})"))),
+    }
+}
+
 struct Engine {
     game_finder: crate::capture::GameFinder,
     selected_window: Option<std::sync::Arc<Binding>>,
@@ -124,7 +137,10 @@ impl Engine {
             self.media.flush()?;
             handoff.commit()
         })();
-        if commit.is_err() && prior.active {
+        if !prior.active {
+            return commit;
+        }
+        resume_after_update_failure(commit, || {
             let (settings, _) = effective(&self.settings, self.selected_window.as_deref());
             self.capture
                 .start(&settings, self.selected_window.as_deref())
@@ -132,8 +148,8 @@ impl Engine {
             if prior.recording {
                 self.capture.start_session()?;
             }
-        }
-        commit
+            Ok(())
+        })
     }
     fn note(&mut self, text: String) {
         // Keep the reason recording stopped visible after a recovered session is indexed.
@@ -414,6 +430,20 @@ pub(crate) fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_recovery_details_survive_recording_restart_failure() -> Result<()> {
+        resume_after_update_failure(Ok(()), || panic!("restart after successful update"))?;
+        let update = anyhow::anyhow!("Previous AppImage at backup").context("Rollback failed");
+        let error = resume_after_update_failure(Err(update), || {
+            Err(anyhow::anyhow!("source lost").context("Replay paused"))
+        })
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("Rollback failed: Previous AppImage at backup"));
+        assert!(message.contains("Replay paused: source lost"));
+        Ok(())
+    }
 
     #[test]
     fn shared_key_reports_each_requested_action() {
