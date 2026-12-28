@@ -3,6 +3,9 @@ use anyhow::{Result, bail, ensure};
 use clipp_protocol::{Encoding, Settings, VideoFormat};
 use serde::{Deserialize, Serialize};
 
+// Preserve scRGB until the selected frame reaches the HDR converter.
+const SCRGB_DOWNLOAD: &str = ":output_fmt=rgbaf16,hwdownload,format=rgbaf16le";
+
 /// Private worker request. Only pass recording parameters to the child,
 /// leaving device names, key bindings and library paths in the controller.
 #[derive(Serialize, Deserialize)]
@@ -69,9 +72,7 @@ impl WorkerConfig {
             let source = display.source(self.capture_cursor, self.fps * 2);
             let rotation = display.rotation;
             if self.encoding.format.hdr() {
-                return format!(
-                    "{source}:output_fmt=rgbaf16,hwdownload,format=rgbaf16le{rotation}"
-                );
+                return format!("{source}{SCRGB_DOWNLOAD}{rotation}");
             }
             if rotation.is_empty() && matches!(self.device.as_str(), "nvenc" | "amf") {
                 // The video processor resizes the selected texture while converting to NV12.
@@ -119,8 +120,7 @@ pub(super) fn encoder(format: VideoFormat, device: &str) -> Result<String> {
 /// and cross-device fallbacks need a host frame with the right plane layout.
 fn conversion(format: VideoFormat, device: &str) -> String {
     if format.hdr() {
-        // Preserve scRGB until the selected frame reaches the HDR converter.
-        return ":output_fmt=rgbaf16,hwdownload,format=rgbaf16le".into();
+        return SCRGB_DOWNLOAD.into();
     }
     if matches!(device, "nvenc" | "amf") {
         return String::new();
@@ -141,15 +141,75 @@ fn software_layout(format: VideoFormat, device: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{candidates, desktop::Desktop};
     use super::*;
+
+    const DISPLAY: Desktop = Desktop {
+        adapter: 1,
+        output: 2,
+        rotation: "",
+    };
+
+    #[test]
+    fn only_sdr_retries_conversion_before_switching_encoders() {
+        let settings = |encoder: &str, format| Settings {
+            encoder: encoder.into(),
+            encoding: Some(Encoding {
+                format,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for format in [VideoFormat::H264, VideoFormat::Hevc, VideoFormat::Av1] {
+            assert_eq!(candidates(&settings("amf", format)), ["amf", "amf-nv12"]);
+            assert_eq!(
+                candidates(&settings("nvenc", format)),
+                ["nvenc", "nvenc-nv12"]
+            );
+            assert_eq!(
+                candidates(&settings("auto", format)),
+                ["nvenc", "nvenc-nv12", "amf", "amf-nv12", "qsv", "software"]
+            );
+        }
+        for format in [VideoFormat::HevcHdr, VideoFormat::Av1Hdr] {
+            assert_eq!(candidates(&settings("amf", format)), ["amf"]);
+            assert_eq!(candidates(&settings("nvenc", format)), ["nvenc"]);
+            assert_eq!(
+                candidates(&settings("auto", format)),
+                ["nvenc", "amf", "qsv", "software"]
+            );
+        }
+    }
+
+    #[test]
+    fn manual_amf_retries_with_host_nv12_on_the_same_source_and_codec() -> Result<()> {
+        let settings = Settings {
+            encoder: "amf".into(),
+            ..Default::default()
+        };
+        let attempts = candidates(&settings);
+        let [gpu, cpu] = attempts.as_slice() else {
+            panic!("missing AMF retry")
+        };
+        for display in [None, Some(DISPLAY)] {
+            let graph = |device| {
+                WorkerConfig::new(&settings, Selector::Display(42), device, 0).graph(display)
+            };
+            let first = graph(gpu);
+            let retry = graph(cpu);
+            assert!(!first.contains("hwdownload"));
+            assert!(retry.starts_with(&format!("{first},hwdownload,format=bgra,scale=")));
+            assert!(retry.contains("out_color_matrix=bt709,format=nv12"));
+        }
+        for format in [VideoFormat::H264, VideoFormat::Hevc, VideoFormat::Av1] {
+            assert_eq!(encoder(format, gpu)?, encoder(format, cpu)?);
+            assert_eq!(encoder(format, cpu)?, format!("{}_amf", format.codec()));
+        }
+        Ok(())
+    }
 
     #[test]
     fn display_sources_preserve_cursor_rate_and_encoder_layout() {
-        let desktop = super::super::desktop::Desktop {
-            adapter: 1,
-            output: 2,
-            rotation: "",
-        };
         let mut config = WorkerConfig::new(&Settings::default(), Selector::Display(42), "nvenc", 0);
         config.width = 1280;
         config.height = 720;
@@ -160,23 +220,32 @@ mod tests {
             "gfxcapture=hmonitor=42:capture_cursor=false:max_framerate=120:width=1280:height=720:resize_mode=scale_aspect:premultiplied=1"
         );
         assert_eq!(
-            config.graph(Some(desktop)),
+            config.graph(Some(DISPLAY)),
             "ddagrab=output_idx=2:draw_mouse=0:framerate=120"
         );
         config.capture_cursor = true;
         config.device = "nvenc-nv12".into();
-        let fallback = config.graph(Some(desktop));
+        let fallback = config.graph(Some(DISPLAY));
         assert!(fallback.contains("draw_mouse=1"));
         assert!(fallback.contains("scale=1280:720:force_original_aspect_ratio=decrease"));
         assert!(fallback.contains("format=nv12,pad=1280:720"));
         config.encoding.format = VideoFormat::HevcHdr;
-        for display in [None, Some(desktop)] {
+        for display in [None, Some(DISPLAY)] {
             assert!(
                 config
                     .graph(display)
                     .ends_with(":output_fmt=rgbaf16,hwdownload,format=rgbaf16le")
             );
         }
+        let rotated = Desktop {
+            rotation: ",transpose=clock",
+            ..DISPLAY
+        };
+        assert!(
+            config
+                .graph(Some(rotated))
+                .ends_with(":output_fmt=rgbaf16,hwdownload,format=rgbaf16le,transpose=clock")
+        );
     }
 
     #[test]

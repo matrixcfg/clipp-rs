@@ -7,7 +7,6 @@
 #include <libavfilter/buffersink.h>
 #include <libavformat/avformat.h>
 #include <libavutil/hwcontext_d3d11va.h>
-#include <libavutil/opt.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
