@@ -150,6 +150,13 @@ BY_HANDLE_FILE_INFORMATION inspect(HANDLE h, const fs::path& expected, bool dire
     return i;
 }
 
+wstring file_identity(HANDLE h, const fs::path& path, bool directory = false) {
+    auto info = inspect(h, path, directory);
+    wchar_t id[40]{};
+    swprintf_s(id, L"%08lX-%08lX%08lX", info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow);
+    return id;
+}
+
 Handle open_checked(const fs::path& path, bool dir, DWORD access, DWORD sharing) {
     Handle h(CreateFileW(path.c_str(), access, sharing, nullptr, OPEN_EXISTING,
                          FILE_FLAG_OPEN_REPARSE_POINT | (dir ? FILE_FLAG_BACKUP_SEMANTICS : 0), nullptr));
@@ -220,12 +227,7 @@ struct Lease {
         new_file = err != ERROR_ALREADY_EXISTS;
         inspect(file.get(), lock, false);
     }
-    wstring identity() const {
-        auto i = inspect(root.get(), path, true);
-        wchar_t id[40]{};
-        swprintf_s(id, L"%08lX-%08lX%08lX", i.dwVolumeSerialNumber, i.nFileIndexHigh, i.nFileIndexLow);
-        return id;
-    }
+    wstring identity() const { return file_identity(root.get(), path, true); }
     ~Lease() {
         if (new_file && file) {
             FILE_DISPOSITION_INFO remove{TRUE};
@@ -443,12 +445,6 @@ wstring msi_arg(const wchar_t* name, const fs::path& path) {
     return L" " + wstring(name) + L"=\"" + path.native() + L"\"";
 }
 constexpr wchar_t desktop_record[] = L"DesktopReceipt";
-wstring file_identity(HANDLE h, const fs::path& path) {
-    auto info = inspect(h,path,false);
-    wchar_t id[40]{};
-    swprintf_s(id,L"%08lX-%08lX%08lX",info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow);
-    return id;
-}
 void unlink_shortcut(Handle& file) {
     FILE_DISPOSITION_INFO_EX remove{FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS};
     if (!SetFileInformationByHandle(file.get(),FileDispositionInfoEx,&remove,sizeof(remove)))
@@ -520,7 +516,7 @@ struct DesktopPublication {
             }
             if (!FlushFileBuffers(output.get())) fail(L"Could not save the desktop shortcut.",GetLastError());
             if (previous) unlink_shortcut(previous);
-            auto name = path.native();
+            const auto& name = path.native();
             alignas(FILE_RENAME_INFO) std::array<BYTE,sizeof(FILE_RENAME_INFO) + MAX_PATH*sizeof(wchar_t)> buffer{};
             auto rename = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
             rename->FileNameLength = static_cast<DWORD>(name.size()*sizeof(wchar_t));
@@ -561,8 +557,8 @@ void cleanup_desktop(const wstring& record) {
 }
 wstring shell_options(const Installed& old, const fs::path& target, const fs::path& scratch,
                       bool desktop, bool startup, bool installing, DesktopPublication& publication) {
-    auto shell = known(FOLDERID_LocalAppData) / L"clipp-rs-installer-tests" / slug;
-    auto programs = SETUP_QA ? shell / L"Programs" : known(FOLDERID_Programs);
+    auto programs = SETUP_QA ? known(FOLDERID_LocalAppData) / L"clipp-rs-installer-tests" / slug / L"Programs"
+                             : known(FOLDERID_Programs);
     wstring run_key = SETUP_QA ? L"Software\\clipp-rs-installer-tests\\" + slug + L"\\Run" :
                                  L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     auto run = value(run_key, slug);
@@ -656,7 +652,7 @@ wstring shell_options(const Installed& old, const fs::path& target, const fs::pa
 
 void collect_erase(const fs::path& dir, const fs::path& lease_path, std::vector<Handle>& nodes) {
     for (const auto& entry : fs::directory_iterator(dir)) {
-        auto p = entry.path();
+        const auto& p = entry.path();
         if (eq(p.native(),lease_path.native())) continue;
         auto a = attrs(p);
         bool subdir = (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -760,7 +756,6 @@ int personal_setup() {
 }
 
 int run(const std::vector<wstring>& args) {
-    if (args.empty()) fail(L"Missing setup action.",ERROR_INVALID_PARAMETER);
     const auto& action = args.front();
     if (action == L"personal") return personal_setup();
     fs::path data = known(FOLDERID_LocalAppData) / slug;
@@ -887,7 +882,7 @@ int dispatch(stack_t& slot) {
             slot.next = entry->next;
             GlobalFree(entry);
         }
-        checking_directory = !args.empty() && args.front() == L"check";
+        checking_directory = args.front() == L"check";
         if (!interactive && !eq(slot.text,L"silent")) fail(L"Invalid setup mode.");
         if (FAILED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED))) fail(L"Could not initialize Windows Shell.");
         struct ComGuard { ~ComGuard(){ CoUninitialize(); } } com;
