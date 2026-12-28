@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, bail};
-use clipp_protocol::{APPLICATION_AUDIO, Choice, Preferences, RecordingOptions, Settings};
+use clipp_protocol::{
+    APPLICATION_AUDIO, ApplicationAudio, Choice, Preferences, RecordingOptions, Settings,
+};
 use cpal::{
     Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -24,12 +26,12 @@ const RATE: u32 = 48_000;
 const BLOCK: usize = 480;
 type Stereo = [f32; 2];
 
-fn devices(output: bool) -> Result<Vec<Device>> {
+fn devices(output: bool) -> Result<impl Iterator<Item = Device>> {
     let host = cpal::default_host();
     Ok(if output {
-        host.output_devices()?.collect()
+        host.output_devices()?
     } else {
-        host.input_devices()?.collect()
+        host.input_devices()?
     })
 }
 
@@ -50,7 +52,7 @@ pub(super) fn choices(output: bool) -> Vec<Choice> {
             label: "Specific applications".into(),
         });
     }
-    for device in devices(output).unwrap_or_default() {
+    for device in devices(output).into_iter().flatten() {
         if let Ok(name) = device.name()
             && !list.iter().any(|e| e.id == name)
         {
@@ -169,7 +171,7 @@ fn stream<T>(
     talk_key: u16,
 ) -> Result<Stream>
 where
-    T: SizedSample + Sample,
+    T: SizedSample,
     f32: FromSample<T>,
 {
     let channels = cfg.channels as usize;
@@ -228,9 +230,7 @@ impl Input {
                 host.default_input_device()
             }
         } else {
-            devices(output)?
-                .into_iter()
-                .find(|d| d.name().ok().as_deref() == Some(name))
+            devices(output)?.find(|d| d.name().ok().as_deref() == Some(name))
         }
         .with_context(|| format!("Audio endpoint '{name}' is unavailable"))?;
         let native = if output {
@@ -243,7 +243,6 @@ impl Input {
         let stream = match native.sample_format() {
             SampleFormat::F32 => stream::<f32>(&device, &cfg, tx, origin, failure, key),
             SampleFormat::I16 => stream::<i16>(&device, &cfg, tx, origin, failure, key),
-            SampleFormat::U16 => stream::<u16>(&device, &cfg, tx, origin, failure, key),
             SampleFormat::I32 => stream::<i32>(&device, &cfg, tx, origin, failure, key),
             format => bail!("Unsupported WASAPI format {format}"),
         }?;
@@ -253,6 +252,24 @@ impl Input {
             receiver,
             queue: VecDeque::new(),
         })
+    }
+}
+
+#[derive(Default)]
+struct MixerPreferences {
+    talk_key: u16,
+    applications: Vec<ApplicationAudio>,
+    game_volume: Option<u8>,
+}
+
+impl MixerPreferences {
+    fn new(desktop: &str, prefs: Option<&Preferences>) -> Self {
+        let process = prefs.filter(|_| desktop == APPLICATION_AUDIO);
+        Self {
+            talk_key: prefs.map_or(0, |p| p.talk_key),
+            applications: process.map(|p| p.applications.clone()).unwrap_or_default(),
+            game_volume: process.and_then(|p| p.game_volume),
+        }
     }
 }
 
@@ -267,24 +284,23 @@ impl<T> MixerInputs<T> {
         desktop: &str,
         microphone: &str,
         options: RecordingOptions,
-        prefs: Preferences,
+        prefs: MixerPreferences,
         game: Arc<Mutex<Option<std::path::PathBuf>>>,
         origin: Instant,
         mut open_device: impl FnMut(&str, bool, u16) -> Result<T>,
     ) -> Result<Self> {
         let process_capture = desktop == APPLICATION_AUDIO;
         // CPAL accepts an existing MTA, but its default STA blocks process loopback.
-        let apps =
-            if process_capture && (!prefs.applications.is_empty() || prefs.game_volume.is_some()) {
-                Some(applications::ProcessMix::new(
-                    prefs.applications,
-                    game,
-                    prefs.game_volume,
-                    origin,
-                )?)
-            } else {
-                None
-            };
+        let apps = if process_capture
+            && (!prefs.applications.is_empty() || prefs.game_volume.is_some())
+        {
+            Some(
+                applications::ProcessMix::new(prefs.applications, game, prefs.game_volume, origin)
+                    .context("Application audio")?,
+            )
+        } else {
+            None
+        };
         let mut devices = Vec::new();
         for (name, output, volume, mono) in [
             (desktop, true, options.system_volume, false),
@@ -293,7 +309,8 @@ impl<T> MixerInputs<T> {
             if name.is_empty() || (output && process_capture) {
                 continue;
             }
-            let device = open_device(name, output, if output { 0 } else { prefs.talk_key })?;
+            let device = open_device(name, output, if output { 0 } else { prefs.talk_key })
+                .context("Opening WASAPI endpoint")?;
             devices.push((device, f32::from(volume) / 100.0, mono, output));
         }
         Ok(Self { devices, apps })
@@ -311,6 +328,7 @@ impl Audio {
     pub fn start(
         mut pipe: ChildStdin,
         settings: &Settings,
+        tracks: usize,
         origin: Instant,
         initial_game: Option<std::path::PathBuf>,
     ) -> Result<Self> {
@@ -320,7 +338,7 @@ impl Audio {
         let done = stop.clone();
         let error = failure.clone();
         let options = settings.recording_options.unwrap_or_default();
-        let prefs = settings.preferences.clone().unwrap_or_default();
+        let prefs = MixerPreferences::new(&settings.desktop_audio, settings.preferences.as_ref());
         let denoise = !settings.microphone.is_empty()
             && settings.encoding.unwrap_or_default().suppress_mic_noise;
         let game = Arc::new(Mutex::new(initial_game));
@@ -328,7 +346,6 @@ impl Audio {
         let desktop = settings.desktop_audio.clone();
         let microphone = settings.microphone.clone();
         let worker = thread::spawn(move || {
-            let tracks = if prefs.separate_tracks { 3 } else { 1 };
             let inputs = MixerInputs::open(
                 &desktop,
                 &microphone,
@@ -445,6 +462,44 @@ mod tests {
     }
 
     #[test]
+    fn device_mixing_keeps_mic_controls_and_ignores_saved_applications() -> Result<()> {
+        let saved = Preferences {
+            applications: vec![ApplicationAudio {
+                executable: "synthetic.exe".into(),
+                volume: 25,
+            }],
+            game_volume: Some(70),
+            talk_key: 0xA3,
+            ..Default::default()
+        };
+        let prefs = MixerPreferences::new("output", Some(&saved));
+        assert!(prefs.applications.is_empty() && prefs.game_volume.is_none());
+        let inputs = MixerInputs::open(
+            "output",
+            "mic",
+            RecordingOptions {
+                system_volume: 75,
+                mic_volume: 50,
+                mono_mic: true,
+                ..Default::default()
+            },
+            prefs,
+            Arc::default(),
+            Instant::now(),
+            |name, output, key| {
+                assert_eq!(name, if output { "output" } else { "mic" });
+                Ok(key)
+            },
+        )?;
+        assert!(inputs.apps.is_none());
+        assert_eq!(
+            inputs.devices,
+            [(0, 0.75, false, true), (0xA3, 0.5, true, false)]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn process_audio_owns_the_mta_before_and_through_microphone_use() {
         // Model CPAL's STA request and its acceptance of an existing MTA without
         // touching a device. Only a successful STA request owns a COM reference.
@@ -482,7 +537,7 @@ mod tests {
                     desktop,
                     mic,
                     RecordingOptions::default(),
-                    prefs,
+                    MixerPreferences::new(desktop, Some(&prefs)),
                     Arc::default(),
                     Instant::now(),
                     |name, output, _| {
@@ -523,7 +578,7 @@ mod tests {
                     APPLICATION_AUDIO,
                     "mic",
                     RecordingOptions::default(),
-                    Preferences {
+                    MixerPreferences {
                         game_volume: Some(100),
                         ..Default::default()
                     },
@@ -539,11 +594,14 @@ mod tests {
             let error = open();
             let com_error = error.downcast_ref::<windows::core::Error>().unwrap();
             assert_eq!(com_error.code(), RPC_E_CHANGED_MODE);
+            assert!(super::super::source_failure(&format!("{error:#}")));
             assert_eq!(probe_mta(), RPC_E_CHANGED_MODE);
             unsafe { wasapi::deinitialize() };
 
             assert_eq!(wasapi::initialize_mta(), S_OK);
-            assert_eq!(open().to_string(), "synthetic endpoint failure");
+            let error = open();
+            assert_eq!(error.root_cause().to_string(), "synthetic endpoint failure");
+            assert!(super::super::source_failure(&format!("{error:#}")));
             assert_eq!(probe_mta(), S_FALSE);
             unsafe { wasapi::deinitialize() };
             assert_eq!(probe_mta(), S_OK);
