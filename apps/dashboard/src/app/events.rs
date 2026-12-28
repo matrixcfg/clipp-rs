@@ -653,6 +653,7 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
             let mut app = app.borrow_mut();
             // Queued IPC callbacks can still run after Slint hides the window.
             app.closing = true;
+            app.browse_retry.stop();
             app.cancel_navigation();
             app.stop_preview(&ui);
             app.stop_player(&ui);

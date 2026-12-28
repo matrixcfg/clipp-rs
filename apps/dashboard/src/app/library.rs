@@ -128,6 +128,9 @@ impl App {
     }
 
     pub(super) fn sync_browse(&self, ui: &Dashboard) {
+        if self.closing {
+            return;
+        }
         match self.jobs.try_send(Job::Browse(self.browse.clone())) {
             Ok(()) => self.browse_retry.stop(),
             Err(TrySendError::Disconnected(_)) => {
@@ -424,7 +427,7 @@ fn reconnect_retries_even_when_draining_jobs_produces_no_updates() -> anyhow::Re
     };
     let (tx, jobs) = mpsc::sync_channel(1);
     let (updates, rx) = mpsc::channel();
-    let _app = super::bind_dashboard(&ui, None, tx.clone(), rx);
+    let app = super::bind_dashboard(&ui, None, tx.clone(), rx);
     let send = |update| {
         updates.send(update).unwrap();
         ui.invoke_dispatch();
@@ -461,6 +464,44 @@ fn reconnect_retries_even_when_draining_jobs_produces_no_updates() -> anyhow::Re
 
     reconnect(AppPage::Clips);
     send(Update::Offline("offline".into()));
+    advance();
+    assert!(jobs.try_recv().is_err());
+
+    // Close after a slot opens but before the worker's stale reply is dispatched.
+    ui.invoke_navigate(AppPage::Favorites);
+    send(Update::Status(status.clone()));
+    let Job::Browse(favorites) = jobs.try_recv()? else {
+        anyhow::bail!("Expected a Favorites request")
+    };
+    assert_eq!(favorites.view, AppPage::Favorites);
+    reconnect(AppPage::Clips);
+    assert!(app.borrow().browse_retry.running());
+    updates
+        .send(Update::Library {
+            browse: favorites,
+            page: Page::default(),
+        })
+        .unwrap();
+    updates
+        .send(Update::Message("Save complete".into()))
+        .unwrap();
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+    assert!(app.borrow().closing);
+    assert!(!app.borrow().browse_retry.running());
+    ui.invoke_dispatch();
+    advance();
+    assert_eq!(ui.get_message(), "Save complete");
+    assert!(!ui.get_library_ready());
+    assert!(jobs.try_recv().is_err());
+
+    // Late status must neither submit into an empty queue nor retry a full one.
+    send(Update::Offline("offline".into()));
+    send(Update::Status(status.clone()));
+    assert!(ui.get_connected());
+    assert!(jobs.try_recv().is_err());
+    reconnect(AppPage::Clips);
+    assert!(!app.borrow().browse_retry.running());
     advance();
     assert!(jobs.try_recv().is_err());
     Ok(())
