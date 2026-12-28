@@ -955,6 +955,7 @@ fn storage_limit_removes_trash_first_and_protects_favorites_and_imports() {
     for (i, (id, kind)) in [
         ("Clip-a", "clip"),
         ("Import-b", "import"),
+        ("Clip-e", "clip"),
         ("Session-c", "session"),
         ("Clip-d", "clip"),
     ]
@@ -975,9 +976,12 @@ fn storage_limit_removes_trash_first_and_protects_favorites_and_imports() {
         None
     );
     lib.trash("Clip-d").unwrap();
-    assert_eq!(lib.enforce_budget(0, "Clip-a").unwrap(), 4 * size as u64);
+    assert_eq!(lib.enforce_budget(0, "Clip-a").unwrap(), 5 * size as u64);
+    // Only one item needs to go. Clip-e is older, but Clip-d is in Trash.
+    assert_eq!(lib.enforce_budget(2, "Session-c").unwrap(), 4 * size as u64);
+    assert!(!lib.has_clip("Clip-d").unwrap() && lib.has_clip("Clip-e").unwrap());
     assert_eq!(lib.enforce_budget(1, "Session-c").unwrap(), 3 * size as u64);
-    assert!(!lib.has_clip("Clip-d").unwrap() && lib.has_clip("Session-c").unwrap());
+    assert!(!lib.has_clip("Clip-e").unwrap() && lib.has_clip("Session-c").unwrap());
     assert_eq!(lib.enforce_budget(1, "Clip-a").unwrap(), 2 * size as u64);
     assert!(lib.detail("Clip-a").unwrap().favorite && lib.detail("Import-b").is_ok());
     assert!(!lib.has_clip("Session-c").unwrap() && !lib.has_clip("Clip-d").unwrap());
@@ -1284,10 +1288,8 @@ fn edits_keep_sources_and_only_publish_verified_outputs() {
             QUICK_JOB,
         )
         .unwrap();
-        serde_json::from_slice::<serde_json::Value>(&json).unwrap()["streams"]
-            .as_array()
-            .unwrap()
-            .clone()
+        let mut result: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        std::mem::take(result["streams"].as_array_mut().unwrap())
     };
     let tracks = streams(&copy.path);
     assert_eq!(tracks.len(), 2);
