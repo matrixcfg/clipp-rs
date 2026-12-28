@@ -263,7 +263,10 @@ impl App {
         self.preset_microphone.reported = sources.microphones.len();
         self.preset_system_audio.reported = sources.desktop_audio.len();
         if let Some(settings) = &self.settings {
-            settings::update_sources(ui, settings, &mut self.sources, sources);
+            // A missing row must use the same fallback as save_settings. An intermediate
+            // quick microphone reply can differ from the form's last submission.
+            let form = self.submitted_settings.as_ref().unwrap_or(settings);
+            settings::update_sources(ui, settings, &form.microphone, &mut self.sources, sources);
         } else {
             self.sources = sources;
         }
@@ -466,7 +469,16 @@ mod tests {
         saved: &str,
         ids: &[&str],
     ) -> (mpsc::Receiver<Job>, impl Fn(Update)) {
-        let (tx, jobs) = mpsc::sync_channel(2);
+        microphone_dashboard_with_capacity(ui, saved, ids, 2)
+    }
+
+    fn microphone_dashboard_with_capacity(
+        ui: &Dashboard,
+        saved: &str,
+        ids: &[&str],
+        capacity: usize,
+    ) -> (mpsc::Receiver<Job>, impl Fn(Update)) {
+        let (tx, jobs) = mpsc::sync_channel(capacity);
         let (updates, rx) = mpsc::channel();
         app::bind_dashboard(ui, None, tx, rx);
         let reply = move |update| {
@@ -617,6 +629,74 @@ mod tests {
         assert_eq!(store.get_active_microphone(), 1);
         pick_microphone(&ui, Key::Home);
         assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn frame_rate_edits_keep_the_microphone_off_across_refresh() -> anyhow::Result<()> {
+        let ui = dashboard(SettingsSection::Quality)?;
+        let store = ui.global::<Store>();
+        let (jobs, reply) =
+            microphone_dashboard_with_capacity(&ui, "", &["", "default", "usb"], 16);
+        let confirm = |expected: &str| -> anyhow::Result<Box<Status>> {
+            let Job::Microphone(id) = jobs.try_recv()? else {
+                anyhow::bail!("Expected a quick microphone change")
+            };
+            assert_eq!(id, expected);
+            let status = microphone_status(&id);
+            reply(quick_result(Some(status.clone()), Ok(())));
+            Ok(status)
+        };
+
+        // Opening the menu refreshes devices. USB disappears before its selection settles.
+        ui.invoke_refresh_sources();
+        pick_microphone(&ui, Key::End);
+        assert!(matches!(jobs.try_recv()?, Job::Sources));
+        reply(microphone_sources(&["", "default"]));
+        confirm("usb")?;
+        assert_eq!(
+            (store.get_active_microphone(), ui.get_mic_index()),
+            (-1, -1)
+        );
+
+        pick_microphone(&ui, Key::End);
+        ui.set_recorder_menu_open(false);
+        ui.invoke_refresh_sources();
+        pick_microphone(&ui, Key::Home);
+        ui.set_recorder_menu_open(false);
+        choose(&ui, 800., 250., Key::Home);
+
+        confirm("default")?;
+        assert!(matches!(jobs.try_recv()?, Job::Sources));
+        reply(microphone_sources(&["", "default"]));
+        let mut current = confirm("")?;
+        assert_eq!(store.get_active_microphone(), 0);
+        // Change frame rate again before the first settings reply arrives.
+        choose(&ui, 800., 250., Key::End);
+
+        for fps in [24, 120] {
+            let Job::Settings(edit) = jobs.try_recv()? else {
+                anyhow::bail!("Expected a frame rate edit")
+            };
+            let (before, after) = *edit;
+            let microphone = after.microphone.clone();
+            settings::apply_edit(&mut current.settings, &before, after);
+            assert_eq!(current.settings.fps, fps);
+            assert_eq!(
+                (
+                    before.microphone.as_str(),
+                    microphone.as_str(),
+                    current.settings.microphone.as_str()
+                ),
+                ("usb", "usb", ""),
+                "{fps} FPS edit"
+            );
+            reply(Update::Status(current.clone()));
+            reply(Update::SettingsResult(Ok(())));
+        }
+        assert_eq!((store.get_active_microphone(), ui.get_mic_index()), (0, 0));
+        assert_eq!(store.get_pending_microphones(), 0);
+        assert!(jobs.try_recv().is_err());
         Ok(())
     }
 
