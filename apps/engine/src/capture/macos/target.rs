@@ -33,6 +33,11 @@ pub(crate) struct Display {
 }
 
 impl Display {
+    pub(in crate::capture) fn foreground(self) -> Option<(Window, PathBuf)> {
+        let row = windows(self.id).ok()?.into_iter().next()?;
+        Some((row.window, row.path))
+    }
+
     fn target(self) -> String {
         format!("display:mac:{:032x}", u128::from_be_bytes(self.uuid))
     }
@@ -62,6 +67,29 @@ pub(crate) struct Window {
     id: u32,
     pid: i32,
     launch: u64,
+}
+
+impl Window {
+    // The owner can still be running with no visible windows.
+    pub(in crate::capture) fn process_path(self) -> Option<PathBuf> {
+        let mut path = [0; 4096];
+        if !unsafe {
+            clipp_process_path(self.pid, self.launch, path.as_mut_ptr(), path.len() as u32)
+        } {
+            return None;
+        }
+        Some(
+            unsafe { CStr::from_ptr(path.as_ptr()) }
+                .to_str()
+                .ok()?
+                .into(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(in crate::capture) fn fixture(pid: i32, launch: u64) -> Self {
+        Self { id: 1, pid, launch }
+    }
 }
 
 struct Candidate {
@@ -227,21 +255,8 @@ impl Selector {
         match self {
             #[cfg(test)]
             Self::Fixture => None,
-            Self::Display(d) => windows(d.id).ok()?.into_iter().next().map(|w| w.path),
-            Self::Window(w) => {
-                let mut path = [0; 4096];
-                if !unsafe {
-                    clipp_process_path(w.pid, w.launch, path.as_mut_ptr(), path.len() as u32)
-                } {
-                    return None;
-                }
-                Some(
-                    unsafe { CStr::from_ptr(path.as_ptr()) }
-                        .to_str()
-                        .ok()?
-                        .into(),
-                )
-            }
+            Self::Display(d) => d.foreground().map(|(_, path)| path),
+            Self::Window(w) => w.process_path(),
         }
     }
 }

@@ -113,5 +113,6 @@ bool clipp_windows(void *context, Visitor visit, uint32_t display) {
 }
 
 bool clipp_process_path(pid_t pid, uint64_t launch, char *path, uint32_t size) {
-    return launch && started(pid) == launch && proc_pidpath(pid, path, size) > 0;
+    return launch && started(pid) == launch && proc_pidpath(pid, path, size) > 0 &&
+           started(pid) == launch;
 }

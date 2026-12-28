@@ -1,11 +1,13 @@
-use super::{Detector, Game, GameKey, PathBuf, Selector};
+use super::{Detector, Game, PathBuf, Selector};
 
 impl Detector {
+    #[cfg(target_os = "linux")]
     pub(super) fn sample_source(&self, selector: Selector) -> Option<PathBuf> {
         selector.executable()
     }
 
-    pub fn presence_key(&self, selector: Option<Selector>) -> Option<&GameKey> {
+    #[cfg(target_os = "linux")]
+    pub fn presence_key(&self, selector: Option<Selector>) -> Option<&super::GameKey> {
         let (source, _, exe) = self.sample.as_ref()?;
         (*source == selector?)
             .then(|| self.game(exe.as_deref()))
