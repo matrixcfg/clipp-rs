@@ -288,7 +288,17 @@ fn round_trip(format: VideoFormat, encoder: &str) -> Result<()> {
         );
         thread::sleep(Duration::from_millis(50));
     }
+    let lease = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(run.join("writer.lock"))?;
+    assert!(matches!(
+        lease.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
     worker.finish()?;
+    lease.try_lock()?;
+    drop(lease);
     drop(worker);
 
     let mut job = Job::create(dir.path(), "Session", spool::id(), 1, None, None)?;

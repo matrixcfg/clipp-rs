@@ -32,7 +32,7 @@ const INIT: &str = "init.mp4";
 
 // Only absence permits recovery to proceed without a run or decoder
 // configuration. A dangling link is a conflict too.
-fn optional_metadata(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
+pub(super) fn optional_metadata(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         result => result.map(Some),
@@ -226,16 +226,18 @@ impl Job {
             failed: false,
         })
     }
-    pub fn recover(&mut self, run: &Path) -> Result<()> {
-        // Resolve both locations before persisting a possibly shorter end.
-        // Either copy of init.mp4 identifies fragments in both directories.
-        let mut segments = Segments::on_disk(&self.dir)?;
+    pub fn recover(&mut self, run: &Path, _writer_deadline: std::time::Instant) -> Result<()> {
         let run_meta = optional_metadata(run)?;
         if let Some(meta) = &run_meta {
             ensure!(meta.is_dir(), "Invalid recording run directory");
-            if Segments::on_disk(run)? == Segments::Fragmented {
-                segments = Segments::Fragmented;
-            }
+            #[cfg(unix)]
+            super::unix::writer::wait(run, _writer_deadline)?;
+        }
+        // Resolve both locations before persisting a possibly shorter end.
+        // Either copy of init.mp4 identifies fragments in both directories.
+        let mut segments = Segments::on_disk(&self.dir)?;
+        if run_meta.is_some() && Segments::on_disk(run)? == Segments::Fragmented {
+            segments = Segments::Fragmented;
         }
         let mut closed = segment_end(&self.dir, segments)?;
         if run_meta.is_some() {

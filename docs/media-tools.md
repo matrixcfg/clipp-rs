@@ -140,7 +140,13 @@ pruning, falling back to copy and rename. One worker remuxes continuous
 timestamps to MP4 with stream copy, checks the codec and verifies duration
 with ffprobe. Publish `Session-<id>.bookmarks.json` before the MP4.
 
-**Restart.** Windows job objects stop child encoders on exit. Recover requested
-exports and sessions through the last complete segment. The unfinished GOP
-can be lost. Unsaved replay history expires. Failed exports keep their intent
-and segments for retry on the next launch.
+**Restart.** Windows job objects stop child encoders on exit. On Linux and
+macOS, FFmpeg holds a run lock while it finishes writing. If a custom
+recording volume lacks advisory locks, the recorder marks the run and uses
+a lock beside `engine.lock`. Startup allows four seconds total for previous
+writers to exit before deferring affected saves to the next launch. Older
+runs without a lock recover immediately.
+
+Recovery saves requested exports and sessions through the last complete
+segment. The unfinished GOP can be lost. Unsaved replay history expires.
+Failed exports keep their intent and segments for retry on the next launch.

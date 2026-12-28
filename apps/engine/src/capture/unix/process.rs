@@ -6,7 +6,7 @@ use clipp_protocol::Settings;
 use std::{
     io,
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Stdio},
+    process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc, Mutex,
         mpsc::{self, Receiver},
@@ -102,6 +102,20 @@ fn feed(
     Ok(())
 }
 
+pub(in crate::capture) fn spawn_ffmpeg(mut cmd: Command, dir: &Path) -> Result<Child> {
+    let child = cmd
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        // FFmpeg uses stdin for video and stderr for progress. Its unused
+        // stdout keeps the run locked through EOF even if the engine dies.
+        .stdout(super::writer::lease(dir).context("Lock recording run")?)
+        .spawn()
+        .context("Start FFmpeg encoder")?;
+    drop(cmd); // Release the parent's copies of the lease and audio sockets.
+    Ok(child)
+}
+
 impl Encoder {
     pub fn spawn(
         dir: &Path,
@@ -113,18 +127,11 @@ impl Encoder {
         let path = clipp_protocol::media::media_dir()?.join("ffmpeg");
         let input = &prepared.video;
         let EncoderCommand {
-            mut cmd,
+            cmd,
             audio,
             compressed,
         } = platform::command(&path, prepared, settings, name, game)?;
-        let mut child = cmd
-            .current_dir(dir)
-            .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .context("Start FFmpeg encoder")?;
-        drop(cmd);
+        let mut child = spawn_ffmpeg(cmd, dir)?;
         let progress = Progress::watch(child.stderr.take().unwrap());
         let (stop, rx) = mpsc::channel();
         let pipe = child.stdin.take().unwrap();

@@ -1,9 +1,12 @@
 pub(super) mod audio;
 pub(super) mod encoding;
 mod process;
+pub(super) mod writer;
 
 use anyhow::Result;
 pub(super) use process::Encoder;
+#[cfg(test)]
+pub(super) use process::spawn_ffmpeg;
 use std::path::Path;
 
 // Keep encoder failures distinct from device errors until the retry decision.
