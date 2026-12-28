@@ -136,8 +136,9 @@ def check_window_tickets():
                         saved = state["settings"]
                         assert saved["target"] == "window:0" and not saved["replay_enabled"]
                         assert previous != current
-                        error = reject_switch({}, target=previous)
-                        assert "Refresh the window list" in error, error
+                        for stale in (previous, "window:+0" + previous.removeprefix("window:")):
+                            error = reject_switch({}, target=stale)
+                            assert "Refresh the window list" in error, error
                     command("configure", settings=dict(target=current))
                     previous = current
             finally:
@@ -349,7 +350,9 @@ def exercise():
             try:
                 settings.update(target=wait_for(lambda: offered_window("Fixture"), "Missing X11 window"),
                                 desktop_audio="", microphone="", replay_enabled=False)
-                command("configure", settings=settings)
+                ticket = settings["target"].removeprefix("window:")
+                command("configure", settings={**settings, "target": f"window:0{ticket}"})
+                assert json.loads((library / "settings.json").read_text())["target"] == settings["target"]
                 command("screenshot")
                 screenshot = media("Screenshot-*.png")
                 image = probe(screenshot)[0]
@@ -361,6 +364,14 @@ def exercise():
                 settings.update(replay_enabled=True, fps=1)
                 command("configure", settings=settings)
                 wait_for(replay, "No window replay")
+                pid = command("status")["capture"]["encoder_pid"]
+                for invalid in ("window:+", f"window:0{2**64}"):
+                    error = reject_switch(settings, target=invalid)
+                    assert "Choose a display, game or window" in error, error
+                command("configure", settings={**settings, "target": f"window:+{ticket}"})
+                status = command("status")
+                assert status["settings"]["target"] == settings["target"]
+                assert status["capture"]["encoder_pid"] == pid
                 # XComposite leaves the old pixmap readable after a resize.
                 # A stale image must never turn into a frozen recording.
                 xid = sp.check_output(["xdotool", "search", "--name", "^Fixture$"], text=True).strip()

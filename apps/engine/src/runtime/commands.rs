@@ -131,6 +131,13 @@ impl Engine {
             .screenshot_hotkey
             .or_else(|| self.settings.screenshot_hotkey.clone());
         next.validate()?;
+        // Match the picker's decimal spelling before comparing sources or saving settings.
+        #[cfg(unix)]
+        if let Some(ticket) = next.target.strip_prefix("window:")
+            && ticket.starts_with(['+', '0'])
+        {
+            next.target = format!("window:{}", ticket.parse::<u64>()?);
+        }
         // A dashboard-only change must leave active capture and registered hotkeys alone.
         if next.theme != self.settings.theme
             || next.dashboard_hardware_acceleration != self.settings.dashboard_hardware_acceleration
