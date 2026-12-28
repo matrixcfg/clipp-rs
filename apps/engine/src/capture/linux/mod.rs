@@ -8,7 +8,7 @@ mod portal;
 mod process;
 pub(crate) mod screenshot;
 mod target;
-mod x11;
+pub(super) mod x11;
 
 use anyhow::{Result, ensure};
 use clipp_protocol::{Settings, Sources};

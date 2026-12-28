@@ -74,15 +74,19 @@ impl Selector {
     }
 
     pub(crate) fn executable(self) -> Option<PathBuf> {
+        self.process()?.executable()
+    }
+
+    pub(in crate::capture) fn process(self) -> Option<x11::WindowProcess> {
         match self {
             Self::Window(ticket) => {
                 let x = desktop().ok()?;
                 x.check(ticket).ok()?;
-                x.executable(ticket.xid)
+                x.process(ticket.xid)
             }
             Self::Display(monitor) => {
                 let x = desktop().ok()?;
-                x.executable(x.foreground(monitor)?)
+                x.process(x.foreground(monitor)?)
             }
             _ => None,
         }
