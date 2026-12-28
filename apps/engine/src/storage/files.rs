@@ -180,16 +180,30 @@ impl VerifiedMedia {
     // Keep the exclusive create handle for rollback. Reopening the name
     // after writing could pin another file that has already replaced it.
     pub(super) fn create_sidecar(path: &Path, data: &[u8]) -> io::Result<Self> {
-        use std::io::Write;
-        let mut file = Self::options().write(true).create_new(true).open(path)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-        Ok(Self {
+        Self::stage_sidecar(path, data, io::Write::write_all)
+    }
+
+    fn stage_sidecar(
+        path: &Path,
+        data: &[u8],
+        write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let stage = path.with_extension("part");
+        let mut file = Self::options().write(true).create_new(true).open(&stage)?;
+        let written = write(&mut file, data).and_then(|()| file.sync_all());
+        // Even a partial write needs the original handle for safe cleanup.
+        let sidecar = Self {
             #[cfg(unix)]
             metadata: file.metadata()?,
             file,
             digest: Sha256::digest(data).into(),
-        })
+        };
+        written
+            .and_then(|()| sidecar.publish(&stage, path))
+            .inspect_err(|_| {
+                let _ = sidecar.delete(&stage);
+            })?;
+        Ok(sidecar)
     }
 
     pub(super) fn open(path: &Path, bytes: u64) -> io::Result<Self> {
@@ -534,6 +548,55 @@ pub(crate) fn publish_new(source: &Path, target: &Path) -> io::Result<()> {
         let _ = fs::remove_file(source);
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod sidecar_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn failed_bookmark_write_leaves_no_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().canonicalize().unwrap();
+        let path = media.join("Edit-a.bookmarks.json");
+        let result = VerifiedMedia::stage_sidecar(&path, b"{}", |file, data| {
+            file.write_all(&data[..1])?;
+            assert!(!path.try_exists()?);
+            Err(ErrorKind::StorageFull.into())
+        });
+        assert_eq!(result.err().unwrap().kind(), ErrorKind::StorageFull);
+        assert!(!path.try_exists().unwrap());
+        assert!(fs::read_dir(media).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn bookmark_publication_preserves_a_conflicting_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().canonicalize().unwrap();
+        let path = media.join("Edit-a.bookmarks.json");
+        fs::write(&path, b"saved").unwrap();
+        let result = VerifiedMedia::create_sidecar(&path, b"{}");
+        assert_eq!(result.err().unwrap().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"saved");
+        assert!(!path.with_extension("part").try_exists().unwrap());
+    }
+
+    #[test]
+    fn bookmark_publication_does_not_move_or_delete_a_replaced_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().canonicalize().unwrap();
+        let path = media.join("Edit-a.bookmarks.json");
+        let stage = path.with_extension("part");
+        let result = VerifiedMedia::stage_sidecar(&path, b"{}", |file, data| {
+            file.write_all(data)?;
+            fs::rename(&stage, stage.with_extension("old"))?;
+            fs::write(&stage, b"[]")
+        });
+        assert!(result.is_err());
+        assert!(!path.try_exists().unwrap());
+        assert_eq!(fs::read(stage).unwrap(), b"[]");
+    }
 }
 
 #[cfg(all(test, unix))]
