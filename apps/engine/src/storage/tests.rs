@@ -952,21 +952,27 @@ fn storage_limit_removes_trash_first_and_protects_favorites_and_imports() {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
     let size = 1_i64 << 29;
-    for (i, (id, kind)) in [
-        ("Clip-a", "clip"),
-        ("Import-b", "import"),
-        ("Session-c", "session"),
-        ("Clip-d", "clip"),
+    let fixture = b"fixture";
+    // Let the import pass file-size verification and keep the protected pair at 1 GiB.
+    let import_size = fixture.len() as i64;
+    for (i, (id, kind, bytes)) in [
+        ("Clip-a", "clip", 2 * size - import_size),
+        ("Import-b", "import", import_size),
+        ("Clip-e", "clip", size),
+        ("Session-c", "session", size),
+        ("Clip-d", "clip", size),
     ]
     .iter()
     .enumerate()
     {
-        lib.db.execute("INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready) VALUES(?1,?1,?1||'.mp4',?2,1000,?3,?4,1)",rusqlite::params![id,kind,i as i64,size]).unwrap();
-        fs::write(
-            dir.path().join("media").join(format!("{id}.mp4")),
-            b"fixture",
-        )
-        .unwrap();
+        lib.db
+            .execute(
+                "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready)
+                 VALUES(?1,?1,?1||'.mp4',?2,1000,?3,?4,1)",
+                rusqlite::params![id, kind, i as i64, bytes],
+            )
+            .unwrap();
+        fs::write(dir.path().join("media").join(format!("{id}.mp4")), fixture).unwrap();
     }
     lib.favorite("Clip-a", true).unwrap();
     // A favorite can be added after a candidate was chosen for eviction.
@@ -975,9 +981,12 @@ fn storage_limit_removes_trash_first_and_protects_favorites_and_imports() {
         None
     );
     lib.trash("Clip-d").unwrap();
-    assert_eq!(lib.enforce_budget(0, "Clip-a").unwrap(), 4 * size as u64);
+    assert_eq!(lib.enforce_budget(0, "Clip-a").unwrap(), 5 * size as u64);
+    // Only one item needs to go. Clip-e is older, but Clip-d is in Trash.
+    assert_eq!(lib.enforce_budget(2, "Session-c").unwrap(), 4 * size as u64);
+    assert!(!lib.has_clip("Clip-d").unwrap() && lib.has_clip("Clip-e").unwrap());
     assert_eq!(lib.enforce_budget(1, "Session-c").unwrap(), 3 * size as u64);
-    assert!(!lib.has_clip("Clip-d").unwrap() && lib.has_clip("Session-c").unwrap());
+    assert!(!lib.has_clip("Clip-e").unwrap() && lib.has_clip("Session-c").unwrap());
     assert_eq!(lib.enforce_budget(1, "Clip-a").unwrap(), 2 * size as u64);
     assert!(lib.detail("Clip-a").unwrap().favorite && lib.detail("Import-b").is_ok());
     assert!(!lib.has_clip("Session-c").unwrap() && !lib.has_clip("Clip-d").unwrap());
@@ -1284,10 +1293,8 @@ fn edits_keep_sources_and_only_publish_verified_outputs() {
             QUICK_JOB,
         )
         .unwrap();
-        serde_json::from_slice::<serde_json::Value>(&json).unwrap()["streams"]
-            .as_array()
-            .unwrap()
-            .clone()
+        let mut result: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        std::mem::take(result["streams"].as_array_mut().unwrap())
     };
     let tracks = streams(&copy.path);
     assert_eq!(tracks.len(), 2);
