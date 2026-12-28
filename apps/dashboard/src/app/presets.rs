@@ -95,6 +95,12 @@ pub(super) struct Editor {
     fields: Vec<Vec<Field>>,
 }
 
+#[derive(Default)]
+pub(super) struct Pending {
+    count: usize,
+    latest_save: Option<GamePreset>,
+}
+
 impl Editor {
     fn new(p: GamePreset, sources: &Sources) -> Self {
         let flag = |v: &bool| if *v { "On".into() } else { "Off".into() };
@@ -261,9 +267,14 @@ impl App {
             .find(|p| executable_key(&p.executable) == key);
         let store = ui.global::<Store>();
         store.set_existing_preset(existing.is_some());
-        let create = existing.is_none();
+        let initial = self
+            .pending_presets
+            .get(&key)
+            .and_then(|pending| pending.latest_save.as_ref())
+            .or(existing);
+        let create = initial.is_none();
         let editor = Editor::new(
-            existing.cloned().unwrap_or(GamePreset {
+            initial.cloned().unwrap_or(GamePreset {
                 executable: path,
                 name,
                 ..Default::default()
@@ -301,11 +312,16 @@ impl App {
             }
         };
         if self.send(ui, Job::Preset(cmd)) {
+            let pending = self
+                .pending_presets
+                .entry(executable_key(&preset.executable))
+                .or_default();
+            pending.count += 1;
+            pending.latest_save = (!remove).then(|| preset.clone());
             self.preset_editor
                 .as_mut()
                 .unwrap()
                 .remember_submission(&store, preset);
-            self.pending_presets += 1;
             store.set_preset_pending(true);
         } else {
             editor.show(&store);
@@ -319,30 +335,43 @@ impl App {
         removed: bool,
         result: Result<(), String>,
     ) {
-        self.pending_presets -= 1;
+        if let Err(error) = &result {
+            message(ui, error.as_str());
+        }
+        let key = executable_key(&path);
+        let Some(pending) = self.pending_presets.get_mut(&key) else {
+            return;
+        };
+        // Replies arrive in order. Only the last one for this game settles its draft.
+        pending.count -= 1;
+        if pending.count != 0 {
+            return;
+        }
+        self.pending_presets.remove(&key);
         let store = ui.global::<Store>();
-        store.set_preset_pending(self.pending_presets != 0);
-        let current = self
+        store.set_preset_pending(!self.pending_presets.is_empty());
+        if self
             .preset_editor
             .as_ref()
-            .is_some_and(|e| e.preset.executable == path);
-        if let Err(e) = result {
-            message(ui, e);
-            if current && self.pending_presets == 0 {
-                if let Some(saved) = self.presets.iter().find(|p| p.executable == path) {
-                    let editor = Editor::new(saved.clone(), &self.sources);
-                    editor.show(&store);
-                    self.preset_editor = Some(editor);
-                } else {
-                    self.preset_editor = None;
-                    store.set_preset_path("".into());
-                }
+            .is_none_or(|e| executable_key(&e.preset.executable) != key)
+        {
+            return;
+        }
+        if result.is_err() {
+            self.preset_editor = self
+                .presets
+                .iter()
+                .find(|p| executable_key(&p.executable) == key)
+                .map(|saved| Editor::new(saved.clone(), &self.sources));
+            if let Some(editor) = &self.preset_editor {
+                editor.show(&store);
             }
-        } else if current && removed {
+        } else if removed {
             self.preset_editor = None;
+        }
+        store.set_existing_preset(self.preset_editor.is_some());
+        if self.preset_editor.is_none() {
             store.set_preset_path("".into());
-        } else if current {
-            store.set_existing_preset(true);
         }
     }
 }

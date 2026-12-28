@@ -82,26 +82,32 @@ fn rollback_keeps_confirmed_replay_length_and_quality() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn preset_queue_rejection_restores_the_last_queued_rows() -> anyhow::Result<()> {
-    let (ui, jobs, send) = dashboard()?;
-    let store = ui.global::<Store>();
-    let path = if cfg!(windows) {
-        r"C:\Games\Arena.exe"
-    } else {
-        "/games/arena"
-    };
+const ARENA: &str = if cfg!(windows) {
+    r"C:\Games\Arena.exe"
+} else {
+    "/games/arena"
+};
+
+fn arena_status() -> Box<Status> {
     let mut current = status(json!({}));
     current.game_presets = Some(vec![GamePreset {
-        executable: path.into(),
+        executable: ARENA.into(),
         name: "Arena".into(),
         replay_seconds: Some(30),
         ..Default::default()
     }]);
+    current
+}
+
+#[test]
+fn preset_queue_rejection_restores_the_last_queued_rows() -> anyhow::Result<()> {
+    let (ui, jobs, send) = dashboard()?;
+    let store = ui.global::<Store>();
+    let mut current = arena_status();
     send(Update::Status(current.clone()));
     ui.set_settings_section(SettingsSection::Presets);
     ui.invoke_navigate(AppPage::Settings);
-    store.invoke_edit_preset(path.into(), "Arena".into());
+    store.invoke_edit_preset(ARENA.into(), "Arena".into());
     let rows = || store.get_preset_groups().row_data(0).unwrap().fields;
     let length = || rows().row_data(1).unwrap();
     use slint::platform::{Key, PointerEventButton, WindowEvent};
@@ -134,7 +140,7 @@ fn preset_queue_rejection_restores_the_last_queued_rows() -> anyhow::Result<()> 
     assert_eq!(length().index, 3);
     current.game_presets = Some(vec![*preset]);
     send(Update::Status(current));
-    send(Update::PresetResult(path.into(), false, Ok(())));
+    send(Update::PresetResult(ARENA.into(), false, Ok(())));
     assert!(!store.get_preset_pending());
     ui.invoke_navigate(AppPage::Settings);
     assert!(jobs.try_recv().is_err());
@@ -145,13 +151,86 @@ fn preset_queue_rejection_restores_the_last_queued_rows() -> anyhow::Result<()> 
         matches!(jobs.try_recv()?, Job::Preset(Command::SaveGamePreset { preset }) if preset.replay_seconds == Some(120))
     );
     send(Update::PresetResult(
-        path.into(),
+        ARENA.into(),
         false,
         Err("Rejected".into()),
     ));
     assert_eq!(length().index, 3);
     store.invoke_close_preset();
     assert!(jobs.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn reopened_presets_keep_only_the_latest_pending_save_for_each_game() -> anyhow::Result<()> {
+    let (ui, jobs, send) = dashboard()?;
+    let store = ui.global::<Store>();
+    let other = if cfg!(windows) {
+        r"C:\Games\Other.exe"
+    } else {
+        "/games/other"
+    };
+    let mut current = arena_status();
+    send(Update::Status(current.clone()));
+    let open = |path: &str| store.invoke_edit_preset(path.into(), "".into());
+    let fields = |group| store.get_preset_groups().row_data(group).unwrap().fields;
+    let pick = |group, index| {
+        let rows = fields(group);
+        let mut row = rows.row_data(1).unwrap();
+        row.index = index;
+        rows.set_row_data(1, row);
+        store.invoke_submit_preset(false);
+    };
+    let next_save = || {
+        let Job::Preset(Command::SaveGamePreset { preset }) = jobs.try_recv().unwrap() else {
+            panic!("Expected a preset save")
+        };
+        *preset
+    };
+    open(ARENA);
+    pick(0, 3); // 60 seconds
+    pick(0, 4); // queue full
+    store.invoke_close_preset();
+    let saved = next_save();
+    assert_eq!(saved.replay_seconds, Some(60));
+    open(&ARENA.to_lowercase());
+    assert_eq!(fields(0).row_data(1).unwrap().index, 3);
+    current.game_presets = Some(vec![saved]);
+    send(Update::Status(current));
+    send(Update::PresetResult(ARENA.into(), false, Ok(())));
+
+    pick(1, 1);
+    let first = next_save();
+    assert_eq!((first.replay_seconds, first.fps), (Some(60), Some(24)));
+    pick(1, 2);
+    assert_eq!(next_save().fps, Some(30));
+    store.invoke_close_preset();
+    open(other);
+    assert_eq!(next_save().executable, std::path::Path::new(other));
+    store.invoke_close_preset();
+
+    let reject = |path: &str| {
+        send(Update::PresetResult(
+            path.into(),
+            false,
+            Err("Rejected".into()),
+        ))
+    };
+    reject(ARENA);
+    open(ARENA);
+    assert_eq!(fields(1).row_data(1).unwrap().index, 2);
+    reject(ARENA);
+    assert!(store.get_preset_pending());
+    assert_eq!(fields(1).row_data(1).unwrap().index, 0);
+    store.invoke_close_preset();
+    open(other);
+    assert!(jobs.try_recv().is_err());
+    reject(other);
+    assert!(store.get_preset_path().is_empty());
+    assert!(!store.get_preset_pending());
+    open(ARENA);
+    assert_eq!(fields(1).row_data(1).unwrap().index, 0);
+    assert_eq!(fields(0).row_data(1).unwrap().index, 3);
     Ok(())
 }
 
