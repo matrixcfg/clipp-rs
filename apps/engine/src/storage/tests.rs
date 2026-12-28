@@ -600,7 +600,12 @@ fn edits_keep_sources_and_only_publish_verified_outputs() {
 
 #[test]
 fn trash_batches_span_pages_and_keep_live_and_unfinished_media() {
+    use crate::{
+        runtime::Event,
+        work::{Media, MediaJob},
+    };
     use clipp_protocol::TrashAction;
+    use std::sync::{atomic::Ordering, mpsc};
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
     let ids: Vec<_> = (0..32).map(|i| format!("Clip-{i:x}")).collect();
@@ -617,10 +622,17 @@ fn trash_batches_span_pages_and_keep_live_and_unfinished_media() {
     lib.trash_batch(TrashAction::Move(ids.clone())).unwrap();
     lib.trash_batch(TrashAction::Restore(ids[..2].to_vec()))
         .unwrap();
-    assert!(
-        lib.trash_batch(TrashAction::Delete(ids[1..4].to_vec()))
-            .is_err()
-    );
+    let (events, rx) = mpsc::sync_channel(4);
+    let mut media = Media::new(lib, events, 0).unwrap();
+    media.flush().unwrap();
+    assert_eq!(media.used_bytes.load(Ordering::Acquire), 32);
+    let delete = TrashAction::Delete(ids[1..4].to_vec());
+    media.enqueue(MediaJob::TrashBatch(delete)).unwrap();
+    media.flush().unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Event::Notice(msg)) if msg.contains("1 of 3 failed")));
+    assert_eq!(media.used_bytes.load(Ordering::Acquire), 30);
+    media.finish();
+    let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
     let exists = |i: usize| dir.path().join(format!("media/{}.mp4", ids[i])).exists();
     assert!(exists(0) && exists(1) && !exists(2) && !exists(3) && exists(4));
     lib.db
