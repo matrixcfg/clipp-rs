@@ -13,23 +13,35 @@ mod linux;
 use linux as transport;
 
 use crate::Command;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use frame::{read, write};
 use serde_json::Value;
-use std::{sync::Arc, time::Duration};
+use std::{ffi::OsString, sync::Arc, time::Duration};
 use tokio::{
     runtime::Builder,
     sync::{Semaphore, oneshot},
     time::timeout,
 };
+
 pub fn scope() -> Result<String> {
-    let s = std::env::var("CLIPP_SCOPE").unwrap_or_else(|_| "app".into());
-    ensure!(
-        !s.is_empty() && s.len() <= 40 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'),
-        "Invalid CLIPP_SCOPE"
-    );
-    Ok(s)
+    parse_scope(std::env::var_os("CLIPP_SCOPE"))
 }
+
+fn parse_scope(value: Option<OsString>) -> Result<String> {
+    let Some(value) = value else {
+        return Ok("app".into());
+    };
+    value
+        .into_string()
+        .ok()
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 40
+                && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+        .context("Invalid CLIPP_SCOPE")
+}
+
 fn deadline(cmd: &Command) -> Duration {
     match cmd {
         Command::Configure { .. } | Command::StartSession | Command::StopSession => {
@@ -96,7 +108,7 @@ pub fn serve(
                     Ok(Err(e)) => Err(e.to_string()),
                     Err(_) => return,
                 };
-                let _ = timeout(Duration::from_secs(3), write(&mut peer, result)).await;
+                let _ = timeout(Duration::from_secs(3), frame::reply(&mut peer, &result)).await;
             });
         }
         // Release the endpoint before draining admitted replies, including
@@ -114,3 +126,18 @@ pub fn serve(
 
 #[cfg(target_os = "linux")]
 pub use linux::runtime_dir;
+
+#[test]
+fn scope_defaults_only_when_absent() {
+    assert_eq!(parse_scope(None).unwrap(), "app");
+    assert_eq!(parse_scope(Some("Test-42".into())).unwrap(), "Test-42");
+
+    #[cfg(windows)]
+    let invalid = <OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0xd800]);
+    #[cfg(unix)]
+    let invalid = <OsString as std::os::unix::ffi::OsStringExt>::from_vec(vec![0xff]);
+    for value in [invalid, "".into(), "bad/name".into(), "a".repeat(41).into()] {
+        let error = parse_scope(Some(value)).unwrap_err();
+        assert_eq!(format!("{error:#}"), "Invalid CLIPP_SCOPE");
+    }
+}
