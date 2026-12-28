@@ -115,13 +115,17 @@ respecting any requested stop time. The unfinished GOP can be lost. Unsaved
 replay history expires. Failed exports keep their intent and segments for
 retry. If a pinned segment differs from the original, recovery keeps both.
 
-FFmpeg writes inside the capture job. Only a completed, probed MP4
-gets the stable `.partial` name. Recovery retries an interrupted write
-from the pins and verifies a completed partial against the saved digest.
-Older versions could leave an empty reservation or an unfinalized MP4
-at that name. Recovery replaces these only after a successful remux.
-For nonempty files this requires the original open-ended media header
-and no saved digest.
+FFmpeg writes exports and verification copies to temporary files in
+`media`, where the engine checks free space. Only a completed, probed
+export gets the stable `.partial` name. A crash can leave a temporary
+file behind. Startup neither indexes nor deletes these files.
+
+Recovery retries interrupted writes from the pins and verifies a completed
+partial against the saved digest. Older versions could leave an empty
+reservation or an unfinalized MP4 at that name. After a successful remux,
+recovery can set aside a partial with an open-ended media header and no
+saved digest. The header cannot identify the writer, so recovery keeps
+nonempty backups in a private directory beside the recording.
 
 If the recorder stopped before saving the digest, or the job predates
 checkpoints, recovery remuxes a separate reference MP4. It compares

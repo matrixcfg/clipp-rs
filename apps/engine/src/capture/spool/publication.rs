@@ -123,8 +123,8 @@ fn unfinished(mut file: &fs::File, bytes: u64, checkpointed: bool) -> Result<boo
     Ok(&boxes == b"\0\0\0\x08free\0\0\0\0mdat")
 }
 
-// Keep a displaced entry outside job cleanup until publication succeeds.
-// Check the same open file after moving it and again before removal.
+// Any writer can leave this header. Keep nonempty backups outside job
+// cleanup even after a successful publication.
 struct Interrupted {
     dir: PathBuf,
     file: Handle,
@@ -189,9 +189,9 @@ pub(super) fn finish(
             true
         };
         if needs_remux {
-            // Only a successfully remuxed and probed file gets a stable name.
-            // An interrupted write stays in the job until its pins are retired.
-            let temp = NamedTempFile::new_in(job)?.into_temp_path();
+            // Reserve on the volume we checked for space. The spool can be
+            // on another filesystem, where publication by rename would fail.
+            let temp = NamedTempFile::new_in(media)?.into_temp_path();
             generated = Some((remux(intent, &temp)?, temp));
         }
     }
@@ -214,9 +214,8 @@ pub(super) fn finish(
     } else if let Some((recording, _)) = &generated {
         last_timestamp(recording.seconds)
     } else {
-        // Never reuse the partial name for a comparison. The reference
-        // belongs to the job and can be discarded on any failure.
-        let reference = NamedTempFile::new_in(job)?.into_temp_path();
+        // Never reuse the partial name for a comparison.
+        let reference = NamedTempFile::new_in(media)?.into_temp_path();
         let expected = remux(intent, &reference)?;
         verify_legacy(job, tools, source, &meta, (reference, expected))?
     };
@@ -270,6 +269,7 @@ pub(super) fn finish(
         persist(job, intent)?;
     }
     if let Some(old) = displaced
+        && old.meta.len() == 0
         && old.unchanged().is_ok()
     {
         drop(old.file);

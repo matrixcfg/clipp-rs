@@ -846,7 +846,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
     fn restart_reclaims_an_empty_reservation_without_writing_through_links() -> Result<()> {
         let tools = fixture_tools()?;
         let root = tempfile::tempdir()?;
@@ -876,6 +875,7 @@ mod tests {
         capture.check_update_exports(true)?;
         assert_eq!(fs::metadata(empty)?.len(), 0);
         assert!(!job.dir.exists() && !partial.exists());
+        assert_eq!(fs::read_dir(&media)?.count(), 2);
         let video = probe_recording(&tools, &path, Segments::Transport, 2.75)?;
         assert!((video.seconds - 2.75).abs() < 0.1);
         assert_eq!(
@@ -885,8 +885,17 @@ mod tests {
         Ok(())
     }
 
+    fn displaced_partial(media: &Path) -> Result<Vec<u8>> {
+        for entry in fs::read_dir(media)? {
+            let previous = entry?.path().join("previous");
+            if previous.is_file() {
+                return Ok(fs::read(previous)?);
+            }
+        }
+        anyhow::bail!("Missing interrupted partial")
+    }
+
     #[test]
-    #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
     fn restart_recovers_intact_pins_after_an_interrupted_remux() -> Result<()> {
         let tools = fixture_tools()?;
         let root = tempfile::tempdir()?;
@@ -933,7 +942,7 @@ mod tests {
         capture.stop()?;
         capture.check_update_exports(true)?;
         assert!(!job.dir.exists() && !partial.exists());
-        assert_eq!(fs::read_dir(&media)?.count(), 2);
+        assert_eq!(displaced_partial(&media)?, interrupted);
         let path = media
             .join(job.dir.file_name().unwrap())
             .with_extension("mp4");
@@ -947,7 +956,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
     fn verified_recording_is_visible_when_pin_cleanup_is_interrupted() -> Result<()> {
         let tools = fixture_tools()?;
         for remove_intent in [true, false] {
@@ -998,7 +1006,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
     fn interrupted_publication_preserves_the_uncheckpointed_partial_and_marks() -> Result<()> {
         let tools = fixture_tools()?;
         let root = tempfile::tempdir()?;
@@ -1043,7 +1050,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
     fn legacy_fragmented_recordings_require_equivalent_partial_seek_points() -> Result<()> {
         let tools = fixture_tools()?;
         for codec in ["libx265", "libaom-av1"] {
@@ -1073,7 +1079,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
     fn interrupted_publication_preserves_the_checkpointed_partial_and_marks() -> Result<()> {
         let tools = fixture_tools()?;
         let root = tempfile::tempdir()?;
@@ -1113,7 +1118,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
     fn competing_bookmarks_cannot_consume_the_journal_on_restart() -> Result<()> {
         let tools = fixture_tools()?;
         let root = tempfile::tempdir()?;
@@ -1176,7 +1180,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
     fn startup_budget_spares_a_competing_recording_until_capture_verifies_it() -> Result<()> {
         let tools = fixture_tools()?;
         let root = tempfile::tempdir()?;
@@ -1203,9 +1206,13 @@ mod tests {
         let retired = retire(&other.dir)?;
         let newest = replacement.file_stem().unwrap().to_str().unwrap();
         let id = path.file_stem().unwrap().to_str().unwrap();
+        // A crash can leave a complete MP4 under an unclaimed work name.
+        let (_, work) = tempfile::NamedTempFile::new_in(&media)?.keep()?;
+        fs::write(&work, &original)?;
         // The library scan can run before capture recovery. Simulate a full
         // budget in SQLite without allocating a gigabyte of test media.
         library.recover().unwrap();
+        assert_eq!(library.list(false, 0, 2).unwrap().len(), 1);
         let db = rusqlite::Connection::open(root.path().join("library.sqlite3"))?;
         assert_eq!(
             db.execute("UPDATE clips SET bytes=1073741824 WHERE id=?1", [newest])?,
@@ -1225,6 +1232,7 @@ mod tests {
         assert!(library.detail(newest).unwrap().path.is_file());
         assert_eq!(fs::read(&path)?, competing);
         assert_eq!(read_intent(&job.dir)?.timestamps_ms, [1000]);
+        assert_eq!(fs::read(&work)?, original);
         fs::write(&path, original)?;
         fs::write(&sidecar, marks)?;
         recover()?.check_update_exports(true)?;
@@ -1237,32 +1245,43 @@ mod tests {
 
     #[test]
     fn remux_uses_fresh_work_and_preserves_a_replaced_partial() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let media = root.path();
-        let mut job = Job::create(media, "Clip", id(), 0, Some(3.), None)?;
-        let path = media
-            .join(job.dir.file_name().unwrap())
-            .with_extension("mp4");
-        let partial = partial_path(&job.dir, media);
+        let competing = b"\0\0\0\x10ftypisom\0\0\0\0\0\0\0\x08free\0\0\0\0mdatanother writer";
         for reserved in [false, true] {
+            let root = tempfile::tempdir()?;
+            let media = root.path();
+            let jobs = tempfile::tempdir()?;
+            let job = Job::create(jobs.path(), "Clip", id(), 0, Some(3.), None)?;
+            let path = media
+                .join(job.dir.file_name().unwrap())
+                .with_extension("mp4");
+            let partial = partial_path(&job.dir, media);
             if reserved {
                 fs::File::create_new(&partial)?;
             }
-            let result =
-                publication::finish(&job.dir, media, &path, &mut job.intent, false, |_, work| {
-                    assert!(work.starts_with(&job.dir));
+            let attempt = |race: bool| -> Result<()> {
+                let mut intent = read_intent(&job.dir)?;
+                publication::finish(&job.dir, media, &path, &mut intent, false, |_, work| {
+                    assert_eq!(work.parent(), Some(media));
+                    assert!(work.is_file() && work.extension().is_none());
                     fs::write(work, b"recording")?;
-                    fs::write(&partial, b"another writer")?;
+                    if race {
+                        fs::write(&partial, competing)?;
+                    }
                     Ok(Recording {
                         seconds: 3.,
                         frames: None,
                         start: None,
                     })
-                });
-            assert!(result.is_err());
-            assert_eq!(fs::read(&partial)?, b"another writer");
+                })
+            };
+            assert!(attempt(true).is_err());
+            assert_eq!(fs::read(&partial)?, competing);
             assert!(!path.exists() && read_intent(&job.dir)?.output.is_none());
-            fs::remove_file(&partial)?;
+            attempt(false)?;
+            cleanup_retired(&retire(&job.dir)?, |dir| fs::remove_dir_all(dir))?;
+            assert!(!job.dir.exists() && !partial.exists());
+            assert_eq!(fs::read(&path)?, b"recording");
+            assert_eq!(displaced_partial(media)?, competing);
         }
         Ok(())
     }
@@ -1271,7 +1290,8 @@ mod tests {
     fn publication_conflicts_leave_the_recording_and_saved_marks_alone() -> Result<()> {
         let root = tempfile::tempdir()?;
         let media = root.path();
-        let mut job = Job::create(media, "Session", id(), 0, Some(3.), None)?;
+        let jobs = tempfile::tempdir()?;
+        let mut job = Job::create(jobs.path(), "Session", id(), 0, Some(3.), None)?;
         job.bookmark(1.)?;
         let path = media
             .join(job.dir.file_name().unwrap())
@@ -1283,6 +1303,9 @@ mod tests {
             let mut intent = read_intent(&job.dir)?;
             let result =
                 publication::finish(&job.dir, media, &path, &mut intent, true, |_, temp| {
+                    // The second attempt remuxes a reference for the saved partial.
+                    assert_eq!(temp.parent(), Some(media));
+                    assert!(temp.is_file() && temp.extension().is_none());
                     fs::write(temp, b"completed export")?;
                     if race {
                         fs::write(&path, b"competing file")?;
@@ -1313,7 +1336,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
     fn legacy_retry_preserves_pins_and_marks_when_only_the_seek_index_is_damaged() -> Result<()> {
         let tools = fixture_tools()?;
         let root = tempfile::tempdir()?;
@@ -1366,7 +1388,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
     fn legacy_retry_checks_packets_and_restores_missing_marks() -> Result<()> {
         let tools = fixture_tools()?;
         let root = tempfile::tempdir()?;
@@ -1407,7 +1428,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
     fn existing_recording_retry_detects_changed_video_payload_with_intact_index() -> Result<()> {
         let tools = fixture_tools()?;
         let root = tempfile::tempdir()?;
@@ -1430,7 +1450,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
     fn existing_recording_retry_accepts_fractional_cuts_with_audio() -> Result<()> {
         let tools = fixture_tools()?;
         for codec in ["libx264", "libx265", "libaom-av1"] {
@@ -1468,7 +1487,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
     fn existing_recording_retry_checks_the_video_and_preserves_conflicts() -> Result<()> {
         let tools = fixture_tools()?;
         let root = tempfile::tempdir()?;
