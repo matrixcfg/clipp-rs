@@ -16,6 +16,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include "setup-paths.h"
 #pragma comment(lib,"rstrtmgr.lib")
 
 namespace fs = std::filesystem;
@@ -26,8 +27,6 @@ const wstring arp = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\"
 const wstring pending = L"Software\\" + slug + L"\\Setup";
 const wchar_t* stamp = L".clipp-rs-install.ini";
 
-struct Failure { DWORD code; wstring message; };
-[[noreturn]] void fail(const wchar_t* message, DWORD code = ERROR_INVALID_DATA) { throw Failure{code, message}; }
 void check(LONG status, const wchar_t* message) { if (status != ERROR_SUCCESS) fail(message, status); }
 bool eq(const wstring& a, const wstring& b) { return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL; }
 
@@ -127,20 +126,6 @@ bool private_acl(HANDLE h, bool children, bool desktop = false) {
         throw Failure{ERROR_ACCESS_DENIED,L"Setup could not verify private access to " + location + L"."};
     }
     return shared;
-}
-
-void spelling(const fs::path& path) {
-    auto s = path.native();
-    if (s.size() < 3 || s.size() >= MAX_PATH || !iswalpha(s[0]) || s.substr(1, 2) != L":\\" ||
-        GetDriveTypeW(path.root_path().c_str()) != DRIVE_FIXED ||
-        s.find_first_of(L":/\"<>|?*", 2) != wstring::npos || (s.size() > 3 && s.back() == L'\\'))
-        fail(L"Choose a folder on a local fixed drive.");
-    for (const auto& part : path.relative_path()) {
-        auto n = part.native();
-        if (n.empty() || n.back() == L'.' || n.back() == L' ' ||
-            std::any_of(n.begin(), n.end(), [](wchar_t c) { return c < L' '; })) fail(L"The folder name is invalid.");
-    }
-    if (s.find(L"\\\\", 2) != wstring::npos) fail(L"The folder name is invalid.");
 }
 
 DWORD attrs(const fs::path& path) {
@@ -297,7 +282,7 @@ std::vector<wstring> query(MSIHANDLE db, const wstring& sql) {
 wstring property(MSIHANDLE db, const wchar_t* name) {
     auto rows = query(db, L"SELECT `Value` FROM `Property` WHERE `Property`='" + wstring(name) + L"'");
     if (rows.size() != 1 || rows[0].empty()) fail(L"The package identity is missing.");
-    return rows.front();
+    return std::move(rows.front());
 }
 struct CI { bool operator()(const wstring& a, const wstring& b) const {
     return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
@@ -313,10 +298,8 @@ struct Package {
         primary = property(db.h,L"ProductCode");
         alternate = property(db.h,L"CLIPPALTERNATECODE");
         for (auto& name : query(db.h, L"SELECT `Name` FROM `Registry` WHERE `Key`='" + arp + L"\\Files'")) {
-            fs::path rel(name);
-            if (rel.is_absolute() || rel.has_root_name() || name.empty()) fail(L"The package file list is invalid.");
-            spelling(fs::path(L"C:\\") / rel);
-            if (!files.insert(name).second) fail(L"The package file list contains duplicate entries.");
+            package_spelling(name);
+            if (!files.insert(std::move(name)).second) fail(L"The package file list contains duplicate entries.");
         }
         for (auto f : {stamp,L"Uninstall.exe",L"clipp-engine.exe",L"clipp-dashboard.exe"})
             if (!files.count(f)) fail(L"The package does not contain all clipp-rs files.");
@@ -405,7 +388,6 @@ std::vector<Handle> destination(const Installed& old, const fs::path& target, co
 }
 
 void check_inventory(const Installed& old, const Package* incoming, bool update) {
-    if (old.path.empty()) return;
     Inventory names = old.files;
     if (incoming) names.insert(incoming->files.begin(), incoming->files.end());
     for (const auto& name : names) {
