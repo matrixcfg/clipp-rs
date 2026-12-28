@@ -17,12 +17,16 @@ pub(in crate::capture) struct Progress {
     pub duplicated: u64,
     pub time: f64,
     pub updated: Option<Instant>,
+    interval: f64,
     log: VecDeque<String>,
 }
 
 impl Progress {
-    pub fn watch(stderr: ChildStderr) -> Arc<Mutex<Self>> {
-        let progress = Arc::new(Mutex::new(Self::default()));
+    pub fn watch(stderr: ChildStderr, fps: u32) -> Arc<Mutex<Self>> {
+        let progress = Arc::new(Mutex::new(Self {
+            interval: (1.0 / f64::from(fps)).max(0.35),
+            ..Self::default()
+        }));
         let reader = BufReader::new(stderr);
         let stats = progress.clone();
         thread::spawn(move || {
@@ -59,13 +63,17 @@ impl Progress {
             _ => {}
         }
     }
-    pub fn position(&self, interval: f64) -> f64 {
+    pub fn position(&self) -> f64 {
         self.time
             + self
                 .updated
-                .map_or(0.0, |t| t.elapsed().as_secs_f64().min(interval))
+                .map_or(0.0, |t| t.elapsed().as_secs_f64().min(self.interval))
     }
     pub fn message(&self) -> String {
-        self.log.iter().cloned().collect::<Vec<_>>().join(" ")
+        self.log
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }

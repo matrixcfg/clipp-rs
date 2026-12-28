@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clipp_protocol::Settings;
 use std::{
     io,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Child, ChildStdin, Stdio},
     sync::{
         Arc, Mutex,
@@ -51,7 +51,6 @@ pub(in crate::capture) struct Encoder {
     audio: Vec<audio::Track>,
     writer: Option<thread::JoinHandle<Result<()>>>,
     stop: mpsc::Sender<()>,
-    interval: f64,
 }
 
 // Opening PulseAudio and hardware codecs can block the pipe at startup.
@@ -86,7 +85,7 @@ impl Encoder {
         settings: &Settings,
         prepared: &Prepared,
         name: &str,
-        _game: Option<PathBuf>,
+        _game: Option<&Path>,
     ) -> Result<Self> {
         let path = clipp_protocol::media::media_dir()?.join("ffmpeg");
         let input = &prepared.video;
@@ -102,10 +101,10 @@ impl Encoder {
             .spawn()
             .context("Start FFmpeg encoder")?;
         drop(cmd);
-        let progress = Progress::watch(child.stderr.take().unwrap());
+        let fps = settings.fps;
+        let progress = Progress::watch(child.stderr.take().unwrap(), fps);
         let (stop, rx) = mpsc::channel();
         let pipe = child.stdin.take().unwrap();
-        let fps = settings.fps;
         let mut encoder = Self {
             child,
             progress,
@@ -114,7 +113,6 @@ impl Encoder {
             audio,
             writer: None,
             stop,
-            interval: (1. / f64::from(fps)).max(0.35),
         };
         let stream = input.clone();
         encoder.writer = Some(
@@ -136,13 +134,6 @@ impl Encoder {
             thread::sleep(Duration::from_millis(20));
         }
         bail!("Encoder produced no video frames. {}", encoder.message())
-    }
-
-    pub fn position(&self) -> f64 {
-        self.progress.lock().unwrap().position(self.interval)
-    }
-    pub fn message(&self) -> String {
-        self.progress.lock().unwrap().message()
     }
 
     pub fn input_error(&mut self) -> Option<String> {

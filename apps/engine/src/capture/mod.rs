@@ -37,6 +37,16 @@ pub enum CaptureEvent {
     Error(String),
 }
 
+impl Encoder {
+    fn position(&self) -> f64 {
+        self.progress.lock().unwrap().position()
+    }
+
+    fn message(&self) -> String {
+        self.progress.lock().unwrap().message()
+    }
+}
+
 struct Run {
     selector: Selector,
     games: Timeline,
@@ -220,8 +230,8 @@ impl Capture {
             let dir = self.spool.join("runs").join(&id);
             fs::create_dir(&dir)?;
             let initial_game = initial_exe
-                .clone()
-                .filter(|exe| self.detector.game(Some(exe.as_path())).is_some());
+                .as_deref()
+                .filter(|exe| self.detector.game(Some(exe)).is_some());
             let started = Instant::now();
             match Encoder::spawn(&dir, settings, &input, name, initial_game) {
                 Ok(encoder) => {
@@ -462,13 +472,10 @@ impl Capture {
             run.encoder.set_audio_game(game);
             *next = Instant::now() + Duration::from_secs(1);
         }
-        run.games.observe(
-            run.position(),
-            exe.clone(),
-            run.first as f64,
-            &self.detector,
-        );
-        if let Some(game) = self.detector.game(exe.as_deref())
+        let game = self.detector.game(exe.as_deref());
+        run.games
+            .observe(run.position(), exe, run.first as f64, &self.detector);
+        if let Some(game) = game
             && let Some(job) = self
                 .jobs
                 .iter_mut()

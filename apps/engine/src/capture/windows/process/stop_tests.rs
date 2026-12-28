@@ -38,7 +38,6 @@ fn recording(root: &Path, time: f64) -> Result<Capture> {
         child,
         audio: None,
         progress: Arc::default(),
-        progress_interval: 0.,
         origin: Instant::now(),
         cutoff: StopClock::open(&dir, true)?,
         name: "test".into(),
