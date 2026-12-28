@@ -1,9 +1,5 @@
 use super::{App, message};
-use crate::{
-    Dashboard, Shortcuts,
-    features::settings,
-    platform::client::{Browse, Job},
-};
+use crate::{Dashboard, Shortcuts, features::settings, platform::client::Job};
 use clipp_protocol::{Choice, Command, Sources, Status};
 use slint::{ComponentHandle, SharedString};
 
@@ -182,9 +178,6 @@ impl App {
             // A write can succeed even when its follow-up status was lost.
             self.reconcile_preset_editor(&store);
             message(ui, "");
-            if self.browse != Browse::default() {
-                self.send(ui, Job::Browse(self.browse.clone()));
-            }
             if let Some(id) = self.pending_clip.take() {
                 self.open(ui, &id);
             }
