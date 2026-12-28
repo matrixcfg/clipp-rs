@@ -73,7 +73,14 @@ fn export_conflict(path: &Path) -> Option<io::Error> {
 }
 
 pub(super) fn copy_new(source: &Path, target: &Path, export_to: Option<&Path>) -> io::Result<()> {
-    let mut source = File::open(source)?;
+    copy_open(&mut File::open(source)?, target, export_to)
+}
+
+pub(super) fn copy_open(
+    source: &mut File,
+    target: &Path,
+    export_to: Option<&Path>,
+) -> io::Result<()> {
     let mut target_file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -85,7 +92,7 @@ pub(super) fn copy_new(source: &Path, target: &Path, export_to: Option<&Path>) -
     {
         Err(error)
     } else {
-        io::copy(&mut source, &mut target_file).and_then(|_| target_file.sync_all())
+        io::copy(source, &mut target_file).and_then(|_| target_file.sync_all())
     };
     if result.is_err() {
         drop(target_file);
@@ -97,6 +104,12 @@ pub(super) fn copy_new(source: &Path, target: &Path, export_to: Option<&Path>) -
 pub(super) fn open_import_source(path: &Path) -> io::Result<File> {
     let mut options = File::options();
     options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;

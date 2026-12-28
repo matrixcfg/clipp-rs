@@ -16,16 +16,15 @@ pub fn media_dir() -> anyhow::Result<std::path::PathBuf> {
 }
 
 pub fn media_command(program: &Path) -> Command {
-    let command = Command::new(program);
+    let mut command = Command::new(program);
+    // Imports can substitute an open, seekable file for the default null input.
+    command.stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-        let mut command = command;
         command.creation_flags(CREATE_NO_WINDOW);
-        command
     }
-    #[cfg(not(windows))]
     command
 }
 
@@ -44,7 +43,6 @@ pub fn run_media(
     read_output: impl FnOnce(std::process::ChildStdout) -> io::Result<Vec<u8>> + Send,
 ) -> Result<Vec<u8>, String> {
     let mut child = command
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

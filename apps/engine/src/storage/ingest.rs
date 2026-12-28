@@ -1,6 +1,7 @@
 use super::{
     Library, checked,
-    files::{copy_new, open_import_source, publish_new, recording_name, unique_suffix},
+    files::{copy_new, copy_open, open_import_source, publish_new, recording_name, unique_suffix},
+    video::VideoInput,
 };
 use clipp_protocol::Clip;
 use rusqlite::OptionalExtension;
@@ -8,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
     fs::{self, File},
-    io,
+    io::{self, Seek},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -16,12 +17,15 @@ use std::{
 impl Library {
     pub fn import(&self, path: &Path) -> Result<bool, String> {
         let source = checked(fs::canonicalize(path))?;
-        if !checked(fs::metadata(&source))?.is_file() {
+        let mut locked_source = checked(open_import_source(&source))?;
+        let meta = checked(locked_source.metadata())?;
+        if !meta.is_file() {
             return Err("Choose a local video file".into());
         }
-        let mut locked_source = checked(open_import_source(&source))?;
         let mut digest = Sha256::new();
-        checked(io::copy(&mut locked_source, &mut digest))?;
+        if checked(io::copy(&mut locked_source, &mut digest))? != meta.len() {
+            return Err("The video changed during import".into());
+        }
         let digest: [u8; 32] = digest.finalize().into();
         let duplicate: Option<(bool, i64, String)> = checked(
             self.db
@@ -50,56 +54,70 @@ impl Library {
             Some(_) => return Err("This import is pending library recovery.".into()),
             None => (),
         }
-        let input = self.probe(&source)?;
+        // Windows holds FILE_SHARE_READ through the journal insert. On Unix
+        // the name may already refer to an entirely different video.
+        #[cfg(windows)]
+        let video = VideoInput::Path(&source);
+        #[cfg(unix)]
+        let video = VideoInput::Open(&locked_source);
+        let input = self.probe_input(video)?;
         let id = format!("Import-{}", unique_suffix());
         let filename = format!("{id}.mp4");
+        let media = self.managed_dir("media")?;
         let target = self.root.join("media").join(&filename);
         let staging = target.with_extension("part");
+        // A failed conversion can leave partial output. Keep it separate from
+        // existing stages until the input and the output have both been checked.
+        let scratch = checked(tempfile::tempdir_in(media))?;
+        let output_path = scratch.path().join("video.mp4");
         let title = path
             .file_stem()
             .unwrap_or(OsStr::new("Imported video"))
             .to_string_lossy();
-        let result: Result<Clip, String> = (|| {
-            let mp4 = source
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
-            if mp4 && input.mov && input.h264 && input.aac {
-                checked(copy_new(&source, &staging, None))?;
-            } else {
-                self.normalize(&source, &staging, &input)?;
-                checked(
-                    File::options()
-                        .write(true)
-                        .open(&staging)
-                        .and_then(|file| file.sync_all()),
-                )?;
-            }
-            let output = self.probe(&staging)?;
-            if input.duration_ms.abs_diff(output.duration_ms) > (input.duration_ms / 20).max(1000) {
-                return Err("Imported video duration does not match the source".into());
-            }
-            let clip = Clip {
-                favorite: false,
-                id,
-                title: title.into_owned(),
-                path: target,
-                thumbnail: None,
-                game: input.game,
-                game_icon: None,
-                kind: "import".into(),
-                duration_ms: output.duration_ms,
-                created_ms: epoch_millis(SystemTime::now()),
-                bytes: checked(fs::metadata(&staging))?.len(),
-                trashed: false,
-                bookmarks_ms: Vec::new(),
-            };
-            Ok(clip)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&staging);
+        let mp4 = source
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
+        if mp4 && input.mov && input.h264 && input.aac {
+            checked(locked_source.rewind())?;
+            checked(copy_open(&mut locked_source, &output_path, None))?;
+        } else {
+            self.normalize(video, &output_path, &input)?;
+            checked(
+                File::options()
+                    .write(true)
+                    .open(&output_path)
+                    .and_then(|file| file.sync_all()),
+            )?;
         }
+        #[cfg(unix)]
+        {
+            let after = checked(locked_source.metadata())?;
+            if after.len() != meta.len() || checked(after.modified())? != checked(meta.modified())?
+            {
+                return Err("The video changed during import".into());
+            }
+        }
+        let output = self.probe(&output_path)?;
+        if input.duration_ms.abs_diff(output.duration_ms) > (input.duration_ms / 20).max(1000) {
+            return Err("Imported video duration does not match the source".into());
+        }
+        let clip = Clip {
+            favorite: false,
+            id,
+            title: title.into_owned(),
+            path: target,
+            thumbnail: None,
+            game: input.game,
+            game_icon: None,
+            kind: "import".into(),
+            duration_ms: output.duration_ms,
+            created_ms: epoch_millis(SystemTime::now()),
+            bytes: checked(fs::metadata(&output_path))?.len(),
+            trashed: false,
+            bookmarks_ms: Vec::new(),
+        };
+        checked(publish_new(&output_path, &staging))?;
         // Once inserted, recovery owns the staging file even on failure.
-        let clip = result?;
         let verified = self.journal(&clip, &filename, &staging, Some(&digest))?;
         drop(locked_source);
         self.publish(&clip, &staging, &verified)?;
