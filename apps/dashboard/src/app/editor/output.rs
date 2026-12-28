@@ -6,7 +6,7 @@ use crate::{
         clipboard, dialogs,
     },
 };
-use clipp_protocol::{ClipEdit, Command, EditOutput, Quality, RenderState, RenderStatus};
+use clipp_protocol::{ClipEdit, EditOutput, Quality, RenderState, RenderStatus};
 use slint::{ComponentHandle, Model};
 use std::{
     cell::RefCell,
@@ -149,7 +149,6 @@ impl App {
                 handle,
                 destination,
             });
-            self.render.ready.remove(&clip.id);
             self.show_result(ui);
             editor.set_rendering(true);
             editor.set_progress(0);
@@ -205,19 +204,29 @@ impl App {
                 initial.is_some() && initial == (self.render.sequence)(),
             ),
             (RenderState::Exported, Destination::Export) => {
+                self.render.ready.remove(&source);
+                if self.editing(&source) {
+                    self.show_result(ui);
+                }
                 return self.feedback(ui, &source, "Exported MP4", false);
             }
-            (RenderState::Cancelled, _) => {
-                return self.feedback(ui, &source, "Render cancelled", false);
-            }
-            (RenderState::Failed(e), _) => return self.feedback(ui, &source, &e, true),
-            _ => {
-                return self.feedback(
-                    ui,
-                    &source,
-                    "The recorder lost the render job. Check the destination.",
-                    true,
-                );
+            (state, _) => {
+                let (text, error) = match &state {
+                    RenderState::Cancelled => ("Render cancelled", false),
+                    RenderState::Failed(e) => (e.as_str(), true),
+                    _ => (
+                        "The recorder lost the render job. Check the destination.",
+                        true,
+                    ),
+                };
+                // Keep the previous action and its label together. Report a
+                // failed replacement separately from the still usable result.
+                if self.render.ready.contains_key(&source) {
+                    message(ui, text);
+                } else {
+                    self.feedback(ui, &source, text, error);
+                }
+                return;
             }
         };
         let text = action.message();
@@ -231,7 +240,7 @@ impl App {
         }
     }
 
-    pub(super) fn cancel_render(&mut self, ui: &Dashboard) {
+    pub(super) fn cancel_render(&mut self) {
         let Some(job) = &mut self.render.pending else {
             return;
         };
@@ -239,13 +248,7 @@ impl App {
         if let Destination::Clipboard(initial) = &mut job.destination {
             *initial = None;
         }
-        if let Some(command) = job
-            .key
-            .map(|(_, token)| Command::CancelRender { token })
-            .or_else(|| job.handle.cancel())
-        {
-            self.request(ui, command);
-        }
+        job.handle.cancel(&self.jobs);
     }
 
     pub(super) fn open_saved(&mut self, ui: &Dashboard) {
@@ -284,7 +287,7 @@ impl App {
             }
         } else {
             if self.editing(source) {
-                ui.global::<Editor>().set_copy_ready(true);
+                self.show_result(ui);
             }
             self.feedback(ui, source, "Couldn’t copy the file. Try again.", true);
         }

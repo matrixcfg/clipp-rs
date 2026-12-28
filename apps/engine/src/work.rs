@@ -9,6 +9,7 @@ use anyhow::{Result, bail};
 use clipp_protocol::{ClipEdit, Command, RenderState, RenderStatus, TrashAction};
 use serde_json::Value;
 use std::{
+    hash::{BuildHasher, RandomState},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -222,9 +223,17 @@ impl Media {
         if matches!(self.render_status().state, RenderState::Running(_)) {
             bail!("A clip is already being rendered");
         }
+        // A dashboard can outlive the recorder. Start above legacy counters
+        // and leave room to increment within JSON's exact integer range.
+        const MAX_TOKEN: u64 = (1 << 53) - 1;
+        let token = match self.token {
+            0 => (RandomState::new().hash_one(std::process::id()) >> 13) | (1 << 51),
+            MAX_TOKEN => bail!("Restart the recorder before rendering another clip"),
+            previous => previous + 1,
+        };
         let job = Arc::new(Render::default());
         self.enqueue(MediaJob::Render(edit, job.clone()))?;
-        self.token += 1;
+        self.token = token;
         self.render = Some(job);
         Ok(self.token)
     }
@@ -393,4 +402,50 @@ pub(crate) fn library_reader(
             }
         })?;
     Ok(tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_cancel_cannot_reuse_a_previous_recorders_token() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let start = || {
+            let library = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+            let mut media = Media::new(library, mpsc::sync_channel(1).0, 0).unwrap();
+            // Hold the job in a fake queue so it cannot complete before Cancel.
+            let (tx, rx) = mpsc::sync_channel(1);
+            media.tx = tx;
+            (media, rx)
+        };
+        let edit = || {
+            Box::new(ClipEdit {
+                id: "fixture".into(),
+                start_us: 0,
+                end_us: 1000,
+                audio: None,
+                quality: clipp_protocol::Quality::Balanced,
+                limit_mb: None,
+                output: clipp_protocol::EditOutput::Clipboard,
+            })
+        };
+        let (mut first, _jobs) = start();
+        let old = first.render(edit())?;
+        first.finish();
+        let (mut next, jobs) = start();
+        let token = next.render(edit())?;
+        let MediaJob::Render(_, job) = jobs.try_recv()? else {
+            panic!("expected render")
+        };
+        assert_eq!(next.render_status().token, token);
+        assert!((1 << 32..1 << 53).contains(&token));
+        assert!(next.cancel_render(1).is_err());
+        assert!(next.cancel_render(old).is_err());
+        assert!(!job.cancelled());
+        next.cancel_render(token)?;
+        assert!(job.cancelled());
+        next.finish();
+        Ok(())
+    }
 }

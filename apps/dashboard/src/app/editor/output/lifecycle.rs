@@ -1,5 +1,6 @@
 use super::*;
-use crate::platform::client::Update;
+use crate::platform::client::{ActiveRender, Update};
+use clipp_protocol::Command;
 use serde_json::{Value, json};
 use std::{cell::Cell, rc::Rc, sync::mpsc};
 
@@ -8,6 +9,8 @@ struct Fixture {
     app: Rc<RefCell<App>>,
     jobs: mpsc::Receiver<Job>,
     updates: mpsc::Sender<Update>,
+    active: RefCell<Option<ActiveRender>>,
+    cancelled: RefCell<Vec<(u32, u64)>>,
 }
 
 impl Fixture {
@@ -24,6 +27,8 @@ impl Fixture {
             app,
             jobs,
             updates,
+            active: RefCell::default(),
+            cancelled: RefCell::default(),
         };
         fixture.edit("source");
         Ok(fixture)
@@ -43,11 +48,28 @@ impl Fixture {
         self.ui.global::<Editor>().set_ready(true);
     }
 
-    fn submit(&self, request: impl Fn(&Command) -> anyhow::Result<Value>) {
+    fn cancel(&self, pid: u32, token: u64) -> anyhow::Result<()> {
+        self.cancelled.borrow_mut().push((pid, token));
+        Ok(())
+    }
+
+    fn check_cancel(&self) {
+        self.active.borrow().as_ref().unwrap().check_cancel(
+            |pid, token| self.cancel(pid, token),
+            |update| self.updates.send(update).unwrap(),
+        );
+    }
+
+    fn submit(&self, request: impl FnOnce(&Command) -> anyhow::Result<Value>) {
         let Job::Render(edit, handle) = self.jobs.try_recv().unwrap() else {
             panic!("expected a render");
         };
-        handle.submit(edit, request, |update| self.updates.send(update).unwrap());
+        *self.active.borrow_mut() = handle.submit(
+            edit,
+            request,
+            |pid, token| self.cancel(pid, token),
+            |update| self.updates.send(update).unwrap(),
+        );
     }
 
     fn accept(&self) {
@@ -82,27 +104,24 @@ fn early_cancel_is_scoped_to_one_render() -> anyhow::Result<()> {
         editor.invoke_cancel();
         anyhow::bail!("queue full")
     });
+    assert!(matches!(f.jobs.try_recv()?, Job::CheckRenderCancel));
     f.ui.invoke_dispatch();
     assert!(!editor.get_rendering());
     assert_eq!(editor.get_result(), "queue full");
 
     editor.invoke_save();
-    let cancelled = Cell::new(0);
-    f.submit(|cmd| match cmd {
-        Command::Render { .. } => {
-            editor.invoke_cancel();
-            editor.invoke_cancel();
-            editor.invoke_close();
-            Ok(json!({"pid": 7, "token": 42}))
-        }
-        Command::CancelRender { token: 42 } => {
-            cancelled.set(cancelled.get() + 1);
-            Ok(Value::Null)
-        }
-        _ => panic!("wrong cancellation"),
+    f.submit(|cmd| {
+        assert!(matches!(cmd, Command::Render { .. }));
+        editor.invoke_cancel();
+        editor.invoke_cancel();
+        editor.invoke_close();
+        Ok(json!({"pid": 7, "token": 42}))
     });
     // The worker must honour the click even if the UI never drains the reply.
-    assert_eq!(cancelled.get(), 1);
+    assert_eq!(*f.cancelled.borrow(), [(7, 42)]);
+    assert!(matches!(f.jobs.try_recv()?, Job::CheckRenderCancel));
+    f.check_cancel();
+    assert_eq!(*f.cancelled.borrow(), [(7, 42)]);
     f.ui.invoke_dispatch();
     f.status(RenderState::Cancelled);
     f.edit("next");
@@ -111,12 +130,15 @@ fn early_cancel_is_scoped_to_one_render() -> anyhow::Result<()> {
         assert!(matches!(cmd, Command::Render { .. }));
         Ok(json!({"pid": 7, "token": 43}))
     });
-    // The recorder has replied but the UI has yet to dispatch its update.
+    // The recorder replied but the UI has not dispatched the update. A full
+    // queue drops the wakeup, so the next unrelated job must suffice.
+    f.ui.set_message(Default::default());
+    f.app.borrow().jobs.try_send(Job::Sources).unwrap();
     editor.invoke_cancel();
-    assert!(matches!(
-        f.jobs.try_recv()?,
-        Job::Request(Command::CancelRender { token: 43 })
-    ));
+    assert!(matches!(f.jobs.try_recv()?, Job::Sources));
+    f.check_cancel();
+    assert_eq!(*f.cancelled.borrow(), [(7, 42), (7, 43)]);
+    assert!(f.ui.get_message().is_empty());
     Ok(())
 }
 
@@ -160,6 +182,7 @@ fn changed_clipboard_or_foreign_status_never_triggers_a_write() -> anyhow::Resul
     f.edit("source");
     assert!(editor.get_copy_ready());
 
+    f.edit("other");
     editor.invoke_copy();
     f.accept();
     f.app.borrow_mut().render_status(
@@ -176,12 +199,46 @@ fn changed_clipboard_or_foreign_status_never_triggers_a_write() -> anyhow::Resul
     editor.invoke_copy();
     f.accept();
     editor.invoke_cancel();
-    assert!(matches!(
-        f.jobs.try_recv()?,
-        Job::Request(Command::CancelRender { token: 42 })
-    ));
+    assert!(matches!(f.jobs.try_recv()?, Job::CheckRenderCancel));
+    f.check_cancel();
+    assert_eq!(*f.cancelled.borrow(), [(7, 42)]);
     f.status(RenderState::Clipboard("published.mp4".into()));
     assert!(editor.get_copy_ready());
+    Ok(())
+}
+
+#[test]
+fn rejected_or_cancelled_replacements_leave_the_previous_action_usable() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    let editor = f.ui.global::<Editor>();
+    editor.invoke_copy();
+    f.accept();
+    f.status(RenderState::Clipboard("previous.mp4".into()));
+    editor.invoke_save();
+    f.submit(|_| anyhow::bail!("recorder busy"));
+    f.ui.invoke_dispatch();
+    assert_eq!(f.ui.get_message(), "recorder busy");
+    assert!(editor.get_copy_ready());
+    assert_eq!(editor.get_result(), "Your file is ready to copy.");
+    f.app.borrow_mut().render.copy_file = |path| path == Path::new("previous.mp4");
+    editor.invoke_copy_last();
+    assert!(!editor.get_copy_ready());
+
+    editor.invoke_save();
+    f.accept();
+    f.status(RenderState::Saved("previous".into()));
+    editor.invoke_copy();
+    editor.invoke_cancel();
+    f.submit(|_| panic!("cancelled before submission"));
+    f.ui.invoke_dispatch();
+    assert_eq!(f.ui.get_message(), "Render cancelled");
+    assert!(editor.get_saved());
+    editor.invoke_copy();
+    f.accept();
+    f.status(RenderState::Cancelled);
+    f.edit("source");
+    editor.invoke_open_saved();
+    assert!(matches!(f.jobs.try_recv()?, Job::Detail { id, .. } if id == "previous"));
     Ok(())
 }
 

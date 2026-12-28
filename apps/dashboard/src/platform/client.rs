@@ -2,9 +2,15 @@ mod startup;
 
 use crate::{AppPage, Dashboard, Shortcuts};
 use anyhow::{Context, Result};
-use clipp_protocol::{Clip, ClipEdit, Command, Settings, Sources, Status, UpdatePhase, request};
+use clipp_protocol::{
+    Clip, ClipEdit, Command, RenderState, Settings, Sources, Status, UpdatePhase, cancel_render,
+    request,
+};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread;
 use std::time::Duration;
 
@@ -17,6 +23,7 @@ pub enum Job {
     SaveShortcuts(Shortcuts),
     Request(Command),
     Render(Box<ClipEdit>, RenderHandle),
+    CheckRenderCancel,
     Updater(Command),
     Sources,
     Browse(Browse),
@@ -68,45 +75,71 @@ pub enum Update {
     Message(String),
 }
 
-// The first of Cancel and the recorder reply decides who sends the command.
-// The UI can exit before dispatching the reply, so the worker owns early clicks.
+// The worker owns cancellation even if the UI exits before dispatching the reply.
 #[derive(Clone, Default)]
-pub struct RenderHandle(Arc<OnceLock<RenderStart>>);
+pub struct RenderHandle(Arc<AtomicBool>);
 
-enum RenderStart {
-    Cancelled,
-    Accepted(u64),
+pub(crate) struct ActiveRender {
+    key: (u32, u64),
+    handle: RenderHandle,
+}
+
+impl ActiveRender {
+    pub(crate) fn check_cancel(
+        &self,
+        cancel: impl FnOnce(u32, u64) -> Result<()>,
+        send: impl Fn(Update),
+    ) {
+        if self.handle.0.swap(false, Ordering::AcqRel)
+            && let Err(error) = cancel(self.key.0, self.key.1)
+        {
+            send(Update::Message(error.to_string()));
+        }
+    }
+
+    fn running(&self, status: &Status) -> bool {
+        status.render.as_ref().is_some_and(|job| {
+            self.key == (status.pid, job.token) && matches!(job.state, RenderState::Running(_))
+        })
+    }
 }
 
 impl RenderHandle {
-    pub fn cancel(&self) -> Option<Command> {
-        match self.0.get_or_init(|| RenderStart::Cancelled) {
-            RenderStart::Cancelled => None,
-            &RenderStart::Accepted(token) => Some(Command::CancelRender { token }),
+    pub fn cancel(&self, jobs: &SyncSender<Job>) {
+        // A full queue already guarantees the worker will wake up.
+        if !self.0.swap(true, Ordering::AcqRel) {
+            let _ = jobs.try_send(Job::CheckRenderCancel);
         }
     }
 
     pub(crate) fn submit(
         self,
         edit: Box<ClipEdit>,
-        request: impl Fn(&Command) -> Result<serde_json::Value>,
+        request: impl FnOnce(&Command) -> Result<serde_json::Value>,
+        cancel: impl FnOnce(u32, u64) -> Result<()>,
         send: impl Fn(Update),
-    ) {
-        if matches!(self.0.get(), Some(RenderStart::Cancelled)) {
+    ) -> Option<ActiveRender> {
+        if self.0.load(Ordering::Acquire) {
             send(Update::Render(Ok(None)));
-            return;
+            return None;
         }
         let result = request(&Command::Render { edit }).and_then(|reply| {
-            let pid = reply["pid"].as_u64().context("Missing recorder PID")? as u32;
+            let pid = u32::try_from(reply["pid"].as_u64().context("Missing recorder PID")?)?;
             let token = reply["token"].as_u64().context("Missing render token")?;
-            if self.0.set(RenderStart::Accepted(token)).is_err()
-                && let Err(error) = request(&Command::CancelRender { token })
-            {
-                send(Update::Message(error.to_string()));
-            }
-            Ok(Some((pid, token)))
+            Ok((pid, token))
         });
-        send(Update::Render(result.map_err(|e| e.to_string())));
+        match result {
+            Ok(key) => {
+                let active = ActiveRender { key, handle: self };
+                active.check_cancel(cancel, &send);
+                send(Update::Render(Ok(Some(key))));
+                Some(active)
+            }
+            Err(error) => {
+                send(Update::Render(Err(error.to_string())));
+                None
+            }
+        }
     }
 }
 
@@ -195,6 +228,7 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
     let mut pending_trash = 0;
     let mut connected = false;
     let mut status_before: Option<Status> = None;
+    let mut render: Option<ActiveRender> = None;
     let mut browse = Browse::default();
     loop {
         let job = if pending.is_some() {
@@ -226,6 +260,9 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                 Err(_) => return,
             }
         };
+        if let Some(active) = &render {
+            active.check_cancel(cancel_render, &send);
+        }
         let connect = matches!(job, Some(Job::Connect));
         let mut after_status = None;
         match job {
@@ -247,7 +284,10 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                 let result = configure(|settings| shortcuts.apply(settings));
                 after_status = Some(Update::ShortcutsResult(result));
             }
-            Some(Job::Render(edit, handle)) => handle.submit(edit, request, &send),
+            Some(Job::Render(edit, handle)) => {
+                render = handle.submit(edit, request, cancel_render, &send);
+            }
+            Some(Job::CheckRenderCancel) => {}
             Some(Job::Request(command)) => {
                 if matches!(command, Command::TrashBatch { .. }) {
                     pending_trash += 1;
@@ -310,6 +350,7 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
         };
         match result {
             Ok(status) => {
+                render = render.filter(|active| active.running(&status));
                 let first_connection = !connected;
                 connected = true;
                 if status_before

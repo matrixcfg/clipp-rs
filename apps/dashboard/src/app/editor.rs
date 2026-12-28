@@ -519,7 +519,7 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
         .borrow_mut()
         .render_edit(&ui, clipp_protocol::EditOutput::Clipboard));
     on!(on_copy_original, |app, ui| app.borrow().copy_original(&ui));
-    on!(on_cancel, |app, ui| app.borrow_mut().cancel_render(&ui));
+    on!(on_cancel, |app, _ui| app.borrow_mut().cancel_render());
     on!(on_open_saved, |app, ui| app.borrow_mut().open_saved(&ui));
     on!(on_copy_last, |app, ui| app.borrow_mut().copy_last(&ui));
 }

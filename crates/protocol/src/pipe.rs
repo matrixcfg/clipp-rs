@@ -39,9 +39,24 @@ fn deadline(cmd: &Command) -> Duration {
     }
 }
 pub fn request(cmd: &Command) -> Result<Value> {
+    request_to(cmd, None)
+}
+
+// Older engines restart their render counter at one. Check the peer on the
+// connection that will carry Cancel, leaving the v1 command unchanged.
+pub fn cancel_render(pid: u32, token: u64) -> Result<()> {
+    request_to(&Command::CancelRender { token }, Some(pid)).map(drop)
+}
+
+fn request_to(cmd: &Command, pid: Option<u32>) -> Result<Value> {
     let rt = Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async {
         let mut pipe = transport::open().await?;
+        if let Some(pid) = pid
+            && transport::server_pid(&pipe)? != pid
+        {
+            bail!("The recorder has restarted");
+        }
         timeout(deadline(cmd) + Duration::from_secs(1), async {
             write(&mut pipe, cmd).await?;
             match read::<Result<Value, String>>(&mut pipe).await? {
