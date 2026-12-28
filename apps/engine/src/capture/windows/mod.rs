@@ -61,6 +61,7 @@ pub(super) fn candidates(settings: &Settings) -> Vec<&str> {
         "auto" if format.hdr() => vec!["nvenc", "amf", "qsv", "software"],
         "auto" => vec!["nvenc", "nvenc-nv12", "amf", "amf-nv12", "qsv", "software"],
         "nvenc" if !format.hdr() => vec!["nvenc", "nvenc-nv12"],
+        "amf" if !format.hdr() => vec!["amf", "amf-nv12"],
         _ => vec![settings.encoder.as_str()],
     }
 }
@@ -69,8 +70,4 @@ pub(super) fn source_failure(message: &str) -> bool {
     message.contains("WASAPI")
         || message.contains("Audio endpoint")
         || message.starts_with("No frames")
-}
-
-pub(super) fn backend(_selector: Selector) -> &'static str {
-    "wgc"
 }

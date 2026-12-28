@@ -276,6 +276,13 @@ fn forward_audio(
     }
 }
 
+fn source_ready(desktop: Option<super::desktop::Desktop>) -> &'static str {
+    match desktop {
+        Some(_) => "source_ready=1\ncapture_backend=dxgi",
+        None => "source_ready=1\ncapture_backend=wgc",
+    }
+}
+
 pub fn worker(args: &[OsString]) -> Result<()> {
     let [request] = args else {
         bail!("Invalid capture worker arguments")
@@ -332,7 +339,7 @@ pub fn worker(args: &[OsString]) -> Result<()> {
     };
     // Refuse a recycled HWND or remapped DXGI output before writing any frames.
     super::desktop::check(target, desktop)?;
-    eprintln!("source_ready=1");
+    eprintln!("{}", source_ready(desktop));
     let codec = CString::new(codec)?;
     let (width, height) = desktop.map_or((0, 0), |_| (config.width as i32, config.height as i32));
     let options = WriterOptions {
@@ -485,6 +492,45 @@ mod hdr_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::{
+        progress::Progress,
+        windows::{Selector, desktop, encoding::WorkerConfig},
+    };
+
+    #[test]
+    fn reported_backend_matches_the_opened_capture_graph() -> Result<()> {
+        let display = Selector::Display(42);
+        let window = serde_json::from_str(r#"{"Window":{"id":7,"cookie":1}}"#)?;
+        let output = desktop::Desktop {
+            adapter: 1,
+            output: 2,
+            rotation: ",transpose=clock",
+        };
+        for (target, desktop, filter, label) in [
+            (display, None, "gfxcapture=hmonitor=42:", "wgc"),
+            (display, Some(output), "ddagrab=output_idx=2:", "dxgi"),
+            (
+                window,
+                desktop::select(window)?,
+                "gfxcapture=hwnd=7:",
+                "wgc",
+            ),
+        ] {
+            let config = WorkerConfig::new(&Default::default(), target, "amf", 0);
+            assert!(config.graph(desktop).starts_with(filter));
+            let mut stats = Progress::default();
+            for line in source_ready(desktop).lines() {
+                stats.record(line.into());
+            }
+            assert!(stats.source_ready);
+            assert!(!stats.encoder_ready);
+            stats.record("capture_backend=unexpected".into());
+            stats.record("encoder_ready=1".into());
+            assert!(stats.encoder_ready);
+            assert_eq!(stats.backend, Some(label));
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_temporary_stall_recovers_at_normal_encoding_speed() {
