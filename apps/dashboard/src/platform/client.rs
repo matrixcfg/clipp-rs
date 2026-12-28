@@ -68,7 +68,10 @@ pub enum Update {
     UpdaterResult(Result<(), String>),
     PresetResult(std::path::PathBuf, bool, Result<(), String>),
     SettingsResult(Result<(), String>),
-    MicrophoneSettled,
+    MicrophoneResult {
+        result: Result<(), String>,
+        from_settings: bool,
+    },
     ShortcutsResult(Result<(), String>),
     Library {
         token: u64,
@@ -281,17 +284,25 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
             Some(Job::Connect) => send(Update::Connecting),
             Some(Job::Settings(edit)) => {
                 let (before, after) = *edit;
+                let microphone_changed = before.microphone != after.microphone;
                 let result = configure(|settings| {
                     crate::features::settings::apply_edit(settings, &before, after);
                 });
-                after_status = Some(Update::SettingsResult(result));
+                after_status = Some(if microphone_changed {
+                    Update::MicrophoneResult {
+                        result,
+                        from_settings: true,
+                    }
+                } else {
+                    Update::SettingsResult(result)
+                });
             }
             Some(Job::Microphone(id)) => {
-                if let Err(error) = configure(|settings| settings.microphone = id) {
-                    send(Update::Message(error));
-                }
-                // A failed or redundant request may produce no new Status.
-                after_status = Some(Update::MicrophoneSettled);
+                // Publish a rejection only when the same choice can be retried.
+                after_status = Some(Update::MicrophoneResult {
+                    result: configure(|settings| settings.microphone = id),
+                    from_settings: false,
+                });
             }
             Some(Job::SaveShortcuts(shortcuts)) => {
                 let result = configure(|settings| shortcuts.apply(settings));

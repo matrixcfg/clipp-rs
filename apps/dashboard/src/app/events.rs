@@ -378,9 +378,7 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
                 && let Some(ui) = quick_ui.upgrade()
                 && state.send(&ui, Job::Microphone(device.id.clone()))
             {
-                let store = ui.global::<crate::Store>();
-                store.set_requested_microphone(index);
-                store.set_pending_microphones(store.get_pending_microphones() + 1);
+                App::microphone_queued(&ui, index);
             }
         });
     ui.global::<crate::Store>()
@@ -782,10 +780,18 @@ impl App {
                     message(ui, error);
                 }
                 Update::SettingsResult(result) => self.settings_result(ui, result),
-                Update::MicrophoneSettled => {
+                Update::MicrophoneResult {
+                    result,
+                    from_settings,
+                } => {
                     // Replies arrive in order. Only the last one ends the pending selection.
                     let store = ui.global::<crate::Store>();
                     store.set_pending_microphones(store.get_pending_microphones() - 1);
+                    if from_settings {
+                        self.settings_result(ui, result);
+                    } else if let Err(error) = result {
+                        message(ui, error);
+                    }
                 }
                 Update::Status(status) => self.update_status(ui, *status),
                 Update::PresetResult(path, removed, result) => {
