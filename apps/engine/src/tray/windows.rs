@@ -4,7 +4,7 @@ mod menu;
 
 use crate::runtime::Event;
 use anyhow::{Result, bail};
-use commands::{Command, Commands, Rollback};
+use commands::{BindingChange, Command, Commands};
 use std::{
     cell::Cell,
     os::windows::{
@@ -140,6 +140,34 @@ fn hotkey_action(active: &Hotkeys, id: WPARAM, chord: LPARAM) -> u32 {
     }
     [2, 3, 5, 6, 7, 8][slot]
 }
+
+fn recorder_event(action: u32) -> Option<Event> {
+    Some(match action {
+        1 => return open_dashboard().err().map(|e| Event::Notice(e.to_string())),
+        2 => Event::Save,
+        3 => Event::Toggle,
+        4 => Event::Quit,
+        5 => Event::Bookmark,
+        6 => Event::SaveAndBookmark,
+        7 => Event::Screenshot,
+        8 => Event::AlternateReplay,
+        _ => return None,
+    })
+}
+
+fn hotkey_event(
+    active: &Hotkeys,
+    edit: Option<&BindingChange>,
+    id: WPARAM,
+    chord: LPARAM,
+) -> Option<Event> {
+    let event = recorder_event(hotkey_action(active, id, chord))?;
+    match edit {
+        Some(edit) => edit.hotkey(active, id - active.id(0) as usize, event),
+        None => Some(event),
+    }
+}
+
 fn replace(hwnd: HWND, old: Hotkeys, new: Hotkeys) -> Result<()> {
     for i in 0..old.keys.len() {
         unsafe { UnregisterHotKey(hwnd, old.id(i)) };
@@ -184,7 +212,14 @@ impl Tray {
     fn signal_or_post(&self) -> bool {
         self.signal() || unsafe { PostMessageW(self.hwnd as HWND, WM_NULL, 0, 0) != 0 }
     }
-    pub fn bind(&self, settings: &clipp_protocol::Settings) -> Result<Option<Rollback>> {
+    pub fn bind(&self, settings: &clipp_protocol::Settings) -> Result<()> {
+        // Startup binds the settings already read from disk.
+        if let Some(edit) = self.edit(settings)? {
+            edit.commit();
+        }
+        Ok(())
+    }
+    pub fn edit(&self, settings: &clipp_protocol::Settings) -> Result<Option<BindingChange>> {
         let keys = bindings(settings)?;
         let deadline = Instant::now() + Duration::from_secs(3);
         self.commands
@@ -192,7 +227,7 @@ impl Tray {
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))?
             .map_err(anyhow::Error::msg)
     }
-    pub fn restore(&self, rollback: Option<Rollback>) -> Result<()> {
+    pub fn restore(&self, rollback: Option<BindingChange>) -> Result<()> {
         self.commands.restore(rollback, || self.signal_or_post())
     }
     pub fn notify(&self, s: &str) {
@@ -304,6 +339,7 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
             let _watch = observed.watch_on_message_thread(hwnd);
             let _ = ready.send(Ok(hwnd as isize));
             let mut active = Hotkeys::new(Keys::default());
+            let mut change = None;
             let mut msg = MSG::default();
             loop {
                 match pending.next() {
@@ -312,10 +348,11 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
                         break;
                     }
                     Some(Command::Bind(edit)) => {
-                        if let Some(error) =
-                            edit.apply(&mut active, |old, new| replace(hwnd, old, new))
-                        {
-                            let _ = events.try_send(Event::Notice(error));
+                        match edit.apply(&mut active, |old, new| replace(hwnd, old, new)) {
+                            Ok(bound) => change = bound,
+                            Err(error) => {
+                                let _ = events.try_send(Event::Notice(error));
+                            }
                         }
                     }
                     Some(Command::Restore(rollback)) => {
@@ -359,45 +396,30 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
                     active.queue_drained();
                     continue;
                 }
-                let action = match msg.message {
+                let event = match msg.message {
                     WM_QUIT => break,
-                    WM_HOTKEY if pending.restoring(&active) => continue,
-                    WM_HOTKEY => hotkey_action(&active, msg.wParam, msg.lParam),
-                    WM_COMMAND => msg.wParam as u32 & 0xffff,
+                    WM_HOTKEY => hotkey_event(&active, change.as_ref(), msg.wParam, msg.lParam),
+                    WM_COMMAND => recorder_event(msg.wParam as u32 & 0xffff),
                     SHOW_MENU => {
                         let state = *current.lock().unwrap();
                         let action = menu::show(hwnd, state);
                         MENU_PENDING.set(false);
-                        action
+                        recorder_event(action)
                     }
                     RESTORE_ICON => {
                         Shell_NotifyIconW(NIM_ADD, &data);
                         Shell_NotifyIconW(NIM_SETVERSION, &data);
-                        0
+                        continue;
                     }
                     _ => {
                         TranslateMessage(&msg);
                         DispatchMessageW(&msg);
-                        0
-                    }
-                };
-                let event = match action {
-                    8 => Event::AlternateReplay,
-                    1 => {
-                        if let Err(e) = open_dashboard() {
-                            let _ = events.try_send(Event::Notice(e.to_string()));
-                        }
                         continue;
                     }
-                    2 => Event::Save,
-                    3 => Event::Toggle,
-                    5 => Event::Bookmark,
-                    6 => Event::SaveAndBookmark,
-                    7 => Event::Screenshot,
-                    4 => Event::Quit,
-                    _ => continue,
                 };
-                let _ = events.try_send(event);
+                if let Some(event) = event {
+                    let _ = events.try_send(event);
+                }
             }
             pending.disconnect();
             Shell_NotifyIconW(NIM_DELETE, &data);

@@ -1,14 +1,14 @@
-use super::{Hotkeys, Keys};
+use super::{Event, Hotkeys, Keys};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::VecDeque,
-    sync::{Mutex, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc},
     time::Instant,
 };
 
 pub(super) enum Command {
     Bind(Edit),
-    Restore(Rollback),
+    Restore(BindingChange),
     Notice(String),
     Stop,
 }
@@ -62,12 +62,14 @@ impl Commands {
 
     pub(super) fn restore(
         &self,
-        rollback: Option<Rollback>,
+        rollback: Option<BindingChange>,
         wake: impl FnOnce() -> bool,
     ) -> Result<()> {
         let Some(rollback) = rollback else {
             return Ok(());
         };
+        // Invalidate queued presses even if the owner exited or its wake fails.
+        let _ = rollback.saved.set(false);
         let mut pending = self.0.lock().unwrap();
         let queue = pending.as_mut().context("Tray is unavailable")?;
         // The controller submits compensation before accepting another edit.
@@ -75,14 +77,6 @@ impl Commands {
         queue.push_front(Command::Restore(rollback));
         ensure!(wake(), "Tray is unavailable");
         Ok(())
-    }
-
-    pub(super) fn restoring(&self, active: &Hotkeys) -> bool {
-        let pending = self.0.lock().unwrap();
-        matches!(
-            pending.as_ref().and_then(VecDeque::front),
-            Some(Command::Restore(undo)) if undo.rejected == active.id_block
-        )
     }
 
     pub(super) fn notify(&self, text: &str, wake: impl FnOnce() -> bool) {
@@ -122,21 +116,37 @@ impl Commands {
     }
 }
 
-type BindResult = Result<Option<Rollback>, String>;
+type BindResult = Result<Option<BindingChange>, String>;
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Rollback {
-    rejected: usize,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BindingChange {
+    id_block: usize,
     previous: Hotkeys,
+    saved: Arc<OnceLock<bool>>,
 }
 
-impl Rollback {
+impl BindingChange {
+    pub(crate) fn commit(self) {
+        let _ = self.saved.set(true);
+    }
+
+    pub(super) fn hotkey(&self, active: &Hotkeys, slot: usize, event: Event) -> Option<Event> {
+        if active.id_block != self.id_block || active.keys[slot] == self.previous.keys[slot] {
+            return Some(event);
+        }
+        match self.saved.get() {
+            Some(true) => Some(event),
+            Some(false) => None,
+            None => Some(Event::PendingHotkey(Box::new(event), self.saved.clone())),
+        }
+    }
+
     pub(super) fn apply(
         mut self,
         active: &mut Hotkeys,
         replace: impl FnOnce(Hotkeys, Hotkeys) -> Result<()>,
     ) -> Result<()> {
-        if active.id_block != self.rejected {
+        if active.id_block != self.id_block {
             return Ok(());
         }
         // The Windows queue may have drained while settings were being saved.
@@ -165,48 +175,52 @@ impl Edit {
         self,
         active: &mut Hotkeys,
         mut replace: impl FnMut(Hotkeys, Hotkeys) -> Result<()>,
-    ) -> Option<String> {
+    ) -> BindResult {
         if self.expired() {
-            return None;
+            return Ok(None);
         }
         if self.keys == active.keys {
             let _ = self.reply.send(Ok(None));
-            return None;
+            return Ok(None);
         }
         let Some((new, restored)) = active.edit(self.keys) else {
             let _ = self.reply.send(Err("Tray is unavailable".into()));
-            return None;
+            return Ok(None);
         };
-        let rollback = || Rollback {
-            rejected: new.id_block,
+        let change = BindingChange {
+            id_block: new.id_block,
             previous: restored,
+            saved: Arc::default(),
         };
         let result = replace(*active, new);
         *active = new;
         let error = match result {
-            Ok(()) if !self.expired() && self.reply.send(Ok(Some(rollback()))).is_ok() => {
-                return None;
+            Ok(()) if !self.expired() && self.reply.send(Ok(Some(change.clone()))).is_ok() => {
+                return Ok(Some(change));
             }
             Ok(()) => None,
             Err(error) => Some(error.to_string()),
         };
-        if rollback().apply(active, replace).is_err() {
+        if change.apply(active, replace).is_err() {
             let error = error.unwrap_or_else(|| "Shortcut edit timed out".into());
             let message = format!("{error}; previous shortcuts could not be restored");
             if let Err(mpsc::SendError(Err(message))) = self.reply.send(Err(message)) {
-                return Some(message);
+                return Err(message);
             }
         } else if let Some(error) = error {
             let _ = self.reply.send(Err(error));
         }
-        None
+        Ok(None)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tray::{validate, windows::hotkey_action};
+    use crate::tray::{
+        bindings, validate,
+        windows::{hotkey_action, hotkey_event, recorder_event},
+    };
     use std::{cell::Cell, thread, time::Duration};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F7, VK_F8};
 
@@ -239,7 +253,7 @@ mod tests {
         };
         thread::scope(|scope| {
             let client = scope.spawn(move || result.recv_timeout(TIMEOUT).unwrap());
-            assert_eq!(edit.apply(active, replace), None);
+            edit.apply(active, replace).unwrap();
             client.join().unwrap()
         })
     }
@@ -293,11 +307,103 @@ mod tests {
         let Some(Command::Bind(edit)) = commands.next() else {
             panic!("missing edit")
         };
-        edit.apply(&mut active, |_, _| panic!("expired edit applied"));
+        edit.apply(&mut active, |_, _| panic!("expired edit applied"))
+            .unwrap();
         assert_eq!(active.keys, keys("F7"));
         expire();
         bind(&commands, &mut active, keys("F9"), |_, _| Ok(())).unwrap();
         assert_eq!(active.keys, keys("F9"));
+    }
+
+    #[test]
+    fn delayed_save_gates_only_changed_hotkeys_in_event_order() -> Result<()> {
+        use crate::storage::settings::{load_settings, store_settings};
+        use clipp_protocol::Settings;
+
+        for fail in [false, true] {
+            let root = tempfile::tempdir()?;
+            let path = root.path();
+            let old = Settings {
+                session_hotkey: "F9".into(),
+                save_hotkey: "F7".into(),
+                bookmark_hotkey: String::new(),
+                ..Settings::default()
+            };
+            store_settings(path, &old)?;
+            let mut active = Hotkeys::new(bindings(&old)?);
+            let next = &Settings {
+                session_hotkey: "F8".into(),
+                ..old
+            };
+            if fail {
+                std::fs::create_dir(path.join("settings.tmp"))?;
+            }
+
+            let commands = &Commands::new();
+            let reply = commands.bind(bindings(next)?, Instant::now() + TIMEOUT, || true)?;
+            let Some(Command::Bind(edit)) = commands.next() else {
+                panic!("missing edit")
+            };
+            let (events, rx) = mpsc::sync_channel(32);
+            let (release, delayed) = mpsc::channel();
+            thread::scope(|scope| {
+                let controller = scope.spawn(move || {
+                    let undo = reply.recv_timeout(TIMEOUT).unwrap().unwrap().unwrap();
+                    delayed.recv_timeout(TIMEOUT).unwrap();
+                    let saved = store_settings(path, next);
+                    assert_eq!(saved.is_err(), fail);
+                    if saved.is_ok() {
+                        undo.commit();
+                    } else {
+                        assert!(commands.restore(Some(undo), || false).is_err());
+                    }
+                });
+                let change = edit.apply(&mut active, |_, _| Ok(())).unwrap();
+                let press = |slot, key: u16| {
+                    hotkey_event(
+                        &active,
+                        change.as_ref(),
+                        active.id(slot) as usize,
+                        (key as isize) << 16,
+                    )
+                };
+                events.try_send(press(1, VK_F8).unwrap()).unwrap();
+                events.try_send(press(0, VK_F7).unwrap()).unwrap();
+                events.try_send(recorder_event(3).unwrap()).unwrap();
+                events.try_send(press(1, VK_F8).unwrap()).unwrap();
+                release.send(()).unwrap();
+                controller.join().unwrap();
+                // The owner has not processed a queued restoration yet.
+                assert_eq!(press(1, VK_F8).is_none(), fail);
+                assert!(matches!(press(0, VK_F7), Some(Event::Save)));
+            });
+            assert_eq!(
+                load_settings(path)?.session_hotkey,
+                if fail { "F9" } else { "F8" }
+            );
+            if fail {
+                // A later request can retry F8 before the controller dequeues
+                // the original presses. Its success cannot authorize those presses.
+                let Some(Command::Restore(undo)) = commands.next() else {
+                    panic!("lost restoration")
+                };
+                undo.apply(&mut active, |_, _| Ok(()))?;
+                let retry = bind(commands, &mut active, bindings(next)?, |_, _| Ok(())).unwrap();
+                std::fs::remove_dir(path.join("settings.tmp"))?;
+                store_settings(path, next)?;
+                retry.unwrap().commit();
+            }
+            let actions: Vec<_> = rx.try_iter().filter_map(Event::committed).collect();
+            if fail {
+                assert!(matches!(actions[..], [Event::Save, Event::Toggle]));
+            } else {
+                assert!(matches!(
+                    actions[..],
+                    [Event::Toggle, Event::Save, Event::Toggle, Event::Toggle]
+                ));
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -312,7 +418,6 @@ mod tests {
         let retry = commands
             .bind(keys("F8"), Instant::now() + TIMEOUT, || true)
             .unwrap();
-        assert!(commands.restoring(&active));
         let Some(Command::Restore(undo)) = commands.next() else {
             panic!("lost restoration")
         };
@@ -321,7 +426,6 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(!commands.restoring(&active));
         assert_eq!(
             hotkey_action(&active, rejected as usize, (VK_F8 as isize) << 16),
             0
@@ -374,7 +478,6 @@ mod tests {
         let undo = bind(&commands, &mut active, keys("F8"), |_, _| Ok(())).unwrap();
         bind(&commands, &mut active, keys("F7"), |_, _| Ok(())).unwrap();
         commands.restore(undo, || true).unwrap();
-        assert!(!commands.restoring(&active));
         let Some(Command::Restore(undo)) = commands.next() else {
             panic!("lost restoration")
         };
@@ -427,7 +530,7 @@ mod tests {
                     previous
                 }
             );
-            assert_eq!(notice.is_some(), restore_fails);
+            assert_eq!(notice.is_err(), restore_fails);
             // The pump handles only one Windows message between edits.
             assert_eq!(hotkey_action(&active, queued.pop_front().unwrap(), f8), 0);
             bind(&commands, &mut active, requested, |_, new| {
