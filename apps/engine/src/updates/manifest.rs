@@ -2,7 +2,11 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use minisign_verify::{PublicKey, Signature};
 use semver::Version;
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{Error, IgnoredAny, MapAccess, Visitor},
+};
+use serde_json::value::RawValue;
 use std::io::Read;
 
 pub const RELEASES: &str = "https://github.com/ohne-b/clipp-rs/releases";
@@ -52,21 +56,43 @@ pub fn asset(v: &Version, name: &str) -> String {
 // Only consume installation fields. Notes, dates and other platforms are
 // publisher metadata and can evolve independently of this client.
 #[derive(Deserialize)]
-struct Manifest {
+struct Manifest<'a> {
     #[serde(rename = "schemaVersion")]
     schema: u32,
     version: String,
-    #[cfg(windows)]
-    platforms: Platforms,
-    #[cfg(target_os = "linux")]
-    platforms: std::collections::BTreeMap<String, Artifact>,
+    #[serde(borrow)]
+    platforms: &'a RawValue,
 }
 
-#[cfg(windows)]
-#[derive(Deserialize)]
-struct Platforms {
-    #[serde(rename = "windows-x86_64-nsis")]
-    windows: Artifact,
+// A map or Value would silently keep the last of two entries for the same package.
+struct Platform(&'static str);
+
+impl Platform {
+    fn select(self, platforms: &RawValue) -> serde_json::Result<Artifact> {
+        serde_json::Deserializer::from_str(platforms.get()).deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Platform {
+    type Value = Artifact;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a release platform map")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Artifact, M::Error> {
+        let mut selected = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if key != self.0 {
+                map.next_value::<IgnoredAny>()?;
+            } else if selected.is_some() {
+                return Err(M::Error::duplicate_field(self.0));
+            } else {
+                selected = Some(map.next_value()?);
+            }
+        }
+        selected.ok_or_else(|| M::Error::missing_field(self.0))
+    }
 }
 
 #[derive(Deserialize)]
@@ -103,20 +129,17 @@ pub fn parse(json: &[u8], expected: &Version) -> Result<Release> {
         "Metadata does not match the selected release"
     );
     #[cfg(windows)]
-    let (artifact, filename, purpose) = (manifest.platforms.windows, setup_name(&v), "desktop");
+    let (platform, filename, purpose) = ("windows-x86_64-nsis", setup_name(&v), "desktop");
     #[cfg(target_os = "linux")]
-    let (artifact, filename, purpose) = {
+    let (platform, filename, purpose) = {
         let package = clipp_protocol::installation::Package::running()?;
-        let mut platforms = manifest.platforms;
-        let artifact = platforms
-            .remove(package.platform())
-            .context("Missing Linux release artifact")?;
         (
-            artifact,
+            package.platform(),
             format!("clipp-rs-{v}-linux-x64.{}", package.extension()),
             package.platform(),
         )
     };
+    let artifact = Platform(platform).select(manifest.platforms)?;
     ensure!(artifact.url == asset(&v, &filename), "Unexpected setup URL");
     ensure!(
         artifact.signature.len() <= SIGNATURE_LIMIT * 2,
@@ -165,4 +188,27 @@ impl Release {
             .finalize()
             .context("Setup signature verification failed")
     }
+}
+
+#[test]
+fn selects_only_the_installed_package_and_rejects_ambiguous_entries() -> Result<()> {
+    const DEB: &str = "linux-x86_64-deb";
+    const IMAGE: &str = "linux-x86_64-appimage";
+    for (selected, other) in [(DEB, IMAGE), (IMAGE, DEB)] {
+        let select = |entries: &str| {
+            let json = format!("{{{entries}}}");
+            Platform(selected).select(serde_json::from_str(&json)?)
+        };
+        let entry = format!(r#""{selected}":{{"url":"chosen","signature":"proof"}}"#);
+        let unrelated = format!(r#""future":{{}},"{other}":null"#);
+        let artifact = select(&format!("{unrelated},{entry}"))?;
+        assert_eq!(artifact.url, "chosen");
+        assert_eq!(artifact.signature, "proof");
+        assert!(select(&unrelated).is_err());
+        assert!(select(&format!("{entry},{entry}")).is_err());
+        let escaped = entry.replace("linux", r"linu\u0078");
+        assert!(select(&format!("{entry},{escaped}")).is_err());
+        assert!(select(&entry.replace(r#""url":"#, r#""url":"other","url":"#)).is_err());
+    }
+    Ok(())
 }
