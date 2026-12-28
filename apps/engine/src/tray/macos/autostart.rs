@@ -4,6 +4,8 @@ use clipp_protocol::MACOS_LOGIN_APPROVAL_NOTICE;
 use std::{ffi::CString, os::unix::ffi::OsStrExt};
 
 const AGENT: &str = "Contents/Library/LaunchAgents/com.github.ohne-b.clipp-rs.plist";
+const CHANGE_FAILED: &str =
+    "Could not change login startup. Check the installed app and Login Items in System Settings";
 
 unsafe extern "C" {
     fn clipp_login_state() -> i32;
@@ -65,14 +67,15 @@ fn report_registration(
     }
 }
 
-pub(crate) fn set(value: bool) -> Result<()> {
-    change(value, registration, |enabled| unsafe {
+pub(crate) fn set(value: bool, last_event: &mut String) -> Result<()> {
+    change(value, last_event, registration, |enabled| unsafe {
         clipp_login_set(enabled)
     })
 }
 
 fn change(
     enabled: bool,
+    last_event: &mut String,
     read: impl Fn() -> Option<Registration>,
     write: impl FnOnce(bool) -> bool,
 ) -> Result<()> {
@@ -86,48 +89,78 @@ fn change(
     };
     match (enabled, state) {
         (true, Some(Pending)) => bail!(MACOS_LOGIN_APPROVAL_NOTICE),
-        (true, Some(Enabled)) | (false, Some(Absent)) if ok => Ok(()),
-        _ => bail!(
-            "Could not change login startup. Check the installed app and Login Items in System Settings"
-        ),
+        (true, Some(Enabled)) | (false, Some(Absent)) if ok => {
+            if last_event == CHANGE_FAILED {
+                last_event.clear();
+            }
+            Ok(())
+        }
+        _ => bail!(CHANGE_FAILED),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MACOS_LOGIN_APPROVAL_NOTICE, Registration::*, change, report_registration};
+    use super::{
+        CHANGE_FAILED, MACOS_LOGIN_APPROVAL_NOTICE, Registration::*, change, report_registration,
+    };
     use std::cell::Cell;
 
     #[test]
     fn pending_login_item_can_be_cancelled_without_requesting_approval_again() {
         let state = Cell::new(Absent);
         let read = || Some(state.get());
-        let notice = change(true, read, |enabled| {
+        let mut last = String::new();
+        let notice = change(true, &mut last, read, |enabled| {
             assert!(enabled);
             state.set(Pending);
             true
         })
         .unwrap_err();
         assert!(notice.to_string().contains("Login Items & Extensions"));
-        let retry = change(true, read, |_| unreachable!()).unwrap_err();
+        let retry = change(true, &mut last, read, |_| unreachable!()).unwrap_err();
         assert_eq!(retry.to_string(), notice.to_string());
 
-        let mut last = notice.to_string();
+        last = notice.to_string();
         let mut capture = serde_json::json!({});
         report_registration(read(), &mut capture, &mut last);
         assert_eq!(last, MACOS_LOGIN_APPROVAL_NOTICE);
         assert_eq!(capture["start_at_login_pending"], true);
         assert_eq!(capture["start_at_login"], false);
 
-        change(false, read, |enabled| {
+        change(false, &mut last, read, |enabled| {
             assert!(!enabled);
             state.set(Absent);
             true
         })
         .unwrap();
-        change(false, read, |_| unreachable!()).unwrap();
+        change(false, &mut last, read, |_| unreachable!()).unwrap();
 
         // The dashboard may close before seeing a single status after cancellation.
+        let mut reopened = serde_json::json!({});
+        report_registration(read(), &mut reopened, &mut last);
+        assert_eq!(reopened["start_at_login_pending"], false);
+        assert_eq!(reopened["start_at_login"], false);
+        assert!(last.is_empty());
+    }
+
+    #[test]
+    fn successful_cancel_retry_retires_the_failure_before_reopen() {
+        let state = Cell::new(Pending);
+        let read = || Some(state.get());
+        let mut last = String::new();
+        let error = change(false, &mut last, read, |_| false).unwrap_err();
+        last = format!("{error:#}");
+        let mut capture = serde_json::json!({});
+        report_registration(read(), &mut capture, &mut last);
+        assert_eq!(capture["start_at_login_pending"], true);
+        assert_eq!(last, CHANGE_FAILED);
+
+        change(false, &mut last, read, |_| {
+            state.set(Absent);
+            true
+        })
+        .unwrap();
         let mut reopened = serde_json::json!({});
         report_registration(read(), &mut reopened, &mut last);
         assert_eq!(reopened["start_at_login_pending"], false);
@@ -155,15 +188,16 @@ mod tests {
     fn login_item_changes_follow_system_settings_and_check_os_results() {
         let state = Cell::new(Some(Enabled));
         let read = || state.get();
-        let apply = |enabled, after, ok| {
-            change(enabled, read, |requested| {
+        let mut last = String::from("Capture error: source disconnected");
+        change(true, &mut last, read, |_| unreachable!()).unwrap();
+        let mut apply = |enabled, after, ok| {
+            change(enabled, &mut last, read, |requested| {
                 assert_eq!(requested, enabled);
                 state.set(after);
                 ok
             })
         };
 
-        change(true, read, |_| unreachable!()).unwrap();
         apply(false, Some(Absent), true).unwrap();
         assert!(apply(true, Some(Absent), true).is_err());
         apply(true, Some(Enabled), true).unwrap();
@@ -173,6 +207,7 @@ mod tests {
         assert!(apply(false, Some(Enabled), true).is_err());
         assert!(apply(false, Some(Absent), false).is_err());
         assert!(apply(true, None, true).is_err());
-        assert!(change(true, read, |_| unreachable!()).is_err());
+        assert!(change(true, &mut last, read, |_| unreachable!()).is_err());
+        assert_eq!(last, "Capture error: source disconnected");
     }
 }

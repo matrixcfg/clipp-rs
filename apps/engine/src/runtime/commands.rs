@@ -336,8 +336,10 @@ impl Engine {
             Command::Quit => unreachable!("Quit is handled by the engine loop"),
             #[cfg(target_os = "linux")]
             Command::ForgetDisplay => crate::capture::display::forget(&self.root)?,
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             Command::SetStartAtLogin { enabled } => tray::autostart::set(enabled)?,
+            #[cfg(target_os = "macos")]
+            Command::SetStartAtLogin { enabled } => tray::autostart::set(enabled, &mut self.last)?,
             #[cfg(target_os = "macos")]
             Command::RequestCaptureAccess => crate::capture::Selector::request_access()?,
             Command::Status => return Ok(serde_json::to_value(self.status())?),
