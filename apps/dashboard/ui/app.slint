@@ -335,14 +335,14 @@ export component Dashboard inherits Window {
                     name-input := TextInput {
                         x: 8px; width: parent.width - 16px; height: 32px; vertical-alignment: center;
                         text <=> root.custom-name; color: Theme.text; accessible-label: "Game name"; single-line: true;
-                        accepted => { if self.text != "" { game-name.close(); root.register-game(root.custom-executable, root.custom-name); } }
+                        accepted => { if save-game.enabled { save-game.clicked(); } }
                     }
                 }
                 Text { text: root.custom-executable; color: Theme.muted; font-size: 11px; overflow: elide; }
                 HorizontalLayout {
                     spacing: 8px; alignment: end;
                     Action { label: "Cancel"; clicked => { game-name.close(); } }
-                    Action { label: "Save game"; enabled: root.custom-name != "" && Store.connected; clicked => { game-name.close(); root.register-game(root.custom-executable, root.custom-name); } }
+                    save-game := Action { label: "Save game"; enabled: root.custom-name != "" && Store.connected; clicked => { game-name.close(); root.register-game(root.custom-executable, root.custom-name); } }
                 }
             }
         }

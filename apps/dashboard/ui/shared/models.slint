@@ -129,6 +129,8 @@ export global Store {
     in property <string> recording-quality;
     in property <string> active-system-audio;
     in property <int> active-microphone;
+    in property <int> pending-microphones;
+    in property <int> requested-microphone;
     callback quick-microphone(int);
     callback hover-clip(string, bool);
     in property <string> preview-id;

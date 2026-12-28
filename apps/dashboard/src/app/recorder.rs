@@ -95,7 +95,12 @@ impl App {
         self.request(ui, command);
     }
 
-    pub(super) fn update_status(&mut self, ui: &Dashboard, status: Status) {
+    pub(super) fn update_status(
+        &mut self,
+        ui: &Dashboard,
+        status: Status,
+        command_error: Option<&str>,
+    ) {
         let fresh = !ui.get_connected();
         let active = status.capture["active"].as_bool().unwrap_or(false);
         let game = status.capture["game"].as_str().unwrap_or_default();
@@ -182,7 +187,10 @@ impl App {
                 self.open(ui, &id);
             }
         }
-        if status.last_event != self.last_event && needs_notice(&status.last_event) {
+        if status.last_event != self.last_event
+            && command_error != Some(status.last_event.as_str())
+            && needs_notice(&status.last_event)
+        {
             message(ui, status.last_event.as_str());
         }
         if let Some(warning) = new_storage_warning {
@@ -224,6 +232,8 @@ impl App {
             } else {
                 settings::capture_caption(ui, current, &self.sources);
             }
+            // Populating the form can append a row for a missing saved device.
+            settings::active_sources(ui, current, &self.sources);
         }
         // Save follows the active preset, even when a rejected edit repopulates the form.
         let seconds = status.capture["effective_replay_seconds"]
@@ -275,6 +285,12 @@ impl App {
         }
     }
 
+    pub(super) fn microphone_queued(ui: &Dashboard, index: i32) {
+        let store = ui.global::<crate::Store>();
+        store.set_requested_microphone(index);
+        store.set_pending_microphones(store.get_pending_microphones() + 1);
+    }
+
     pub(super) fn submit_settings(&mut self, ui: &Dashboard, next: clipp_protocol::Settings) {
         let Some(base) = self.submitted_settings.as_ref().or(self.settings.as_ref()) else {
             return;
@@ -285,12 +301,19 @@ impl App {
         if let Err(e) = next.validate() {
             message(ui, e.to_string());
         } else if self.send(ui, Job::Settings(Box::new((base.clone(), next.clone())))) {
+            if base.microphone != next.microphone {
+                Self::microphone_queued(ui, ui.get_mic_index());
+            }
             self.pending_settings += 1;
             self.submitted_settings = Some(next);
             self.sync_pending_settings(ui);
             return;
         }
         self.settings_choices = settings::populate(ui, base, &mut self.sources);
+        // The form may roll back to a queued edit. Labels follow the recorder.
+        if let Some(current) = &self.settings {
+            settings::active_sources(ui, current, &self.sources);
+        }
     }
 
     pub(super) fn settings_result(&mut self, ui: &Dashboard, result: Result<(), String>) {
@@ -302,6 +325,7 @@ impl App {
                 && (result.is_err() || Some(current) != submitted.as_ref())
             {
                 self.settings_choices = settings::populate(ui, current, &mut self.sources);
+                settings::active_sources(ui, current, &self.sources);
             }
         }
         if let Err(e) = result {
@@ -384,14 +408,399 @@ fn needs_notice(event: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Job, settings, storage_fraction, storage_size};
-    use crate::{AppPage, SettingsSection, Store, Theme, app};
-    use clipp_protocol::{AppTheme, Settings};
+    use super::{Dashboard, Job, settings, storage_fraction, storage_size};
+    use crate::{AppPage, SettingsSection, Store, Theme, app, platform::client::Update};
+    use clipp_protocol::{AppTheme, Choice, Settings, Sources, Status};
     use slint::{
         ComponentHandle,
         platform::{Key, PointerEventButton, WindowEvent},
     };
     use std::sync::mpsc;
+
+    fn dashboard(section: SettingsSection) -> anyhow::Result<Dashboard> {
+        let ui = crate::test_dashboard()?;
+        ui.window().set_size(slint::LogicalSize::new(1170., 760.));
+        ui.set_connected(true);
+        let store = ui.global::<Store>();
+        store.set_page(AppPage::Settings);
+        store.set_settings_section(section);
+        ui.show()?;
+        Ok(ui)
+    }
+
+    fn press(ui: &Dashboard, key: impl Into<slint::SharedString>) {
+        let text = key.into();
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+    }
+
+    fn choose(ui: &Dashboard, x: f32, y: f32, key: Key) {
+        let position = slint::LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        press(ui, key);
+        press(ui, Key::Return);
+    }
+
+    fn pick_microphone(ui: &Dashboard, key: Key) {
+        ui.set_recorder_menu_open(true);
+        let menu = ui.get_video_overlay();
+        choose(ui, menu.x + 230., menu.y + 229., key);
+    }
+
+    fn microphone_status(id: &str) -> Box<Status> {
+        serde_json::from_value(serde_json::json!({
+            "pid": 7, "settings": { "microphone": id }, "capture": {},
+            "last_event": "", "library_revision": 0, "jobs": 0
+        }))
+        .unwrap()
+    }
+
+    fn microphone_dashboard(
+        ui: &Dashboard,
+        saved: &str,
+        ids: &[&str],
+    ) -> (mpsc::Receiver<Job>, impl Fn(Update)) {
+        let (tx, jobs) = mpsc::sync_channel(2);
+        let (updates, rx) = mpsc::channel();
+        app::bind_dashboard(ui, None, tx, rx);
+        let reply = move |update| {
+            updates.send(update).unwrap();
+            ui.invoke_dispatch();
+        };
+        reply(Update::Status(microphone_status(saved)));
+        reply(microphone_sources(ids));
+        (jobs, reply)
+    }
+
+    fn microphone_sources(ids: &[&str]) -> Update {
+        Update::Sources(Sources {
+            microphones: ids
+                .iter()
+                .map(|&id| Choice {
+                    id: id.into(),
+                    label: if id.is_empty() { "Off" } else { id }.into(),
+                })
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    fn quick_result(status: Option<Box<Status>>, result: Result<(), String>) -> Update {
+        Update::MicrophoneResult {
+            status,
+            result,
+            from_settings: false,
+        }
+    }
+
+    #[test]
+    fn quick_microphone_queues_reversals_before_confirmation() -> anyhow::Result<()> {
+        let ui = dashboard(SettingsSection::Audio)?;
+        let store = ui.global::<Store>();
+        let (jobs, reply) = microphone_dashboard(&ui, "", &["", "default"]);
+        let confirm = |id| reply(quick_result(Some(microphone_status(id)), Ok(())));
+
+        for result in [Ok(()), Err("Rejected".into())] {
+            pick_microphone(&ui, Key::Home);
+            assert!(jobs.try_recv().is_err());
+            pick_microphone(&ui, Key::End);
+            pick_microphone(&ui, Key::Home);
+            assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id == "default"));
+            assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id.is_empty()));
+            assert_eq!(store.get_active_microphone(), 0);
+            assert_eq!(ui.get_mic_index(), 0);
+
+            confirm("default");
+            assert_eq!(store.get_active_microphone(), 1);
+            pick_microphone(&ui, Key::Home);
+            assert!(jobs.try_recv().is_err(), "Off is already queued");
+            reply(quick_result(
+                result.is_ok().then(|| microphone_status("")),
+                result,
+            ));
+        }
+
+        assert_eq!(ui.get_message(), "Rejected");
+        assert_eq!(store.get_active_microphone(), 1);
+        pick_microphone(&ui, Key::Home);
+        assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id.is_empty()));
+        confirm("");
+        assert_eq!(store.get_active_microphone(), 0);
+        assert_eq!(ui.get_mic_index(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn quick_microphone_respects_interleaved_audio_edits() -> anyhow::Result<()> {
+        let ui = dashboard(SettingsSection::Audio)?;
+        let store = ui.global::<Store>();
+        let (jobs, reply) = microphone_dashboard(&ui, "default", &["", "default", "usb"]);
+
+        pick_microphone(&ui, Key::Home);
+        ui.set_recorder_menu_open(false);
+        choose(&ui, 800., 250., Key::End);
+        pick_microphone(&ui, Key::Home);
+        assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id.is_empty()));
+        assert!(matches!(jobs.try_recv()?, Job::Settings(edit)
+            if edit.0.microphone == "default" && edit.1.microphone == "usb"));
+        assert!(ui.get_message().contains("busy"));
+        assert_eq!(store.get_requested_microphone(), 2);
+        assert_eq!(store.get_pending_microphones(), 2);
+
+        pick_microphone(&ui, Key::Home);
+        assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id.is_empty()));
+        assert_eq!(store.get_active_microphone(), 1);
+        ui.set_quality_index(0);
+        store.invoke_save_settings();
+        assert!(matches!(jobs.try_recv()?, Job::Settings(edit)
+            if edit.0.microphone == edit.1.microphone));
+        assert_eq!(store.get_pending_microphones(), 3);
+        assert_eq!(store.get_requested_microphone(), 0);
+
+        reply(quick_result(Some(microphone_status("")), Ok(())));
+        reply(Update::MicrophoneResult {
+            status: Some(microphone_status("usb")),
+            result: Ok(()),
+            from_settings: true,
+        });
+        pick_microphone(&ui, Key::Home);
+        assert!(jobs.try_recv().is_err(), "Off is already queued");
+        reply(quick_result(Some(microphone_status("")), Ok(())));
+        reply(Update::SettingsResult(Ok(())));
+        assert_eq!(store.get_pending_microphones(), 0);
+        assert_eq!(store.get_active_microphone(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn quick_microphone_can_retry_when_status_reports_rejection() -> anyhow::Result<()> {
+        let ui = dashboard(SettingsSection::Audio)?;
+        let (jobs, reply) = microphone_dashboard(&ui, "", &["", "usb"]);
+        pick_microphone(&ui, Key::End);
+        assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id == "usb"));
+        let revision = ui.get_message_revision();
+        let mut status = microphone_status("");
+        status.last_event = "Rejected".into();
+        status.library_revision += 1;
+        reply(quick_result(Some(status), Err("Rejected".into())));
+        // The library refresh has not returned yet.
+        assert_eq!(ui.get_message(), "Rejected");
+        assert_eq!(ui.get_message_revision(), revision + 1);
+        pick_microphone(&ui, Key::End);
+        assert!(matches!(jobs.try_recv(), Ok(Job::Microphone(id)) if id == "usb"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_replay_edit_keeps_confirmed_microphone() -> anyhow::Result<()> {
+        let ui = dashboard(SettingsSection::Audio)?;
+        let store = ui.global::<Store>();
+        let (jobs, reply) = microphone_dashboard(&ui, "", &["", "default"]);
+        pick_microphone(&ui, Key::End);
+        assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id == "default"));
+        ui.invoke_toggle_buffer();
+        ui.invoke_toggle_buffer();
+        reply(quick_result(Some(microphone_status("default")), Ok(())));
+        assert_eq!(store.get_active_microphone(), 1);
+        ui.invoke_toggle_buffer();
+        assert!(ui.get_message().contains("busy"));
+        for _ in 0..2 {
+            assert!(matches!(jobs.try_recv()?, Job::Settings(edit)
+                if edit.0.microphone == edit.1.microphone));
+        }
+        assert_eq!(store.get_active_microphone(), 1);
+        pick_microphone(&ui, Key::Home);
+        assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_microphone_after_two_replay_rollbacks() -> anyhow::Result<()> {
+        missing_microphone_rollback(2)
+    }
+
+    #[test]
+    fn missing_microphone_after_one_replay_rollback() -> anyhow::Result<()> {
+        missing_microphone_rollback(1)
+    }
+
+    #[test]
+    fn missing_microphone_after_full_queue() -> anyhow::Result<()> {
+        missing_microphone_rollback(0)
+    }
+
+    fn missing_microphone_rollback(rejections: usize) -> anyhow::Result<()> {
+        let ui = dashboard(SettingsSection::Audio)?;
+        let store = ui.global::<Store>();
+        let (jobs, reply) = microphone_dashboard(&ui, "", &["", "default", "usb"]);
+        ui.invoke_refresh_sources();
+        pick_microphone(&ui, Key::End);
+        assert!(matches!(jobs.try_recv()?, Job::Sources));
+        assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id == "usb"));
+        // The device disappears before its preference is saved with Replay off.
+        reply(microphone_sources(&["", "default"]));
+        reply(quick_result(Some(microphone_status("usb")), Ok(())));
+
+        for _ in 0..rejections {
+            ui.invoke_toggle_buffer();
+            assert!(matches!(jobs.try_recv()?, Job::Settings(edit)
+                if !edit.0.replay_enabled && edit.1.replay_enabled && edit.1.microphone == "usb"));
+            reply(Update::SettingsResult(Err("Microphone unavailable".into())));
+        }
+        if rejections == 0 {
+            ui.invoke_refresh_sources();
+            ui.invoke_refresh_sources();
+            ui.invoke_toggle_buffer();
+            assert!(ui.get_message().contains("busy"));
+            assert!(matches!(jobs.try_recv()?, Job::Sources));
+            assert!(matches!(jobs.try_recv()?, Job::Sources));
+        }
+        assert_eq!(store.get_active_microphone(), 2);
+        assert_eq!(ui.get_mic_index(), 2);
+        pick_microphone(&ui, Key::Home);
+        assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id.is_empty()));
+        reply(quick_result(Some(microphone_status("")), Ok(())));
+        assert_eq!(store.get_active_microphone(), 0);
+        assert_eq!(ui.get_mic_index(), 0);
+        ui.set_quality_index(0);
+        store.invoke_save_settings();
+        let Job::Settings(edit) = jobs.try_recv()? else {
+            anyhow::bail!("Expected a quality edit")
+        };
+        assert_ne!(edit.0.bitrate_kbps, edit.1.bitrate_kbps);
+        assert!(edit.0.microphone.is_empty() && edit.1.microphone.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_microphone_in_status_and_source_refresh() -> anyhow::Result<()> {
+        let ui = dashboard(SettingsSection::Audio)?;
+        let store = ui.global::<Store>();
+        let (_jobs, reply) = microphone_dashboard(&ui, "", &["", "default"]);
+        let mut status = microphone_status("usb");
+        status.settings.fps = 30;
+        reply(Update::Status(status));
+        assert_eq!((store.get_active_microphone(), ui.get_mic_index()), (2, 2));
+        reply(microphone_sources(&["", "default"]));
+        assert_eq!((store.get_active_microphone(), ui.get_mic_index()), (2, 2));
+        // A shortcut update and a quick change must leave a deliberate Audio edit alone.
+        ui.set_mic_index(1);
+        let mut off = microphone_status("");
+        off.settings.fps = 30;
+        off.settings.save_hotkey = "F6".into();
+        reply(Update::Status(off));
+        assert_eq!(ui.get_saved_shortcuts().replay, "F6");
+        assert_eq!((store.get_active_microphone(), ui.get_mic_index()), (0, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn quick_microphone_can_reverse_after_lost_status() -> anyhow::Result<()> {
+        let ui = dashboard(SettingsSection::Audio)?;
+        let (jobs, reply) = microphone_dashboard(&ui, "", &["", "default"]);
+        pick_microphone(&ui, Key::End);
+        assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id == "default"));
+        reply(Update::Offline("Status failed".into()));
+        reply(quick_result(None, Ok(())));
+        assert!(!ui.get_connected() && ui.get_recorder_menu_open());
+        assert_eq!(ui.global::<Store>().get_active_microphone(), 0);
+        press(&ui, Key::UpArrow);
+        assert!(
+            jobs.try_recv().is_err(),
+            "Clamping at Off is not a selection"
+        );
+        pick_microphone(&ui, Key::Home);
+        assert!(matches!(jobs.try_recv(), Ok(Job::Microphone(id)) if id.is_empty()));
+        reply(quick_result(Some(microphone_status("")), Ok(())));
+        assert!(ui.get_connected());
+        pick_microphone(&ui, Key::Home);
+        assert!(jobs.try_recv().is_err(), "Off is now confirmed");
+        Ok(())
+    }
+
+    #[test]
+    fn quick_microphone_follows_changes_from_audio_settings() -> anyhow::Result<()> {
+        let ui = dashboard(SettingsSection::Audio)?;
+        let store = ui.global::<Store>();
+        let (tx, requests) = mpsc::channel();
+        store.on_quick_microphone(move |index| tx.send(index).unwrap());
+        pick_microphone(&ui, Key::End);
+        assert_eq!(requests.try_recv(), Ok(1));
+        assert_eq!(store.get_active_microphone(), 0);
+
+        // Confirm the request, then turn the microphone off from Audio while the menu is hidden.
+        ui.set_recorder_menu_open(false);
+        ui.set_mic_index(1);
+        store.set_active_microphone(1);
+        choose(&ui, 800., 250., Key::Home);
+        assert_eq!(ui.get_mic_index(), 0);
+        store.set_active_microphone(ui.get_mic_index());
+        assert!(requests.try_recv().is_err());
+        pick_microphone(&ui, Key::End);
+        assert_eq!(requests.try_recv(), Ok(1));
+        Ok(())
+    }
+
+    #[test]
+    fn portal_mode_can_be_reselected_after_rollback() -> anyhow::Result<()> {
+        let ui = dashboard(SettingsSection::Capture)?;
+        let store = ui.global::<Store>();
+        let mut sources = Sources {
+            targets: ["display:0", "portal:window"]
+                .map(|id| Choice {
+                    id: id.into(),
+                    label: id.into(),
+                })
+                .into(),
+            ..Default::default()
+        };
+        let saved = Settings::default();
+        settings::populate(&ui, &saved, &mut sources);
+        assert!(store.get_portal_capture());
+        let weak = ui.as_weak();
+        let choices = sources.clone();
+        store.on_select_mode(move |mode| {
+            settings::source_mode(&weak.unwrap(), &choices, mode, None)
+        });
+        let weak = ui.as_weak();
+        let (tx, requests) = mpsc::channel();
+        store.on_save_settings(move || tx.send(weak.unwrap().get_target_index()).unwrap());
+        for attempt in 1..=2 {
+            choose(&ui, 800., 196., Key::End);
+            assert_eq!(requests.try_recv(), Ok(1), "Window selection {attempt}");
+            assert_eq!(store.get_source_mode(), 2);
+            assert!(!ui.get_source_is_window());
+            // A rejected save restores the current recorder settings.
+            settings::populate(&ui, &saved, &mut sources);
+            assert_eq!(ui.get_target_index(), 0);
+            assert_eq!(store.get_source_mode(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn offline_return_keeps_the_custom_game_prompt_for_retry() -> anyhow::Result<()> {
+        let ui = dashboard(SettingsSection::Capture)?;
+        let (tx, requests) = mpsc::channel();
+        ui.on_register_game(move |path, name| tx.send((path, name)).unwrap());
+        ui.invoke_name_custom_game("game.exe".into(), "".into());
+        press(&ui, Key::Return);
+        assert!(requests.try_recv().is_err());
+        press(&ui, "Sample");
+        ui.set_connected(false);
+        press(&ui, Key::Return);
+        assert!(requests.try_recv().is_err());
+        ui.set_connected(true);
+        press(&ui, Key::Return);
+        assert_eq!(requests.try_recv()?, ("game.exe".into(), "Sample".into()));
+        Ok(())
+    }
 
     #[test]
     fn storage_readings_distinguish_missing_from_zero() {
