@@ -1,10 +1,13 @@
 //! XDG autostart launches just the recorder. Source and test scopes never
 //! modify the desktop's startup list.
 use anyhow::{Context, Result, ensure};
-use rustix::fs::{CWD, Mode, OFlags, RenameFlags, open, renameat_with};
+use rustix::{
+    fs::{CWD, Mode, OFlags, RenameFlags, open, renameat_with},
+    io::Errno,
+};
 use std::{
     fs,
-    io::{ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -154,17 +157,35 @@ fn update_from(path: &Path, previous: Option<Entry>, command: Option<&str>) -> R
     } else {
         None
     };
-    let publish = || {
-        if let Some(file) = next {
-            file.persist_noclobber(path)?;
-        }
-        Ok(())
-    };
     let Some(previous) = previous else {
-        return publish();
+        return publish(path, next);
     };
 
-    commit(path, stage, previous, publish)
+    commit(path, stage, previous, || publish(path, next))
+}
+
+fn publish(path: &Path, next: Option<tempfile::NamedTempFile>) -> Result<()> {
+    if let Some(file) = next {
+        // Drop the temporary file before rollback tries to remove the stage.
+        move_to_public(file.path(), path)?;
+    }
+    Ok(())
+}
+
+// Both publication and rollback must yield to a new owner of the public name.
+fn move_to_public(source: &Path, path: &Path) -> io::Result<()> {
+    match renameat_with(CWD, source, CWD, path, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(error) => link_if_unsupported(source, path, error),
+    }
+}
+
+fn link_if_unsupported(source: &Path, path: &Path, error: Errno) -> io::Result<()> {
+    if !matches!(error, Errno::NOSYS | Errno::INVAL | Errno::NOTSUP) {
+        return Err(error.into());
+    }
+    fs::hard_link(source, path)?;
+    fs::remove_file(source)
 }
 
 fn commit(
@@ -176,9 +197,9 @@ fn commit(
     // Never let recursive TempDir cleanup discard a displaced entry.
     let stage = stage.keep();
     let backup = stage.join("previous");
-    // Claim the name first. Only the private entry can be removed, and both
-    // publication and rollback must yield to a new owner of the public name.
-    if let Err(error) = renameat_with(CWD, path, CWD, &backup, RenameFlags::NOREPLACE) {
+    // Only the fresh private directory has a known-empty destination. Claim
+    // the entry even on filesystems that lack RENAME_NOREPLACE.
+    if let Err(error) = fs::rename(path, &backup) {
         drop(publish);
         let _ = fs::remove_dir(stage);
         return Err(error.into());
@@ -193,7 +214,7 @@ fn commit(
     };
     let result = finish();
     if result.is_err()
-        && let Err(restore) = renameat_with(CWD, &backup, CWD, path, RenameFlags::NOREPLACE)
+        && let Err(restore) = move_to_public(&backup, path)
     {
         return result.with_context(|| {
             format!(
@@ -297,8 +318,15 @@ mod tests {
         fs::write(&path, MARKER)?;
         let previous = read(&path)?.unwrap();
         let stage = tempfile::tempdir_in(&dir)?;
-        let error = commit(&path, stage, previous, || anyhow::bail!("write failed")).unwrap_err();
-        assert_eq!(error.to_string(), "write failed");
+        let next = tempfile::NamedTempFile::new_in(&stage)?;
+        let error = commit(&path, stage, previous, || {
+            publish(&dir.path().join("missing/entry"), Some(next))
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            ErrorKind::NotFound
+        );
         assert_eq!(fs::read_to_string(&path)?, MARKER);
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
 
@@ -308,12 +336,40 @@ mod tests {
         let next = tempfile::NamedTempFile::new_in(&stage)?;
         let error = commit(&path, stage, previous, || {
             fs::write(&path, "other writer")?;
-            next.persist_noclobber(&path)?;
-            Ok(())
+            publish(&path, Some(next))
         })
         .unwrap_err();
         assert!(error.to_string().contains(&backup.display().to_string()));
         assert_eq!(fs::read_to_string(&path)?, "other writer");
+        assert_eq!(fs::read_to_string(&backup)?, MARKER);
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_exclusive_rename_uses_links_without_clobbering() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("clipp-rs.desktop");
+        let stage = tempfile::tempdir_in(&dir)?;
+        let backup = stage.path().join("previous");
+        for error in [Errno::NOSYS, Errno::INVAL, Errno::NOTSUP] {
+            fs::write(&backup, MARKER)?;
+            let inode = backup.metadata()?.ino();
+            fs::write(&path, "other writer")?;
+            let conflict = link_if_unsupported(&backup, &path, error).unwrap_err();
+            assert_eq!(conflict.kind(), ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_to_string(&path)?, "other writer");
+            fs::remove_file(&path)?;
+            link_if_unsupported(&backup, &path, error)?;
+            assert_eq!(path.metadata()?.ino(), inode);
+            assert!(!backup.exists());
+            update(&path, Some("new"))?;
+            update(&path, None)?;
+            assert!(!path.exists());
+        }
+        fs::write(&backup, MARKER)?;
+        let denied = link_if_unsupported(&backup, &path, Errno::ACCESS).unwrap_err();
+        assert_eq!(denied.kind(), ErrorKind::PermissionDenied);
+        assert!(!path.exists());
         assert_eq!(fs::read_to_string(&backup)?, MARKER);
         Ok(())
     }
