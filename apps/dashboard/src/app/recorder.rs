@@ -227,14 +227,13 @@ impl App {
             });
         let current = self.settings.insert(status.settings);
         if refresh_settings {
-            // A form rollback can use an older queued edit. Only recorder
-            // status and device refreshes own the active source labels.
-            settings::active_sources(ui, current, &self.sources);
             if self.pending_settings == 0 {
                 self.settings_choices = settings::populate(ui, current, &mut self.sources);
             } else {
                 settings::capture_caption(ui, current, &self.sources);
             }
+            // Populating the form can append a row for a missing saved device.
+            settings::active_sources(ui, current, &self.sources);
         }
         // Save follows the active preset, even when a rejected edit repopulates the form.
         let seconds = status.capture["effective_replay_seconds"]
@@ -311,6 +310,10 @@ impl App {
             return;
         }
         self.settings_choices = settings::populate(ui, base, &mut self.sources);
+        // The form may roll back to a queued edit. Labels follow the recorder.
+        if let Some(current) = &self.settings {
+            settings::active_sources(ui, current, &self.sources);
+        }
     }
 
     pub(super) fn settings_result(&mut self, ui: &Dashboard, result: Result<(), String>) {
@@ -322,6 +325,7 @@ impl App {
                 && (result.is_err() || Some(current) != submitted.as_ref())
             {
                 self.settings_choices = settings::populate(ui, current, &mut self.sources);
+                settings::active_sources(ui, current, &self.sources);
             }
         }
         if let Err(e) = result {
@@ -470,7 +474,12 @@ mod tests {
             ui.invoke_dispatch();
         };
         reply(Update::Status(microphone_status(saved)));
-        reply(Update::Sources(Sources {
+        reply(microphone_sources(ids));
+        (jobs, reply)
+    }
+
+    fn microphone_sources(ids: &[&str]) -> Update {
+        Update::Sources(Sources {
             microphones: ids
                 .iter()
                 .map(|&id| Choice {
@@ -479,8 +488,7 @@ mod tests {
                 })
                 .collect(),
             ..Default::default()
-        }));
-        (jobs, reply)
+        })
     }
 
     fn quick_result(status: Option<Box<Status>>, result: Result<(), String>) -> Update {
@@ -609,6 +617,86 @@ mod tests {
         assert_eq!(store.get_active_microphone(), 1);
         pick_microphone(&ui, Key::Home);
         assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_microphone_after_two_replay_rollbacks() -> anyhow::Result<()> {
+        missing_microphone_rollback(2)
+    }
+
+    #[test]
+    fn missing_microphone_after_one_replay_rollback() -> anyhow::Result<()> {
+        missing_microphone_rollback(1)
+    }
+
+    #[test]
+    fn missing_microphone_after_full_queue() -> anyhow::Result<()> {
+        missing_microphone_rollback(0)
+    }
+
+    fn missing_microphone_rollback(rejections: usize) -> anyhow::Result<()> {
+        let ui = dashboard(SettingsSection::Audio)?;
+        let store = ui.global::<Store>();
+        let (jobs, reply) = microphone_dashboard(&ui, "", &["", "default", "usb"]);
+        ui.invoke_refresh_sources();
+        pick_microphone(&ui, Key::End);
+        assert!(matches!(jobs.try_recv()?, Job::Sources));
+        assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id == "usb"));
+        // The device disappears before its preference is saved with Replay off.
+        reply(microphone_sources(&["", "default"]));
+        reply(quick_result(Some(microphone_status("usb")), Ok(())));
+
+        for _ in 0..rejections {
+            ui.invoke_toggle_buffer();
+            assert!(matches!(jobs.try_recv()?, Job::Settings(edit)
+                if !edit.0.replay_enabled && edit.1.replay_enabled && edit.1.microphone == "usb"));
+            reply(Update::SettingsResult(Err("Microphone unavailable".into())));
+        }
+        if rejections == 0 {
+            ui.invoke_refresh_sources();
+            ui.invoke_refresh_sources();
+            ui.invoke_toggle_buffer();
+            assert!(ui.get_message().contains("busy"));
+            assert!(matches!(jobs.try_recv()?, Job::Sources));
+            assert!(matches!(jobs.try_recv()?, Job::Sources));
+        }
+        assert_eq!(store.get_active_microphone(), 2);
+        assert_eq!(ui.get_mic_index(), 2);
+        pick_microphone(&ui, Key::Home);
+        assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id.is_empty()));
+        reply(quick_result(Some(microphone_status("")), Ok(())));
+        assert_eq!(store.get_active_microphone(), 0);
+        assert_eq!(ui.get_mic_index(), 0);
+        ui.set_quality_index(0);
+        store.invoke_save_settings();
+        let Job::Settings(edit) = jobs.try_recv()? else {
+            anyhow::bail!("Expected a quality edit")
+        };
+        assert_ne!(edit.0.bitrate_kbps, edit.1.bitrate_kbps);
+        assert!(edit.0.microphone.is_empty() && edit.1.microphone.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_microphone_in_status_and_source_refresh() -> anyhow::Result<()> {
+        let ui = dashboard(SettingsSection::Audio)?;
+        let store = ui.global::<Store>();
+        let (_jobs, reply) = microphone_dashboard(&ui, "", &["", "default"]);
+        let mut status = microphone_status("usb");
+        status.settings.fps = 30;
+        reply(Update::Status(status));
+        assert_eq!((store.get_active_microphone(), ui.get_mic_index()), (2, 2));
+        reply(microphone_sources(&["", "default"]));
+        assert_eq!((store.get_active_microphone(), ui.get_mic_index()), (2, 2));
+        // A shortcut update and a quick change must leave a deliberate Audio edit alone.
+        ui.set_mic_index(1);
+        let mut off = microphone_status("");
+        off.settings.fps = 30;
+        off.settings.save_hotkey = "F6".into();
+        reply(Update::Status(off));
+        assert_eq!(ui.get_saved_shortcuts().replay, "F6");
+        assert_eq!((store.get_active_microphone(), ui.get_mic_index()), (0, 1));
         Ok(())
     }
 
