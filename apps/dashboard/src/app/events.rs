@@ -815,7 +815,7 @@ impl App {
                         message(ui, e);
                     }
                 }
-                Update::Library { browse, page } => self.update_library(ui, browse, page),
+                Update::Library { token, page } => self.update_library(ui, token, page),
                 Update::Detail { token, result } => self.finish_clip_request(ui, token, result),
                 Update::Sources(sources) => self.update_sources(ui, sources),
                 Update::Message(text) => message(ui, text),
