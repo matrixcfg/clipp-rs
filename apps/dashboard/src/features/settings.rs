@@ -250,6 +250,7 @@ pub(crate) fn capture_caption(ui: &Dashboard, settings: &Settings, sources: &Sou
 pub(crate) fn update_sources(
     ui: &Dashboard,
     settings: &Settings,
+    form_microphone: &str,
     current: &mut Sources,
     sources: Sources,
 ) {
@@ -259,11 +260,7 @@ pub(crate) fn update_sources(
         ui.get_system_index(),
         &settings.desktop_audio,
     );
-    let mic = picked(
-        &current.microphones,
-        ui.get_mic_index(),
-        &settings.microphone,
-    );
+    let mic = picked(&current.microphones, ui.get_mic_index(), form_microphone);
     let store = ui.global::<Store>();
     let pending_mode = (ui.get_target_index() < 0).then(|| store.get_source_mode());
     if store.get_pending_microphones() > 0 {
