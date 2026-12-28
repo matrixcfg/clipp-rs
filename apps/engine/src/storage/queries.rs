@@ -1,8 +1,8 @@
 use super::{Library, checked, files::valid_media_name};
-use clipp_protocol::Clip;
+use clipp_protocol::{Clip, media::read_limited};
 use rusqlite::{OptionalExtension, Row, params};
 use serde::Deserialize;
-use std::{fs::File, io::Read, path::Path};
+use std::{fs::File, io, path::Path};
 
 const COLUMNS: &str = "id, title, filename, kind, duration_ms, created_ms, bytes, trashed, game, EXISTS(SELECT 1 FROM favorites WHERE clip_id=clips.id)";
 pub(super) const MAX_RETURNED_BOOKMARKS: usize = 4096;
@@ -19,7 +19,8 @@ impl Library {
                 let file: String = ctx.get(1)?;
                 let ms: i64 = ctx.get(2)?;
                 Ok(valid_media_name(&id, &file)
-                    && read_bookmarks(&media.join(file), ms.max(0) as u64).is_empty())
+                    && read_bookmarks(&media.join(file), ms.max(0) as u64)
+                        .is_ok_and(|marks| marks.is_empty()))
             },
         ))
     }
@@ -66,8 +67,8 @@ impl Library {
         // The original Browse and List responses contain videos understood by v1 dashboards.
         let filter = "ready=1 AND trashed BETWEEN ?1 AND ?2
                       AND (?3='all_media' OR (?3='unmarked_sessions' AND kind='session' AND clipp_unmarked(id,filename,duration_ms)) OR (?3='favorites' AND EXISTS(SELECT 1 FROM favorites WHERE clip_id=clips.id)) OR kind=?3 OR (?3='' AND kind!='screenshot'))
-                      AND (?4='' OR instr(lower(title),lower(?4))>0)";
-        let filter = format!("{filter} AND (?5='[]' OR game IN (SELECT value FROM json_each(?5)))");
+                      AND (?4='' OR instr(lower(title),lower(?4))>0)
+                      AND (?5='[]' OR game IN (SELECT value FROM json_each(?5)))";
         let selected = checked(serde_json::to_string(games))?;
         let end = if trashed { 2 } else { 0 };
         let tx = checked(self.db.unchecked_transaction())?;
@@ -194,7 +195,7 @@ impl Library {
         let kind: String = row.get(3)?;
         let duration_ms = get_u64(row, 4)?;
         let bookmarks_ms = if with_bookmarks && (kind == "session" || id.starts_with("Edit-")) {
-            read_bookmarks(&path, duration_ms)
+            read_bookmarks(&path, duration_ms).unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -226,26 +227,20 @@ struct Bookmarks {
     timestamps_ms: Vec<u64>,
 }
 
-fn read_bookmarks(video: &Path, duration_ms: u64) -> Vec<u64> {
-    fn read(path: &Path) -> Option<Bookmarks> {
-        const LIMIT: usize = MAX_RETURNED_BOOKMARKS * 21 + 1024;
-        let mut bytes = Vec::new();
-        File::open(path)
-            .ok()?
-            .take((LIMIT + 1) as u64)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() > LIMIT {
-            return None;
-        }
-        serde_json::from_slice(&bytes).ok()
+fn read_bookmarks(video: &Path, duration_ms: u64) -> io::Result<Vec<u64>> {
+    const LIMIT: usize = MAX_RETURNED_BOOKMARKS * 21 + 1024;
+    let path = video.with_extension("bookmarks.json");
+    let file = File::open(&path);
+    // Only a missing entry means no bookmarks. Opening a dangling link also returns NotFound.
+    let missing = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+    if file.as_ref().is_err_and(missing) && path.symlink_metadata().as_ref().is_err_and(missing) {
+        return Ok(Vec::new());
     }
-    read(&video.with_extension("bookmarks.json"))
-        .into_iter()
-        .flat_map(|data| data.timestamps_ms)
-        .filter(|&time| time <= duration_ms)
-        .take(MAX_RETURNED_BOOKMARKS)
-        .collect()
+    let bytes = read_limited(file?, LIMIT)?;
+    let Bookmarks { mut timestamps_ms } = serde_json::from_slice(&bytes)?;
+    timestamps_ms.retain(|&time| time <= duration_ms);
+    timestamps_ms.truncate(MAX_RETURNED_BOOKMARKS);
+    Ok(timestamps_ms)
 }
 
 fn get_u64(row: &Row<'_>, column: usize) -> rusqlite::Result<u64> {
