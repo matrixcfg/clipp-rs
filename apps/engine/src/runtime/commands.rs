@@ -36,11 +36,12 @@ impl Engine {
         #[cfg(target_os = "linux")]
         {
             capture["remembered_display"] = crate::capture::display::remembered(&self.root).into();
+            if let Some(enabled) = tray::autostart::enabled() {
+                capture["start_at_login"] = enabled.into();
+            }
         }
-        #[cfg(unix)]
-        if let Some(enabled) = tray::autostart::enabled() {
-            capture["start_at_login"] = enabled.into();
-        }
+        #[cfg(target_os = "macos")]
+        tray::autostart::report(&mut capture, &mut self.last);
         capture["library_folder"] = json!(self.library_root);
         capture["max_filter_games"] = json!(clipp_protocol::MAX_FILTER_GAMES);
         capture["library_bytes"] = json!(
@@ -342,8 +343,10 @@ impl Engine {
             Command::Quit => unreachable!("Quit is handled by the engine loop"),
             #[cfg(target_os = "linux")]
             Command::ForgetDisplay => crate::capture::display::forget(&self.root)?,
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             Command::SetStartAtLogin { enabled } => tray::autostart::set(enabled)?,
+            #[cfg(target_os = "macos")]
+            Command::SetStartAtLogin { enabled } => tray::autostart::set(enabled, &mut self.last)?,
             #[cfg(target_os = "macos")]
             Command::RequestCaptureAccess => crate::capture::Selector::request_access()?,
             Command::Status => return Ok(serde_json::to_value(self.status())?),
