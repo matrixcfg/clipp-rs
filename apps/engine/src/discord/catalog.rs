@@ -136,6 +136,12 @@ impl Catalog {
                     exe.name
                 };
                 if let Some(name) = Path::new(&path).file_name().and_then(|n| n.to_str()) {
+                    if exe.os == "win32"
+                        && (name.contains(['<', '>', ':', '"', '|', '?', '*'])
+                            || name.bytes().any(|b| b < 32))
+                    {
+                        continue;
+                    }
                     index(&mut catalog.files, name.to_ascii_lowercase(), id);
                 }
             }
@@ -354,6 +360,7 @@ mod tests {
             json!([{"id":"1","name":"Bad SKU","third_party_skus":[{"distributor":"steam","id":"bad"}]}]),
             json!([{"id":"2","name":"No file","executables":[{"os":"win32","name":""}]}]),
             json!([{"id":"5","name":"Bad file","executables":[{"os":"win32","name":"bad\0game.exe"}]}]),
+            json!([{"id":"7","name":"Wildcard","executables":[{"os":"win32","name":"Binaries/*.exe"}]}]),
             #[cfg(target_os = "linux")]
             json!([{"id":"6","name":"Epic only","third_party_skus":[{"distributor":"epic","id":"1234"}]}]),
             json!([
