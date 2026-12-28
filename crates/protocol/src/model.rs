@@ -54,7 +54,7 @@ pub struct Sources {
     #[serde(default)]
     pub audio_applications: Vec<Choice>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     #[serde(default)]
     pub game_presets: Option<Vec<crate::GamePreset>>,

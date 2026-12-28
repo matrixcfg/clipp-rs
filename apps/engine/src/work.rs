@@ -223,7 +223,7 @@ impl Media {
     }
 
     pub(crate) fn render(&mut self, edit: Box<ClipEdit>) -> Result<u64> {
-        if matches!(self.render_status().state, RenderState::Running(_)) {
+        if matches!(&self.render, Some(job) if job.result.get().is_none()) {
             bail!("A clip is already being rendered");
         }
         // A dashboard can outlive the recorder. Start above legacy counters
@@ -448,6 +448,13 @@ mod tests {
         assert!(!job.cancelled());
         next.cancel_render(token)?;
         assert!(job.cancelled());
+        // Cancellation is only a request until the worker publishes a result.
+        job.progress(45);
+        assert!(next.render(edit()).is_err());
+        assert_eq!(next.render_status().state, RenderState::Running(45));
+        job.result.set(RenderState::Cancelled).unwrap();
+        assert_eq!(next.render_status().state, RenderState::Cancelled);
+        assert_eq!(next.render(edit())?, token + 1);
         next.finish();
         Ok(())
     }

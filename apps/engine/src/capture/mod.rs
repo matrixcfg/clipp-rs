@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use spool::{Job, Segments};
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -490,6 +490,14 @@ impl Capture {
                 }
             }
         }
+        self.start_export(spool::export, |dir| fs::remove_dir_all(dir));
+    }
+
+    fn start_export(
+        &mut self,
+        export: fn(&Path, &Path, &Path) -> Result<(PathBuf, String)>,
+        cleanup: fn(&Path) -> std::io::Result<()>,
+    ) {
         if self.exporter.is_none()
             && let Some(j) = self.jobs.iter().find(|j| j.ready())
         {
@@ -497,8 +505,11 @@ impl Capture {
             self.exporter = Some((
                 dir.clone(),
                 thread::spawn(move || {
-                    let (path, kind) = spool::export(&dir, &tools, &media)?;
-                    Ok((path, kind, fs::remove_dir_all(dir)))
+                    let (path, kind) = export(&dir, &tools, &media)?;
+                    // A failed rename leaves the active job intact for retry.
+                    // Only the retired copy may be recursively removed.
+                    let retired = spool::retire(&dir)?;
+                    Ok((path, kind, spool::cleanup_retired(&retired, cleanup)))
                 }),
             ));
         }
@@ -546,8 +557,8 @@ impl Capture {
             if !drained && self.exporter.as_ref().is_some_and(|(dir, _)| *dir == path) {
                 continue;
             }
-            if entry.file_type()?.is_dir()
-                && spool::managed_job(&entry.file_name().to_string_lossy())
+            if spool::managed_job(&entry.file_name().to_string_lossy())
+                && entry.file_type()?.is_dir()
             {
                 ensure!(
                     !drained && self.jobs.iter().any(|job| job.dir == path),
@@ -654,9 +665,14 @@ mod tests {
             .media
             .join(dir.file_name().unwrap())
             .with_extension("mp4");
-        fs::write(&published, b"published")?;
-
-        capture.advance_exports();
+        capture.start_export(
+            |dir, _, media| {
+                let path = media.join(dir.file_name().unwrap()).with_extension("mp4");
+                fs::write(&path, b"published")?;
+                Ok((path, "clip".into()))
+            },
+            |dir| fs::remove_dir_all(dir),
+        );
         let (_, worker) = capture.exporter.as_ref().unwrap();
         let start = Instant::now();
         while !worker.is_finished() {
@@ -673,6 +689,32 @@ mod tests {
             [CaptureEvent::Completed { path, kind }] if path == &published && kind == "clip"
         ));
         assert_eq!(fs::read(published)?, b"published");
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_published_export_keeps_the_recovered_job() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut capture = Capture::new(root.path().into(), root.path().into())?;
+        let dir = queue_export(&mut capture)?;
+        let published = capture
+            .media
+            .join(dir.file_name().unwrap())
+            .with_extension("mp4");
+        fs::write(&published, b"")?;
+        drop(capture);
+
+        let mut capture = Capture::new(root.path().into(), root.path().into())?;
+        assert!(capture.jobs[0].ready());
+        capture.stop()?;
+        assert!(matches!(
+            capture.poll().as_slice(),
+            [CaptureEvent::Error(_)]
+        ));
+        assert!(capture.jobs[0].failed);
+        assert_eq!(fs::read(published)?, b"");
+        assert_eq!(fs::read(dir.join(Segments::Transport.part(0)))?, b"segment");
+        assert_eq!(Job::load(dir)?.intent.end, Some(1.));
         Ok(())
     }
 
