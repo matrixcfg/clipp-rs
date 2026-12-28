@@ -16,6 +16,7 @@ use files::{VerifiedMedia, delete_managed, valid_media_name};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use screenshot::Stages;
 use std::{
+    cell::RefCell,
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -52,6 +53,12 @@ pub struct Library {
     db: Connection,
     ffmpeg: PathBuf,
     ffprobe: PathBuf,
+}
+
+#[derive(Default)]
+struct PurgeBatch {
+    stages: Stages,
+    unconfirmed: RefCell<Vec<(String, u64)>>,
 }
 
 impl Library {
@@ -176,14 +183,17 @@ impl Library {
                  ORDER BY trashed DESC,created_ms,id",
                 [newest],
             )?;
-            let cache = Stages::default();
+            let batch = PurgeBatch::default();
             for id in ids {
-                if let Some(size) = self.purge_item(&id, true, &cache)? {
+                if let Some(size) = self.purge_item(&id, true, &batch)? {
                     used = used.saturating_sub(size);
                     if used <= limit {
                         break;
                     }
                 }
+            }
+            for result in self.finish_purges(batch) {
+                result?;
             }
         }
         Ok(used.saturating_add(pending))
@@ -240,8 +250,8 @@ impl Library {
     pub fn trash_batch(&self, action: clipp_protocol::TrashAction) -> Result<String, String> {
         use clipp_protocol::TrashAction;
         type Operation<'a> = &'a dyn Fn(&str) -> Result<(), String>;
-        let cache = Stages::default();
-        let delete = |id: &str| self.purge_with(id, &cache);
+        let batch = PurgeBatch::default();
+        let delete = |id: &str| self.purge_with(id, &batch);
         let reversible = matches!(action, TrashAction::Move(_) | TrashAction::Restore(_));
         let (ids, operation, success): (_, Operation, _) = match action {
             TrashAction::Move(ids) => (ids, &|id| self.trash(id), "Moved to Trash"),
@@ -294,6 +304,7 @@ impl Library {
                 }
             }
         }
+        self.finish_purges(batch).for_each(record);
         if let Some(error) = first_error {
             return Err(format!("{failures} of {} failed. {error}", ids.len()));
         }
@@ -309,18 +320,20 @@ impl Library {
     }
 
     pub fn purge(&self, id: &str) -> Result<(), String> {
-        self.purge_with(id, &Stages::default())
+        let batch = PurgeBatch::default();
+        self.purge_with(id, &batch)?;
+        self.finish_purges(batch).collect()
     }
 
-    fn purge_with(&self, id: &str, cache: &Stages) -> Result<(), String> {
-        self.purge_item(id, false, cache)?
+    fn purge_with(&self, id: &str, batch: &PurgeBatch) -> Result<(), String> {
+        self.purge_item(id, false, batch)?
             .ok_or("Clip changed before deletion")?;
         Ok(())
     }
 
     // Skip known conflicts during eviction. Propagate I/O failures so a lock
     // or partial deletion never causes us to remove a second, healthy file.
-    fn purge_item(&self, id: &str, evict: bool, cache: &Stages) -> Result<Option<u64>, String> {
+    fn purge_item(&self, id: &str, evict: bool, batch: &PurgeBatch) -> Result<Option<u64>, String> {
         let (filename, bytes, trashed, digest) = checked(
             self.db
                 .query_row(
@@ -367,18 +380,18 @@ impl Library {
         {
             return Ok(None);
         }
-        if staged {
-            let stages = if id.starts_with("Screenshot-") {
-                self.purge_screenshot_stages(&dir, id, bytes, verified.as_ref(), cache)?
-            } else {
-                self.staging_paths(&dir, id, bytes, cache)?
-            };
-            for stage in stages {
-                let output = verified
-                    .as_ref()
-                    .ok_or("Cannot verify the remaining stage")?;
-                checked(output.remove_alias(&stage, &media))?;
-            }
+        let (stages, recheck) = if id.starts_with("Screenshot-") {
+            self.purge_screenshot_stages(&dir, id, bytes, verified.as_ref(), &batch.stages)?
+        } else if staged {
+            (self.staging_paths(&dir, id, bytes, &batch.stages)?, false)
+        } else {
+            (Vec::new(), false)
+        };
+        for stage in stages {
+            let output = verified
+                .as_ref()
+                .ok_or("Cannot verify the remaining stage")?;
+            checked(output.remove_alias(&stage, &media))?;
         }
         if let Some(output) = verified {
             checked(output.delete(&media))?;
@@ -389,6 +402,33 @@ impl Library {
         if id.starts_with("Session-") || id.starts_with("Edit-") {
             checked(delete_managed(&media.with_extension("bookmarks.json")))?;
         }
+        if recheck {
+            batch.unconfirmed.borrow_mut().push((id.to_owned(), bytes));
+        } else {
+            self.retire_deletion(id, &media, bytes)?;
+        }
+        Ok(Some(bytes))
+    }
+
+    // Missing finals and external hard links can make a cached miss inconclusive.
+    // Keep trashed=2 until a single fresh scan after all file removals rules out
+    // surviving aliases, including case-only renames on sensitive filesystems.
+    fn finish_purges(&self, batch: PurgeBatch) -> impl Iterator<Item = Result<(), String>> {
+        let fresh = Stages::default();
+        batch
+            .unconfirmed
+            .into_inner()
+            .into_iter()
+            .map(move |(id, bytes)| {
+                let dir = self.managed_dir("media")?;
+                if !self.screenshot_stages(&dir, &id, &fresh)?.is_empty() {
+                    return Err("Cannot verify the remaining screenshot stage".into());
+                }
+                self.retire_deletion(&id, &dir.join(format!("{id}.png")), bytes)
+            })
+    }
+
+    fn retire_deletion(&self, id: &str, media: &Path, bytes: u64) -> Result<(), String> {
         let tx = checked(self.db.unchecked_transaction())?;
         checked(tx.execute("DELETE FROM clips WHERE id=?1 AND trashed=2", [id]))?;
         // A writer may have delayed the DELETE. Keep ownership if a staging
@@ -400,8 +440,7 @@ impl Library {
                 }
             }
         }
-        checked(tx.commit())?;
-        Ok(Some(bytes))
+        checked(tx.commit())
     }
 
     fn managed_dir(&self, dir: &str) -> Result<PathBuf, String> {

@@ -109,12 +109,16 @@ impl Library {
         bytes: u64,
         output: Option<&VerifiedMedia>,
         cache: &Stages,
-    ) -> Result<Vec<PathBuf>, String> {
+    ) -> Result<(Vec<PathBuf>, bool), String> {
         let cached = cache.initial.get().is_some();
         let paths = self.screenshot_stages(media, id, cache)?;
         if !cached {
-            return Ok(paths);
+            return Ok((paths, false));
         }
+        let Some(output) = output else {
+            // The final itself could now be a differently cased stage.
+            return Ok((paths, true));
+        };
         // A previous victim's scan cannot rule out a new direct stage. A
         // new hard link can also have different casing on a sensitive volume.
         let mut changed = false;
@@ -129,19 +133,22 @@ impl Library {
                 changed = true;
             }
         }
-        if let Some(output) = output
-            && checked(output.links())? > paths.len() as u64 + 1
-        {
-            changed = true;
-        }
-        if !changed {
-            return Ok(paths);
+        let extra_links = checked(output.links())? > paths.len() as u64 + 1;
+        if !changed && !extra_links {
+            return Ok((paths, false));
         }
         if cache.refresh.get().is_some() {
-            return Err("Screenshot links changed during deletion. Retry the library scan.".into());
+            if changed {
+                return Err(
+                    "Screenshot links changed during deletion. Retry the library scan.".into(),
+                );
+            }
+            // Link counts include backups outside the library. Reconcile
+            // unknown names together before forgetting these deletions.
+            return Ok((paths, true));
         }
         let _ = cache.refresh.get_or_init(|| scan_stages(media));
-        self.screenshot_stages(media, id, cache)
+        Ok((self.screenshot_stages(media, id, cache)?, false))
     }
 
     pub(crate) fn save_screenshot(
@@ -669,20 +676,25 @@ mod tests {
         }
     }
 
+    fn screenshot_batch(lib: &Library) -> Vec<String> {
+        let ids = ["Screenshot-a", "Screenshot-b", "Screenshot-c"].map(String::from);
+        for id in &ids {
+            let stage = lib.root.join("media").join(format!("{id}.part2"));
+            fs::write(&stage, test_png()).unwrap();
+            fs::write(lib.thumbnail_path(id), b"jpg").unwrap();
+            lib.save_screenshot(&stage, None).unwrap();
+            lib.trash(id).unwrap();
+        }
+        ids.into()
+    }
+
     #[test]
     fn batch_purge_rechecks_links_created_after_the_first_deletion() {
         let dir = tempfile::tempdir().unwrap();
         let open = || Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
         let lib = open();
         let media = dir.path().join("media");
-        let ids = ["Screenshot-a", "Screenshot-b", "Screenshot-c"];
-        for id in ids {
-            let stage = media.join(format!("{id}.part2"));
-            fs::write(&stage, test_png()).unwrap();
-            fs::write(lib.thumbnail_path(id), b"jpg").unwrap();
-            lib.save_screenshot(&stage, None).unwrap();
-            lib.trash(id).unwrap();
-        }
+        let ids = screenshot_batch(&lib);
         let late = media.clone();
         lib.db
             .create_scalar_function(
@@ -708,16 +720,102 @@ mod tests {
              BEGIN SELECT late_links(); END;",
             )
             .unwrap();
-        lib.trash_batch(clipp_protocol::TrashAction::Delete(
-            ids.map(String::from).to_vec(),
-        ))
-        .unwrap();
+        lib.trash_batch(clipp_protocol::TrashAction::Delete(ids))
+            .unwrap();
         drop(lib);
         for _ in 0..2 {
             let lib = open();
             lib.recover().unwrap();
             assert_eq!(fs::read_dir(&media).unwrap().count(), 0);
             assert!(lib.list(false, 0, 10).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn batch_purge_retains_ownership_of_a_renamed_final() {
+        for rename_after in ["Screenshot-a", "Screenshot-b"] {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+            let lib = open();
+            let ids = screenshot_batch(&lib);
+            let media = dir.path().join("media");
+            let alias = media.join("Screenshot-C.part2");
+            let late = media.clone();
+            lib.db
+                .create_scalar_function(
+                    "rename_final",
+                    1,
+                    rusqlite::functions::FunctionFlags::default(),
+                    move |ctx| {
+                        let id = ctx.get::<String>(0)?;
+                        if id == rename_after {
+                            fs::rename(
+                                late.join("Screenshot-c.png"),
+                                late.join("Screenshot-C.part2"),
+                            )
+                            .unwrap();
+                        } else if id == "Screenshot-a" {
+                            // Force the shared refresh before the later rename.
+                            fs::hard_link(
+                                late.join("Screenshot-b.png"),
+                                late.join("Screenshot-b.part2"),
+                            )
+                            .unwrap();
+                        }
+                        Ok(true)
+                    },
+                )
+                .unwrap();
+            lib.db.execute_batch(
+                "CREATE TEMP TRIGGER late AFTER DELETE ON clips BEGIN SELECT rename_final(OLD.id); END;"
+            ).unwrap();
+            let result = lib.trash_batch(clipp_protocol::TrashAction::Delete(ids));
+            drop(lib);
+            for _ in 0..2 {
+                let lib = open();
+                lib.recover().unwrap();
+                assert!(lib.list(false, 0, 10).unwrap().is_empty());
+                assert!(lib.has_clip("Screenshot-c").unwrap());
+                assert_eq!(fs::read(&alias).unwrap(), test_png());
+                assert_eq!(fs::read_dir(&media).unwrap().count(), 1);
+            }
+            assert!(result.unwrap_err().starts_with("1 of 3 failed"));
+            // Restoring the managed name lets the durable deletion finish.
+            fs::rename(&alias, media.join("Screenshot-c.png")).unwrap();
+            let lib = open();
+            lib.recover().unwrap();
+            assert!(!lib.has_clip("Screenshot-c").unwrap());
+            assert_eq!(fs::read_dir(&media).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn batch_purge_and_eviction_keep_external_backup_links() {
+        for evict in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let lib =
+                Library::open(dir.path().join("library"), PathBuf::new(), PathBuf::new()).unwrap();
+            let ids = screenshot_batch(&lib);
+            let media = lib.root.join("media");
+            for id in &ids {
+                fs::hard_link(media.join(format!("{id}.png")), dir.path().join(id)).unwrap();
+            }
+            if evict {
+                lib.db.execute(
+                    "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready)
+                     VALUES('Clip-d','Latest','Clip-d.mp4','clip',1,4,1<<30,1)", []
+                ).unwrap();
+                assert_eq!(lib.enforce_budget(1, "Clip-d").unwrap(), 1 << 30);
+            } else {
+                lib.trash_batch(clipp_protocol::TrashAction::Delete(ids.clone()))
+                    .unwrap();
+            }
+            assert_eq!(fs::read_dir(&media).unwrap().count(), 0);
+            for id in ids {
+                assert!(!lib.has_clip(&id).unwrap());
+                assert!(!lib.thumbnail_path(&id).exists());
+                assert_eq!(fs::read(dir.path().join(id)).unwrap(), test_png());
+            }
         }
     }
 
