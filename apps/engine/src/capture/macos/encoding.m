@@ -86,11 +86,13 @@ typedef struct {
     CLVideoFrame held;
 } CLVideoClock;
 
+static CLVideoClock video_clock(CMTime origin, CLVideoFrame first) {
+    return (CLVideoClock){ .origin = origin, .held = first };
+}
+
 // VideoToolbox must emit one access unit per slot, even if the worker was
 // delayed between writes. Use the same slot for surface selection and PTS.
-static CLVideoFrame next_frame(CLVideoClock *clock, CLVideoFrame latest, CMTime now,
-                               int32_t fps, CMTime *pts) {
-    if (!clock->index) clock->origin = now;
+static CLVideoFrame next_frame(CLVideoClock *clock, CLVideoFrame latest, int32_t fps, CMTime *pts) {
     *pts = CMTimeMake(clock->index++, fps);
     CMTime published = CMTimeSubtract(latest.published, clock->origin);
     CLVideoFrame current = CMTimeCompare(published, *pts) <= 0 ? latest : clock->held;
@@ -205,10 +207,14 @@ static CLVideoFrame next_frame(CLVideoClock *clock, CLVideoFrame latest, CMTime 
     return write_packet((__bridge CMSampleBufferRef)sample, _hevc, key, fd, error);
 }
 
+- (void)startAt:(CMTime)origin frame:(CLVideoFrame)frame {
+    if (_session) _clock = video_clock(origin, frame);
+}
+
 - (int)writeFrame:(CLVideoFrame)frame to:(int)fd error:(char *)error {
     CMTime pts = kCMTimeInvalid;
     if (_session) {
-        frame = next_frame(&_clock, frame, CMClockGetTime(CMClockGetHostTimeClock()), _fps, &pts);
+        frame = next_frame(&_clock, frame, _fps, &pts);
         if (!frame.image) return clipp_failure(error, @"Missing previous video frame");
     }
     // The next slot may already hold a different surface. Keep this one
@@ -253,34 +259,54 @@ static CLVideoFrame next_frame(CLVideoClock *clock, CLVideoFrame latest, CMTime 
 
 bool clipp_video_timing_fixture(bool blocked) {
     @autoreleasepool {
-        CLVideoClock clock = {0};
         id before = [NSObject new], after = [NSObject new];
+        CLVideoFrame first = { before, 1, CMTimeMake(990, 1000) };
+        CLVideoClock clock = video_clock(CMTimeMake(1000, 1000), first);
         // At 10 FPS either sleep between writes 0 and 1, or start write 1
         // on time and block in the encoder until 420 ms. Scene 3 starts at 400.
         uint64_t prior = blocked ? 2 : 1;
         const struct {
-            int now, published;
+            int published;
             uint64_t latest, expected;
         } writes[] = {
-            {0, -10, 1, 1},
-            {blocked ? 100 : 420, blocked ? 100 : 400, blocked ? 2 : 3, prior},
-            {420, 400, 3, prior},
-            {420, 400, 3, prior},
-            {420, 400, 3, 3},
+            {-10, 1, 1},
+            {blocked ? 100 : 400, blocked ? 2 : 3, prior},
+            {400, 3, prior},
+            {400, 3, prior},
+            {400, 3, 3},
             // Recycled surface, new sequence just after each deadline.
-            {501, 501, 4, 3},
-            {601, 601, 5, 4},
-            {701, 701, 6, 5},
+            {501, 4, 3},
+            {601, 5, 4},
+            {701, 6, 5},
         };
         for (size_t i = 0; i < sizeof writes / sizeof writes[0]; ++i) {
             CLVideoFrame latest = { writes[i].latest < 3 ? before : after, writes[i].latest,
                                     CMTimeMake(1000 + writes[i].published, 1000) };
             CMTime pts;
-            CLVideoFrame frame = next_frame(&clock, latest, CMTimeMake(1000 + writes[i].now, 1000),
-                                            10, &pts);
+            CLVideoFrame frame = next_frame(&clock, latest, 10, &pts);
             if (pts.value != (int64_t)i || pts.timescale != 10 ||
                 frame.image != (writes[i].expected < 3 ? before : after) ||
                 frame.sequence != writes[i].expected) return false;
+        }
+        return true;
+    }
+}
+
+bool clipp_first_frame_fixture(int64_t start, int64_t change) {
+    @autoreleasepool {
+        CLVideoFrame a = { [NSObject new], 1, CMTimeMake(start, NSEC_PER_SEC) };
+        CLVideoFrame b = { [NSObject new], 2, CMTimeMake(change, NSEC_PER_SEC) };
+        // Suspend either just after reading A for the first write or before
+        // that read, when B can already have replaced the latest surface.
+        for (int replaced = 0; replaced < 2; ++replaced) {
+            CLVideoClock clock = video_clock(CMTimeMake(start, NSEC_PER_SEC), a);
+            for (int i = 0; i <= 4; ++i) {
+                CMTime pts;
+                CLVideoFrame frame = next_frame(&clock, (i || replaced) ? b : a, 10, &pts);
+                CLVideoFrame expected = i < 4 ? a : b;
+                if (pts.value != i || pts.timescale != 10 ||
+                    frame.image != expected.image || frame.sequence != expected.sequence) return false;
+            }
         }
         return true;
     }

@@ -70,12 +70,15 @@ fn feed(
     compressed: bool,
     stop: Receiver<()>,
 ) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let origin = input.start_clock();
+    #[cfg(not(target_os = "macos"))]
     let origin = Instant::now();
     let mut index = 0u64;
     loop {
-        let due = origin + Duration::from_secs_f64(index as f64 / f64::from(fps));
+        let due = Duration::from_secs_f64(index as f64 / f64::from(fps));
         if !matches!(
-            stop.recv_timeout(due.saturating_duration_since(Instant::now())),
+            stop.recv_timeout(due.saturating_sub(origin.elapsed())),
             Err(mpsc::RecvTimeoutError::Timeout)
         ) {
             break;

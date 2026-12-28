@@ -41,6 +41,7 @@ typedef struct {
 @interface CLVideoWriter : NSObject
 - (instancetype)initWithSettings:(NSDictionary *)settings hardware:(BOOL)hardware
                            error:(char *)error;
+- (void)startAt:(CMTime)origin frame:(CLVideoFrame)frame;
 - (int)writeFrame:(CLVideoFrame)frame to:(int)fd error:(char *)error;
 @end
 

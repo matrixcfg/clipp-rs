@@ -22,6 +22,7 @@ use std::{
 };
 
 unsafe extern "C" {
+    fn clipp_capture_now() -> i64;
     fn clipp_audio_choices() -> *mut c_char;
     fn clipp_audio_game(context: *mut c_void, path: *const c_char);
     fn clipp_audio_clock() -> i64;
@@ -45,6 +46,20 @@ const JITTER: i64 = RATE / 20;
 #[cfg(test)]
 pub(super) type FixtureAudio = [[f32; FRAMES * 2]; 2];
 
+// Keep nanosecond precision for video deadlines even though PCM uses 48 kHz.
+pub(in crate::capture) struct VideoEpoch(i64);
+
+impl VideoEpoch {
+    pub(in crate::capture) fn elapsed(&self) -> Duration {
+        // SAFETY: reads only the CoreMedia host clock, in nanoseconds.
+        self.elapsed_at(unsafe { clipp_capture_now() })
+    }
+
+    fn elapsed_at(&self, now: i64) -> Duration {
+        Duration::from_nanos((now - self.0).max(0) as u64)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Clock {
     epoch: AtomicI64,
@@ -57,8 +72,11 @@ impl Clock {
         self.end.store(0, Ordering::Relaxed);
     }
 
-    pub(super) fn start(&self) {
-        self.epoch.store(now(), Ordering::Release);
+    pub(super) fn start(&self, origin_ns: i64) -> VideoEpoch {
+        // Round the worker's host timestamp to the nearest PCM sample.
+        let samples = (i128::from(origin_ns) * i128::from(RATE) + 500_000_000) / 1_000_000_000;
+        self.epoch.store(samples as i64, Ordering::Release);
+        VideoEpoch(origin_ns)
     }
 
     fn next(&self, offset: i64, stopping: bool, time: i64) -> Batch {
@@ -343,11 +361,31 @@ mod tests {
     }
 
     #[test]
+    fn delayed_first_write_keeps_the_start_snapshot_audio_and_deadlines() {
+        unsafe extern "C" {
+            fn clipp_first_frame_fixture(start: i64, change: i64) -> bool;
+        }
+        let clock = Clock::default();
+        let epoch = clock.start(1_000_000_000);
+        // After a 420 ms stall, the worker and PCM reader still start at 1 s.
+        assert_eq!(epoch.elapsed_at(1_420_000_000), Duration::from_millis(420));
+        assert_eq!(
+            clock.next(0, false, RATE + RATE * 420 / 1000),
+            Batch::Read {
+                start: RATE,
+                count: FRAMES
+            }
+        );
+        // SAFETY: only synthetic surfaces and host timestamps are used.
+        assert!(unsafe { clipp_first_frame_fixture(epoch.0, 1_400_000_000) });
+    }
+
+    #[test]
     fn buffered_audio_uses_first_video_time_and_drains_exactly_to_stop() {
         let clock = Clock::default();
         assert!(matches!(clock.next(0, false, 1000), Batch::Wait(_)));
         assert_eq!(clock.next(0, true, 1000), Batch::Done);
-        clock.epoch.store(12_000, Ordering::Relaxed);
+        clock.start(250_000_000);
         assert_eq!(clock.next(0, false, 36_000), Batch::Expired);
         assert_eq!(
             clock.next(0, false, 12_000),

@@ -51,6 +51,11 @@ static SCContentFilter *resolve(uint32_t source, pid_t owner, SCShareableContent
     return nil;
 }
 
+int64_t clipp_capture_now(void) {
+    CMTime now = CMClockGetTime(CMClockGetHostTimeClock());
+    return CMTimeConvertScale(now, NSEC_PER_SEC, kCMTimeRoundingMethod_Default).value;
+}
+
 @implementation CLScreen {
     CLVideoFrame _latest;
 }
@@ -62,8 +67,18 @@ static SCContentFilter *resolve(uint32_t source, pid_t owner, SCShareableContent
         BOOL first = _latest.image == nil;
         _latest.image = image;
         ++_latest.sequence;
-        _latest.published = CMClockGetTime(CMClockGetHostTimeClock());
+        _latest.published = CMTimeMake(clipp_capture_now(), NSEC_PER_SEC);
         return first;
+    }
+}
+
+// Pin the first surface while sampling the epoch shared by the worker,
+// audio and VideoToolbox. A later publication cannot replace slot zero.
+- (int64_t)startClock {
+    @synchronized (self) {
+        int64_t origin = clipp_capture_now();
+        [_writer startAt:CMTimeMake(origin, NSEC_PER_SEC) frame:_latest];
+        return origin;
     }
 }
 
@@ -197,6 +212,12 @@ bool clipp_capture_encode(void *context, bool hardware, char *error) {
         screen.writer = [[CLVideoWriter alloc] initWithSettings:screen.settings
                                                       hardware:hardware error:error];
         return screen.writer != nil;
+    }
+}
+
+int64_t clipp_capture_start(void *context) {
+    @autoreleasepool {
+        return [(__bridge CLScreen *)context startClock];
     }
 }
 
