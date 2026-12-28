@@ -197,7 +197,12 @@ impl Editor {
             fields: vec![recording, quality, audio],
         }
     }
-    fn show(&self, store: &Store, previous_name: Option<&str>) {
+    fn unsent_name(&self, store: &Store) -> Option<SharedString> {
+        let name = store.get_preset_name();
+        (name.trim() != self.preset.name.trim()).then_some(name)
+    }
+
+    fn show(&self, store: &Store, draft: Option<SharedString>) {
         let groups = ["Recording", "Video", "Audio"]
             .into_iter()
             .zip(&self.fields)
@@ -209,10 +214,7 @@ impl Editor {
             })
             .collect::<Vec<_>>();
         store.set_preset_groups(ModelRc::new(VecModel::from(groups)));
-        // A reply may arrive while the user is still typing the next name.
-        if previous_name.is_none_or(|name| store.get_preset_name().trim() == name) {
-            store.set_preset_name(self.preset.name.as_str().into());
-        }
+        store.set_preset_name(draft.unwrap_or_else(|| self.preset.name.as_str().into()));
         store.set_preset_path(self.preset.executable.to_string_lossy().as_ref().into());
     }
     fn read(&self, store: &Store) -> GamePreset {
@@ -242,6 +244,11 @@ impl App {
         let store = ui.global::<Store>();
         store.set_has_presets(presets.is_some());
         let next = presets.unwrap_or_default();
+        // A removed game or a name already confirmed by the recorder needs no draft.
+        self.preset_name_drafts.retain(|key, name| {
+            next.iter()
+                .any(|p| executable_key(&p.executable) == *key && p.name.trim() != name.trim())
+        });
         if self.presets == next {
             return;
         }
@@ -284,7 +291,8 @@ impl App {
             }),
             &self.sources,
         );
-        editor.show(&store, None);
+        let draft = self.preset_name_drafts.remove(&key).filter(|_| !create);
+        editor.show(&store, draft);
         self.preset_editor = Some(editor);
         if create {
             self.submit_preset(ui, false, true);
@@ -349,6 +357,9 @@ impl App {
         let Some(pending) = self.pending_presets.get_mut(&key) else {
             return;
         };
+        if removed && result.is_ok() {
+            self.preset_name_drafts.remove(&key);
+        }
         // Replies arrive in order. Only the last one for this game settles its draft.
         pending.count -= 1;
         if pending.count != 0 {
@@ -390,7 +401,7 @@ impl App {
         store.set_existing_preset(true);
         if saved != &current.preset {
             let editor = Editor::new(saved.clone(), &self.sources);
-            editor.show(store, Some(&current.preset.name));
+            editor.show(store, current.unsent_name(store));
             self.preset_editor = Some(editor);
         }
     }
@@ -436,7 +447,16 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
         if let Some(ui) = weak.upgrade() {
             let mut app = state.borrow_mut();
             app.submit_preset(&ui, false, false);
-            app.clear_preset_editor(&ui.global::<Store>());
+            let store = ui.global::<Store>();
+            // Offline, keep only the unsent text. Reopen with fresh recorder settings.
+            if !ui.get_connected()
+                && let Some(editor) = &app.preset_editor
+                && let Some(name) = editor.unsent_name(&store)
+            {
+                let key = executable_key(&editor.preset.executable);
+                app.preset_name_drafts.insert(key, name);
+            }
+            app.clear_preset_editor(&store);
         }
     });
     let weak = ui.as_weak();

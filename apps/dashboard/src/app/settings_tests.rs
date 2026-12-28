@@ -87,6 +87,11 @@ const ARENA: &str = if cfg!(windows) {
 } else {
     "/games/arena"
 };
+const OTHER: &str = if cfg!(windows) {
+    r"C:\Games\Other.exe"
+} else {
+    "/games/other"
+};
 
 fn arena_status() -> Box<Status> {
     let mut current = status(json!({}));
@@ -177,11 +182,6 @@ fn preset_queue_rejection_restores_the_last_queued_rows() -> anyhow::Result<()> 
 fn reopened_presets_keep_only_the_latest_pending_save_for_each_game() -> anyhow::Result<()> {
     let (ui, jobs, send) = dashboard()?;
     let store = ui.global::<Store>();
-    let other = if cfg!(windows) {
-        r"C:\Games\Other.exe"
-    } else {
-        "/games/other"
-    };
     let mut current = arena_status();
     send(Update::Status(current.clone()));
     let open = |path: &str| store.invoke_edit_preset(path.into(), "".into());
@@ -204,8 +204,8 @@ fn reopened_presets_keep_only_the_latest_pending_save_for_each_game() -> anyhow:
     pick_preset(&store, 1, 2);
     assert_eq!(next_preset(&jobs).fps, Some(30));
     store.invoke_close_preset();
-    open(other);
-    assert_eq!(next_preset(&jobs).executable, std::path::Path::new(other));
+    open(OTHER);
+    assert_eq!(next_preset(&jobs).executable, std::path::Path::new(OTHER));
     store.invoke_close_preset();
 
     let reject = |path: &str| {
@@ -222,9 +222,9 @@ fn reopened_presets_keep_only_the_latest_pending_save_for_each_game() -> anyhow:
     assert!(store.get_preset_pending());
     assert_eq!(fields(1).row_data(1).unwrap().index, 0);
     store.invoke_close_preset();
-    open(other);
+    open(OTHER);
     assert!(jobs.try_recv().is_err());
-    reject(other);
+    reject(OTHER);
     assert!(store.get_preset_path().is_empty());
     assert!(!store.get_preset_pending());
     open(ARENA);
@@ -233,20 +233,20 @@ fn reopened_presets_keep_only_the_latest_pending_save_for_each_game() -> anyhow:
     Ok(())
 }
 
-#[test]
-fn preset_reconnect_uses_the_saved_length_after_an_offline_failure() -> anyhow::Result<()> {
-    let (ui, jobs, send) = dashboard()?;
-    ui.show()?;
-    let store = ui.global::<Store>();
+fn disconnect_with_name_draft(
+    store: &Store,
+    jobs: &Receiver<Job>,
+    send: &impl Fn(Update),
+) -> Box<Status> {
     let mut current = arena_status();
     send(Update::Status(current.clone()));
     store.invoke_edit_preset(ARENA.into(), "".into());
-    pick_preset(&store, 0, 3);
-    let saved = next_preset(&jobs);
+    pick_preset(store, 0, 3);
+    let saved = next_preset(jobs);
     assert_eq!(saved.replay_seconds, Some(60));
-    pick_preset(&store, 1, 1);
-    pick_preset(&store, 1, 2); // queue full
-    assert_eq!(next_preset(&jobs).fps, Some(24));
+    pick_preset(store, 1, 1);
+    pick_preset(store, 1, 2); // queue full
+    assert_eq!(next_preset(jobs).fps, Some(24));
     store.set_preset_name("Draft".into());
 
     // The first save succeeded, but neither post-command status could be read.
@@ -261,6 +261,15 @@ fn preset_reconnect_uses_the_saved_length_after_an_offline_failure() -> anyhow::
     store.invoke_submit_preset(false); // focus loss while disconnected
     assert!(jobs.try_recv().is_err());
     current.game_presets = Some(vec![saved]);
+    current
+}
+
+#[test]
+fn preset_reconnect_uses_the_saved_length_after_an_offline_failure() -> anyhow::Result<()> {
+    let (ui, jobs, send) = dashboard()?;
+    ui.show()?;
+    let store = ui.global::<Store>();
+    let current = disconnect_with_name_draft(&store, &jobs, &send);
     send(Update::Status(current));
     pick_preset(&store, 1, 2);
     let edit = next_preset(&jobs);
@@ -273,6 +282,90 @@ fn preset_reconnect_uses_the_saved_length_after_an_offline_failure() -> anyhow::
     assert_eq!(final_edit.name, "Final edit");
     assert_eq!(final_edit.replay_seconds, Some(60));
     assert!(jobs.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn offline_close_restores_only_the_unsent_name_for_the_reopened_game() -> anyhow::Result<()> {
+    let (ui, jobs, send) = dashboard()?;
+    let store = ui.global::<Store>();
+    let open = |path: &str| store.invoke_edit_preset(path.into(), "".into());
+    let mut current = disconnect_with_name_draft(&store, &jobs, &send);
+    store.invoke_close_preset();
+    assert!(store.get_preset_path().is_empty());
+    assert!(jobs.try_recv().is_err());
+
+    let presets = current.game_presets.as_mut().unwrap();
+    presets[0].capture_cursor = Some(false);
+    presets.push(GamePreset {
+        executable: OTHER.into(),
+        name: "Other".into(),
+        ..Default::default()
+    });
+    send(Update::Status(current.clone()));
+    open(OTHER);
+    assert_eq!(store.get_preset_name(), "Other");
+    store.invoke_close_preset();
+    open(&ARENA.to_lowercase());
+    assert!(jobs.try_recv().is_err());
+    pick_preset(&store, 1, 2);
+    let edit = next_preset(&jobs);
+    assert_eq!((edit.replay_seconds, edit.fps), (Some(60), Some(30)));
+    assert_eq!(edit.capture_cursor, Some(false));
+    assert_eq!(edit.name, "Draft");
+
+    // The draft has now been submitted. A rejection must not bring it back.
+    send(Update::Offline("Disconnected".into()));
+    send(Update::PresetResult(
+        ARENA.into(),
+        false,
+        Err("Offline".into()),
+    ));
+    store.invoke_close_preset();
+    send(Update::Status(current));
+    open(ARENA);
+    assert_eq!(store.get_preset_name(), "Arena");
+    store.invoke_close_preset();
+    assert!(jobs.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn offline_close_forgets_confirmed_names_and_removed_presets() -> anyhow::Result<()> {
+    let (ui, jobs, send) = dashboard()?;
+    let store = ui.global::<Store>();
+    let reopen = || {
+        send(Update::Status(arena_status()));
+        store.invoke_edit_preset(ARENA.into(), "".into());
+        assert_eq!(store.get_preset_name(), "Arena");
+        assert!(jobs.try_recv().is_err());
+    };
+    let close = || {
+        store.set_preset_name("Draft".into());
+        send(Update::Offline("Disconnected".into()));
+        store.invoke_close_preset();
+    };
+    reopen();
+    close();
+    let mut renamed = arena_status();
+    renamed.game_presets.as_mut().unwrap()[0].name = "Draft".into();
+    send(Update::Status(renamed));
+    reopen();
+    close();
+    let mut removed = arena_status();
+    removed.game_presets = Some(vec![]);
+    send(Update::Status(removed));
+    reopen();
+
+    // A removal can succeed without a follow-up status.
+    store.invoke_submit_preset(true);
+    assert!(matches!(
+        jobs.try_recv(),
+        Ok(Job::Preset(Command::RemoveGamePreset { .. }))
+    ));
+    close();
+    send(Update::PresetResult(ARENA.into(), true, Ok(())));
+    reopen();
     Ok(())
 }
 
