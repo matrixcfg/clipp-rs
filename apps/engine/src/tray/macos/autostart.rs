@@ -1,5 +1,6 @@
 //! Per-user background launch. Only packaged production copies can register.
 use anyhow::{Context, Result, bail, ensure};
+use clipp_protocol::MACOS_LOGIN_APPROVAL_NOTICE;
 use std::{ffi::CString, os::unix::ffi::OsStrExt};
 
 const AGENT: &str = "Contents/Library/LaunchAgents/com.github.ohne-b.clipp-rs.plist";
@@ -44,8 +45,21 @@ fn registration() -> Option<Registration> {
     }
 }
 
-pub(crate) fn report(capture: &mut serde_json::Value) {
-    if let Some(state) = registration() {
+pub(crate) fn report(capture: &mut serde_json::Value, last_event: &mut String) {
+    report_registration(registration(), capture, last_event);
+}
+
+fn report_registration(
+    state: Option<Registration>,
+    capture: &mut serde_json::Value,
+    last_event: &mut String,
+) {
+    // The recorder outlives the dashboard. Reconcile its retained prompt with the
+    // same snapshot as the switch, including changes made in System Settings.
+    if state != Some(Registration::Pending) && last_event == MACOS_LOGIN_APPROVAL_NOTICE {
+        last_event.clear();
+    }
+    if let Some(state) = state {
         capture["start_at_login"] = (state == Registration::Enabled).into();
         capture["start_at_login_pending"] = (state == Registration::Pending).into();
     }
@@ -71,9 +85,7 @@ fn change(
         (write(enabled), read())
     };
     match (enabled, state) {
-        (true, Some(Pending)) => {
-            bail!("Allow clipp-rs in System Settings → General → Login Items & Extensions")
-        }
+        (true, Some(Pending)) => bail!(MACOS_LOGIN_APPROVAL_NOTICE),
         (true, Some(Enabled)) | (false, Some(Absent)) if ok => Ok(()),
         _ => bail!(
             "Could not change login startup. Check the installed app and Login Items in System Settings"
@@ -83,7 +95,7 @@ fn change(
 
 #[cfg(test)]
 mod tests {
-    use super::{Registration::*, change};
+    use super::{MACOS_LOGIN_APPROVAL_NOTICE, Registration::*, change, report_registration};
     use std::cell::Cell;
 
     #[test]
@@ -100,6 +112,13 @@ mod tests {
         let retry = change(true, read, |_| unreachable!()).unwrap_err();
         assert_eq!(retry.to_string(), notice.to_string());
 
+        let mut last = notice.to_string();
+        let mut capture = serde_json::json!({});
+        report_registration(read(), &mut capture, &mut last);
+        assert_eq!(last, MACOS_LOGIN_APPROVAL_NOTICE);
+        assert_eq!(capture["start_at_login_pending"], true);
+        assert_eq!(capture["start_at_login"], false);
+
         change(false, read, |enabled| {
             assert!(!enabled);
             state.set(Absent);
@@ -107,6 +126,29 @@ mod tests {
         })
         .unwrap();
         change(false, read, |_| unreachable!()).unwrap();
+
+        // The dashboard may close before seeing a single status after cancellation.
+        let mut reopened = serde_json::json!({});
+        report_registration(read(), &mut reopened, &mut last);
+        assert_eq!(reopened["start_at_login_pending"], false);
+        assert_eq!(reopened["start_at_login"], false);
+        assert!(last.is_empty());
+    }
+
+    #[test]
+    fn system_approval_retires_only_the_login_prompt() {
+        let mut last = MACOS_LOGIN_APPROVAL_NOTICE.to_owned();
+        let mut capture = serde_json::json!({});
+        report_registration(Some(Enabled), &mut capture, &mut last);
+        assert_eq!(capture["start_at_login_pending"], false);
+        assert_eq!(capture["start_at_login"], true);
+        assert!(last.is_empty());
+
+        last = "Capture error: source disconnected".into();
+        for state in [Some(Absent), Some(Enabled), Some(Pending), None] {
+            report_registration(state, &mut capture, &mut last);
+            assert_eq!(last, "Capture error: source disconnected");
+        }
     }
 
     #[test]

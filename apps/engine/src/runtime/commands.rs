@@ -41,7 +41,7 @@ impl Engine {
             }
         }
         #[cfg(target_os = "macos")]
-        tray::autostart::report(&mut capture);
+        tray::autostart::report(&mut capture, &mut self.last);
         capture["library_folder"] = json!(self.library_root);
         capture["max_filter_games"] = json!(clipp_protocol::MAX_FILTER_GAMES);
         capture["library_bytes"] = json!(

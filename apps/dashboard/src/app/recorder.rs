@@ -4,7 +4,7 @@ use crate::{
     features::settings,
     platform::client::{Browse, Job},
 };
-use clipp_protocol::{Command, Sources, Status};
+use clipp_protocol::{Command, MACOS_LOGIN_APPROVAL_NOTICE, Sources, Status};
 use slint::ComponentHandle;
 
 impl App {
@@ -208,14 +208,24 @@ impl App {
                 self.open(ui, &id);
             }
         }
-        if status.last_event != self.last_event && needs_notice(&status.last_event) {
-            message(ui, status.last_event.as_str());
+        // The prompt can arrive through a command reply or a retained recorder event.
+        let mut event = status.last_event;
+        if status.capture["start_at_login_pending"] == false {
+            if event == MACOS_LOGIN_APPROVAL_NOTICE {
+                event.clear();
+            }
+            if ui.get_message().as_str() == MACOS_LOGIN_APPROVAL_NOTICE {
+                message(ui, "");
+            }
+        }
+        if event != self.last_event && needs_notice(&event) {
+            message(ui, event.as_str());
         }
         if let Some(warning) = new_storage_warning {
             message(ui, warning);
         }
         self.render_status(ui, status.pid, status.render);
-        self.last_event = status.last_event;
+        self.last_event = event;
         self.show_update(ui, status.update, fresh);
 
         let shortcuts = Shortcuts::from(&status.settings);
@@ -417,6 +427,46 @@ mod tests {
         assert_eq!(login_item_checked(&capture), Some(false));
         capture["start_at_login"] = true.into();
         assert_eq!(login_item_checked(&capture), Some(true));
+    }
+
+    #[test]
+    fn resolved_login_item_dismisses_only_its_approval_notice() -> anyhow::Result<()> {
+        use clipp_protocol::{MACOS_LOGIN_APPROVAL_NOTICE, Settings, Status};
+        use serde_json::json;
+        use std::sync::mpsc;
+
+        let ui = crate::test_dashboard()?;
+        let app = crate::app::bind_dashboard(&ui, None, mpsc::sync_channel(4).0, mpsc::channel().1);
+        let mut status: Status = serde_json::from_value(json!({
+            "pid": 1, "settings": Settings::default(), "jobs": 0, "library_revision": 0,
+            "capture": {"start_at_login": false, "start_at_login_pending": false},
+            "last_event": MACOS_LOGIN_APPROVAL_NOTICE,
+        }))?;
+        let refresh = |status: &Status| app.borrow_mut().update_status(&ui, status.clone());
+        // A fresh dashboard can reconnect to a recorder retaining the pre-cancel event.
+        refresh(&status);
+        assert_eq!(ui.get_message(), "");
+        ui.set_message("Capture failed".into());
+        refresh(&status);
+        assert_eq!(ui.get_message(), "Capture failed");
+
+        status.capture["start_at_login_pending"] = true.into();
+        refresh(&status);
+        assert_eq!(ui.get_message(), MACOS_LOGIN_APPROVAL_NOTICE);
+
+        status.last_event.clear();
+        status.capture["start_at_login_pending"] = false.into();
+        refresh(&status);
+        assert_eq!(ui.get_message(), "");
+        ui.set_message(MACOS_LOGIN_APPROVAL_NOTICE.into());
+        status.capture["start_at_login"] = true.into();
+        refresh(&status);
+        assert_eq!(ui.get_message(), "");
+
+        status.last_event = "Capture failed".into();
+        refresh(&status);
+        assert_eq!(ui.get_message(), "Capture failed");
+        Ok(())
     }
 
     #[test]
