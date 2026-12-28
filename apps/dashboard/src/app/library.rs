@@ -6,6 +6,7 @@ use crate::{
 };
 use clipp_protocol::{Command, TrashAction};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, TimerMode, VecModel};
+use std::sync::mpsc::TrySendError;
 use std::time::Duration;
 
 impl App {
@@ -126,6 +127,30 @@ impl App {
         }
     }
 
+    pub(super) fn sync_browse(&self, ui: &Dashboard) {
+        match self.jobs.try_send(Job::Browse(self.browse.clone())) {
+            Ok(()) => self.browse_retry.stop(),
+            Err(TrySendError::Disconnected(_)) => {
+                self.browse_retry.stop();
+                super::message(ui, "The recorder connection closed");
+            }
+            Err(TrySendError::Full(_)) if self.browse_retry.running() => {}
+            Err(TrySendError::Full(_)) => {
+                // A job can free a slot without changing status or sending any update.
+                let weak = ui.as_weak();
+                self.browse_retry.start(
+                    TimerMode::Repeated,
+                    Duration::from_millis(200),
+                    move || {
+                        if let Some(ui) = weak.upgrade() {
+                            ui.invoke_dispatch();
+                        }
+                    },
+                );
+            }
+        }
+    }
+
     pub(super) fn load_browse(&mut self, ui: &Dashboard, browse: Browse) -> bool {
         if self.browse == browse {
             return true;
@@ -133,6 +158,7 @@ impl App {
         if ui.get_connected() && !self.send(ui, Job::Browse(browse.clone())) {
             return false;
         }
+        self.browse_retry.stop();
         ui.global::<crate::Store>()
             .set_selected_ids(Default::default());
         self.browse = browse;
@@ -302,7 +328,7 @@ fn reconnect_loads_the_latest_offline_view() -> anyhow::Result<()> {
     let ui = crate::test_dashboard()?;
     let (tx, jobs) = mpsc::sync_channel(1);
     let (updates, rx) = mpsc::channel();
-    let _app = super::bind_dashboard(&ui, None, tx, rx);
+    let _app = super::bind_dashboard(&ui, None, tx.clone(), rx);
     let send = |update| {
         updates.send(update).unwrap();
         ui.invoke_dispatch();
@@ -332,23 +358,32 @@ fn reconnect_loads_the_latest_offline_view() -> anyhow::Result<()> {
     page(Browse::default());
     assert!(ui.get_library_ready());
 
-    ui.invoke_navigate(AppPage::Favorites);
-    let favorites = next_browse();
-    assert_eq!(favorites.view, AppPage::Favorites);
-    page(favorites.clone());
-    assert!(ui.get_library_ready());
+    for full in [false, true] {
+        ui.invoke_navigate(AppPage::Favorites);
+        let favorites = next_browse();
+        assert_eq!(favorites.view, AppPage::Favorites);
+        page(favorites.clone());
+        assert!(ui.get_library_ready());
 
-    send(Update::Offline("offline".into()));
-    ui.invoke_navigate(AppPage::Clips);
-    assert!(!ui.get_library_ready());
-    assert!(jobs.try_recv().is_err());
-    send(Update::Status(status.clone()));
-    page(favorites);
-    assert!(!ui.get_library_ready());
-    let all = next_browse();
-    assert!(all == Browse::default());
-    page(all.clone());
-    assert!(ui.get_library_ready());
+        send(Update::Offline("offline".into()));
+        ui.invoke_navigate(AppPage::Clips);
+        assert!(!ui.get_library_ready());
+        assert!(jobs.try_recv().is_err());
+        if full {
+            tx.try_send(Job::Sources).unwrap();
+        }
+        send(Update::Status(status.clone()));
+        if full {
+            assert!(matches!(jobs.try_recv()?, Job::Sources));
+        }
+        page(favorites);
+        assert!(!ui.get_library_ready());
+        let all = next_browse();
+        assert!(all == Browse::default());
+        page(all);
+        assert!(ui.get_library_ready());
+        assert!(jobs.try_recv().is_err());
+    }
 
     send(Update::Offline("offline".into()));
     ui.invoke_navigate(AppPage::Favorites);
@@ -367,11 +402,67 @@ fn reconnect_loads_the_latest_offline_view() -> anyhow::Result<()> {
     assert_eq!(ui.get_page(), AppPage::Trash);
     let trash = next_browse();
     assert_eq!(trash.view, AppPage::Trash);
-    page(all);
+    page(Browse::default());
     page(sessions);
     assert!(!ui.get_library_ready());
     page(trash);
     assert!(ui.get_library_ready());
+    Ok(())
+}
+
+#[test]
+fn reconnect_retries_even_when_draining_jobs_produces_no_updates() -> anyhow::Result<()> {
+    use crate::platform::client::Update;
+    use std::{cell::Cell, rc::Rc, sync::mpsc};
+
+    let now = Rc::new(Cell::new(0));
+    let clock = now.clone();
+    let ui = crate::test_dashboard_with_clock(move || Duration::from_millis(clock.get()))?;
+    let advance = || {
+        now.set(now.get() + 500);
+        slint::platform::update_timers_and_animations();
+    };
+    let (tx, jobs) = mpsc::sync_channel(1);
+    let (updates, rx) = mpsc::channel();
+    let _app = super::bind_dashboard(&ui, None, tx.clone(), rx);
+    let send = |update| {
+        updates.send(update).unwrap();
+        ui.invoke_dispatch();
+    };
+    let status: Box<clipp_protocol::Status> = serde_json::from_value(serde_json::json!({
+        "pid": 1, "settings": {}, "capture": {}, "last_event": "",
+        "library_revision": 1, "jobs": 0
+    }))?;
+    send(Update::Status(status.clone()));
+    let reconnect = |view| {
+        send(Update::Offline("offline".into()));
+        ui.invoke_navigate(view);
+        tx.try_send(Job::Request(Command::Bookmark)).unwrap();
+        send(Update::Status(status.clone()));
+        advance();
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job::Request(Command::Bookmark))
+        ));
+    };
+
+    reconnect(AppPage::Favorites);
+    advance();
+    assert!(matches!(jobs.try_recv()?, Job::Browse(b) if b.view == AppPage::Favorites));
+    advance();
+    assert!(jobs.try_recv().is_err());
+
+    // A newer accepted request supersedes the deferred one.
+    reconnect(AppPage::Clips);
+    ui.invoke_navigate(AppPage::Sessions);
+    assert!(matches!(jobs.try_recv()?, Job::Browse(b) if b.view == AppPage::Sessions));
+    advance();
+    assert!(jobs.try_recv().is_err());
+
+    reconnect(AppPage::Clips);
+    send(Update::Offline("offline".into()));
+    advance();
+    assert!(jobs.try_recv().is_err());
     Ok(())
 }
 

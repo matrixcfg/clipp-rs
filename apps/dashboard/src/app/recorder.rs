@@ -173,7 +173,7 @@ impl App {
             // The worker starts on All clips but keeps its last view across disconnects.
             // Offline navigation clears readiness without queuing a browse.
             if self.browse != Browse::default() || (!initial && !ui.get_library_ready()) {
-                self.send(ui, Job::Browse(self.browse.clone()));
+                self.sync_browse(ui);
             }
             if let Some(id) = self.pending_clip.take() {
                 self.open(ui, &id);
