@@ -323,9 +323,20 @@ fn pending_import_and_trash_survive_restart() {
         trashed: false,
         bookmarks_ms: Vec::new(),
     };
-    lib.insert(&clip, filename, false, None).unwrap();
+    let staging = clip.path.with_extension("part");
+    lib.db
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_insert BEFORE INSERT ON clips
+         BEGIN SELECT RAISE(ABORT,'insert failed'); END;",
+        )
+        .unwrap();
+    fs::write(&staging, b"mp4").unwrap();
+    assert!(lib.journal(&clip, filename, &staging, None).is_err());
+    assert!(!staging.exists());
+    lib.db.execute_batch("DROP TRIGGER fail_insert").unwrap();
+    fs::write(&staging, b"mp4").unwrap();
+    lib.journal(&clip, filename, &staging, None).unwrap();
     assert!(lib.list(false, 0, 10).unwrap().is_empty());
-    fs::write(clip.path.with_extension("part"), b"mp4").unwrap();
     fs::write(lib.thumbnail_path(&clip.id), b"jpg").unwrap();
     drop(lib);
 
@@ -384,6 +395,187 @@ fn pending_import_and_trash_survive_restart() {
 }
 
 #[test]
+fn recovery_retries_blocked_stages_without_adopting_another_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+    let lib = open();
+    let media = dir.path().join("media");
+    let import = media.join("Import-a.mp4");
+    let edit = media.join("Edit-b.mp4");
+    let published = media.join("Import-c.mp4");
+    for id in ["Import-a", "Edit-b", "Import-c", "Edit-d"] {
+        lib.db
+            .execute(
+                "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready)
+                 VALUES(?1,?1,?1||'.mp4','clip',1000,1,3,0)",
+                [id],
+            )
+            .unwrap();
+        fs::write(lib.thumbnail_path(id), b"jpg").unwrap();
+    }
+    fs::write(import.with_extension("part"), b"mp4").unwrap();
+    fs::write(edit.with_extension("part"), b"mp4").unwrap();
+    fs::write(
+        edit.with_extension("bookmarks.json"),
+        r#"{"timestamps_ms":[100]}"#,
+    )
+    .unwrap();
+    fs::create_dir(&import).unwrap();
+    fs::write(&edit, b"mp4").unwrap(); // Identical bytes, distinct files.
+    fs::write(&published, b"mp4").unwrap();
+    lib.db
+        .execute(
+            "UPDATE clips SET media_sha256=?1 WHERE id='Import-c'",
+            [super::files::VerifiedMedia::open(&published, 3)
+                .unwrap()
+                .digest],
+        )
+        .unwrap();
+    drop(lib);
+
+    let lib = open();
+    lib.recover().unwrap();
+    assert!(lib.detail("Import-c").is_ok());
+    assert!(!lib.has_clip("Edit-d").unwrap());
+    for (id, path) in [("Import-a", &import), ("Edit-b", &edit)] {
+        assert!(lib.has_clip(id).unwrap());
+        assert!(lib.detail(id).is_err());
+        assert_eq!(fs::read(path.with_extension("part")).unwrap(), b"mp4");
+    }
+    assert!(import.is_dir());
+    assert_eq!(fs::read(&edit).unwrap(), b"mp4");
+    fs::remove_dir(&import).unwrap();
+    fs::remove_file(&edit).unwrap();
+    #[cfg(unix)]
+    {
+        // A symlink can resolve to the right inode without being a publication.
+        std::os::unix::fs::symlink(import.with_extension("part"), &import).unwrap();
+        lib.recover().unwrap();
+        assert!(lib.detail("Import-a").is_err());
+        assert!(import.is_symlink());
+        assert_eq!(fs::read(import.with_extension("part")).unwrap(), b"mp4");
+        fs::remove_file(&import).unwrap();
+    }
+    drop(lib);
+
+    let lib = open();
+    lib.recover().unwrap();
+    assert_eq!(lib.detail("Edit-b").unwrap().bookmarks_ms, [100]);
+    assert_eq!(lib.detail("Import-a").unwrap().path, import);
+    for path in [import, edit] {
+        assert!(!path.with_extension("part").exists());
+        assert_eq!(fs::read(path).unwrap(), b"mp4");
+    }
+}
+
+#[test]
+fn malformed_rows_and_case_only_conflicts_do_not_lose_stages_or_block_other_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+    let media = dir.path().join("media");
+    for (id, bytes) in [
+        ("Import-0", -1),
+        ("Edit-a", 3),
+        ("Import-b", 3),
+        ("Edit-c", 3),
+    ] {
+        lib.db
+            .execute(
+                "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready)
+             VALUES(?1,?1,?1||'.mp4','clip',1000,1,?2,0)",
+                rusqlite::params![id, bytes],
+            )
+            .unwrap();
+        fs::write(lib.thumbnail_path(id), b"jpg").unwrap();
+    }
+    let conflict = media.join("Edit-a.mp4");
+    let renamed = media.join("Edit-A.part");
+    fs::create_dir(&conflict).unwrap();
+    fs::write(&renamed, b"mp4").unwrap();
+    fs::write(media.join("Import-0.part"), b"bad").unwrap();
+    fs::write(media.join("Import-b.part"), b"mp4").unwrap();
+    fs::write(media.join("Edit-c.mp4"), b"old").unwrap();
+    fs::write(media.join("Import-d.part"), b"abandoned").unwrap();
+    lib.recover().unwrap();
+    assert_eq!(fs::read(&renamed).unwrap(), b"mp4");
+    assert_eq!(fs::read(media.join("Import-0.part")).unwrap(), b"bad");
+    assert!(lib.has_clip("Import-0").unwrap());
+    assert!(lib.detail("Import-b").is_ok());
+    assert_eq!(fs::read(media.join("Import-d.part")).unwrap(), b"abandoned");
+    // A final-only legacy row cannot prove that the name is still its own.
+    assert!(lib.has_clip("Edit-c").unwrap() && lib.detail("Edit-c").is_err());
+    assert_eq!(fs::read(media.join("Edit-c.mp4")).unwrap(), b"old");
+    fs::remove_dir(&conflict).unwrap();
+    if !conflict.with_extension("part").exists() {
+        lib.recover().unwrap();
+        assert!(lib.has_clip("Edit-a").unwrap());
+        fs::rename(renamed, conflict.with_extension("part")).unwrap();
+    }
+    lib.recover().unwrap();
+    assert!(lib.detail("Edit-a").is_ok());
+}
+
+#[test]
+fn stage_ownership_uses_indexed_lookups_and_counts_each_row_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+    lib.db.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1024)
+         INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready)
+         SELECT printf('Screenshot-%x',i),'Test',printf('Screenshot-%x.png',i),'screenshot',0,i,10,1 FROM n;
+         ANALYZE;"
+    ).unwrap();
+    let sql = format!("EXPLAIN QUERY PLAN {}", super::recovery::STAGE_OWNERS);
+    let mut statement = lib.db.prepare(&sql).unwrap();
+    let plan = statement
+        .query_map(["Screenshot-A"], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n");
+    assert_eq!(lib.stage_owners("Screenshot-A").unwrap(), 1);
+    assert_eq!(lib.stage_owners("Screenshot-ffff").unwrap(), 0);
+    assert!(!plan.contains("SCAN clips"), "{plan}");
+    for index in ["clips_stage_id", "clips_stage_name"] {
+        assert!(plan.contains(index), "{plan}");
+    }
+}
+
+#[test]
+fn malformed_journal_ids_and_oversized_pending_totals_allow_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+    let media = dir.path().join("media");
+    lib.db.execute_batch(
+        "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready,trashed,media_sha256)
+         VALUES(NULL,'Lost ID','Edit-a.mp4','clip',1,1,3,0,0,NULL),
+               (NULL,'Lost ID','Edit-b.mp4','clip',1,1,3,1,2,NULL),
+               ('Edit-c','Large','Edit-c.mp4','clip',1,1,9223372036854775807,0,0,zeroblob(32)),
+               ('Edit-d','Large','Edit-d.mp4','clip',1,1,9223372036854775807,0,0,zeroblob(32)),
+               ('Import-e','Valid','Import-e.mp4','import',1,1,3,0,0,NULL);"
+    ).unwrap();
+    for id in ["Edit-a", "Edit-c", "Edit-d", "Import-e"] {
+        fs::write(media.join(format!("{id}.part")), b"mp4").unwrap();
+    }
+    lib.db
+        .execute(
+            "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready)
+         VALUES('Edit-f','Empty','Edit-f.mp4','clip',1,1,0,0)",
+            [],
+        )
+        .unwrap();
+    fs::write(media.join("Edit-f.part"), []).unwrap();
+    fs::write(lib.thumbnail_path("Import-e"), b"jpg").unwrap();
+    lib.recover().unwrap();
+    assert!(lib.detail("Import-e").is_ok());
+    assert!(lib.has_clip("Edit-f").unwrap() && lib.detail("Edit-f").is_err());
+    assert!(media.join("Edit-f.part").is_file());
+    assert_eq!(fs::read(media.join("Edit-a.part")).unwrap(), b"mp4");
+    assert_eq!(lib.used_bytes().unwrap(), u64::MAX);
+    assert_eq!(lib.enforce_budget(1, "Import-e").unwrap(), u64::MAX);
+}
+
+#[test]
 fn original_export_rejects_an_occupied_name_before_copy_and_at_publication() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source.mp4");
@@ -435,6 +627,85 @@ fn original_export_conflict_does_not_hide_source_or_staging_errors() {
     assert_eq!(fs::read(&target).unwrap(), b"keep");
 }
 
+// The stage is verified when the writer lock prevents the journal insert.
+// Rename it away and put an unrelated file at the same path before rollback.
+fn failed_insert_preserves_replacements(lib: &Library, save: impl FnOnce(&Library) -> String) {
+    let open = || Library::open(lib.root.clone(), lib.ffmpeg.clone(), lib.ffprobe.clone()).unwrap();
+    let mut worker = open();
+    let media = lib.root.join("media");
+    let (tx, rx) = std::sync::mpsc::channel();
+    lib.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    worker
+        .db
+        .busy_handler(Some(move |_| {
+            let stage = fs::read_dir(&media)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "part"))
+                .unwrap();
+            for path in [stage.clone(), stage.with_extension("bookmarks.json")] {
+                if path.exists() {
+                    let bytes = vec![42; fs::metadata(&path).unwrap().len() as usize];
+                    fs::rename(&path, path.with_added_extension("old")).unwrap();
+                    fs::write(&path, &bytes).unwrap();
+                    tx.send((path, bytes)).unwrap();
+                }
+            }
+            false
+        }))
+        .unwrap();
+    assert!(save(&worker).contains("database is locked"));
+    lib.db.execute_batch("ROLLBACK").unwrap();
+    drop(worker);
+    let replacements: Vec<_> = rx.try_iter().collect();
+    assert!(!replacements.is_empty());
+    for (path, bytes) in &replacements {
+        assert_eq!(fs::read(path).unwrap(), *bytes);
+    }
+    open().recover().unwrap();
+    for (path, bytes) in replacements {
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(path.with_added_extension("old").is_file());
+    }
+}
+
+// Occupy the generated filename after the journal insert, before publication.
+fn block_publication(lib: &Library) {
+    let media = lib.root.join("media");
+    lib.db
+        .create_scalar_function(
+            "block_publication",
+            1,
+            rusqlite::functions::FunctionFlags::default(),
+            move |ctx| {
+                let filename: String = ctx.get(0)?;
+                fs::create_dir(media.join(filename)).unwrap();
+                Ok(true)
+            },
+        )
+        .unwrap();
+    lib.db
+        .execute_batch(
+            "CREATE TEMP TRIGGER block_save AFTER INSERT ON clips WHEN NEW.ready=0
+         BEGIN SELECT block_publication(NEW.filename); END;",
+        )
+        .unwrap();
+}
+
+fn unblock_publication(lib: &Library) -> String {
+    lib.db.execute_batch("DROP TRIGGER block_save").unwrap();
+    let (id, name): (String, String) = lib
+        .db
+        .query_row("SELECT id,filename FROM clips WHERE ready=0", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    let path = lib.root.join("media").join(name);
+    assert!(path.with_extension("part").is_file());
+    fs::remove_dir(path).unwrap();
+    id
+}
+
 #[test]
 fn video_import_export_thumbnail_and_recording_recovery() {
     let (ffmpeg, ffprobe) = media_tools();
@@ -469,8 +740,14 @@ fn video_import_export_thumbnail_and_recording_recovery() {
         QUICK_JOB,
     )
     .unwrap();
+    failed_insert_preserves_replacements(&lib, |worker| worker.import(&source).unwrap_err());
+    block_publication(&lib);
+    assert!(lib.import(&source).unwrap_err().contains("Save pending"));
+    assert!(lib.import(&source).unwrap_err().contains("still pending"));
+    let pending = unblock_publication(&lib);
     assert!(lib.import(&source).unwrap());
     let clip = lib.list(false, 0, 10).unwrap().remove(0);
+    assert_eq!(clip.id, pending);
     assert_eq!(clip.game.as_deref(), Some("Fixture game"));
     assert_eq!(clip.title, "Fixture å");
     assert!((900..=1100).contains(&clip.duration_ms));
@@ -570,6 +847,11 @@ fn storage_limit_removes_trash_first_and_protects_favorites_and_imports() {
         .unwrap();
     }
     lib.favorite("Clip-a", true).unwrap();
+    // A favorite can be added after a candidate was chosen for eviction.
+    assert_eq!(
+        lib.purge_item("Clip-a", true, &Default::default()).unwrap(),
+        None
+    );
     lib.trash("Clip-d").unwrap();
     assert_eq!(lib.enforce_budget(0, "Clip-a").unwrap(), 4 * size as u64);
     assert_eq!(lib.enforce_budget(1, "Session-c").unwrap(), 3 * size as u64);
@@ -577,6 +859,196 @@ fn storage_limit_removes_trash_first_and_protects_favorites_and_imports() {
     assert_eq!(lib.enforce_budget(1, "Clip-a").unwrap(), 2 * size as u64);
     assert!(lib.detail("Clip-a").unwrap().favorite && lib.detail("Import-b").is_ok());
     assert!(!lib.has_clip("Session-c").unwrap() && !lib.has_clip("Clip-d").unwrap());
+
+    lib.favorite("Clip-a", false).unwrap();
+    lib.db.execute(
+        "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready,media_sha256)
+         VALUES('Edit-e','Pending','Edit-e.mp4','clip',10,1,7,0,zeroblob(32))", []
+    ).unwrap();
+    assert_eq!(lib.enforce_budget(1, "Import-b").unwrap(), (1 << 30) + 7);
+    assert!(lib.has_clip("Clip-a").unwrap());
+}
+
+#[test]
+fn unverifiable_deletions_do_not_block_other_budget_evictions() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+    lib.db
+        .execute_batch(
+            "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready,trashed)
+         VALUES('Screenshot-a','Old','Screenshot-a.png','screenshot',0,1,5,1,2),
+               ('Clip-b','Older','Clip-b.mp4','clip',1,2,1,1,0),
+               ('Screenshot-d','Changed','Screenshot-d.png','screenshot',0,1,5,1,0),
+               ('Screenshot-e','Resized','Screenshot-e.png','screenshot',0,1,5,1,0),
+               ('Clip-c','Latest','Clip-c.mp4','clip',1,3,(1<<30)-15,1,0);
+         UPDATE clips SET media_sha256=zeroblob(32) WHERE id IN ('Screenshot-d','Screenshot-e');",
+        )
+        .unwrap();
+    let legacy = dir.path().join("media/Screenshot-a.png");
+    fs::write(&legacy, b"saved").unwrap();
+    let replaced = legacy.with_file_name("Screenshot-d.png");
+    let resized = legacy.with_file_name("Screenshot-e.png");
+    fs::write(&replaced, b"other").unwrap();
+    fs::write(&resized, b"longer").unwrap();
+    lib.recover().unwrap();
+    assert_eq!(lib.enforce_budget(1, "Clip-c").unwrap(), 1 << 30);
+    assert_eq!(fs::read(legacy).unwrap(), b"saved");
+    assert_eq!(fs::read(replaced).unwrap(), b"other");
+    assert_eq!(fs::read(resized).unwrap(), b"longer");
+    assert!(lib.has_clip("Screenshot-a").unwrap());
+    assert!(!lib.has_clip("Clip-b").unwrap());
+}
+
+#[test]
+fn indexed_recording_waits_for_capture_retirement_before_any_purge() {
+    for (id, trashed) in [("Clip-a", 0), ("Session-b", 1), ("Session-c", 2)] {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+        let jobs = dir.path().join("spool/jobs");
+        let job = jobs.join(id);
+        fs::create_dir_all(&job).unwrap();
+        fs::write(job.join("intent.json"), b"unresolved").unwrap();
+        let media = dir.path().join("media").join(format!("{id}.mp4"));
+        let marks = media.with_extension("bookmarks.json");
+        fs::write(&media, b"other").unwrap();
+        fs::write(&marks, b"marks").unwrap();
+        fs::write(lib.thumbnail_path(id), b"jpg").unwrap();
+        lib.db.execute(
+            "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready,trashed,trashed_ms)
+             VALUES(?1,'Old',?1||'.mp4',?2,1,1,5,1,?3,1),
+                   ('Clip-d','Latest','Clip-d.mp4','clip',1,2,1<<30,1,0,NULL)",
+            rusqlite::params![id, if trashed == 0 { "clip" } else { "session" }, trashed]
+        ).unwrap();
+        if trashed == 1 {
+            assert!(lib.expire_trash_at(1, 86_400_002).is_err());
+            assert!(lib.purge(id).is_err());
+        }
+        lib.recover().unwrap();
+        assert!(lib.enforce_budget(1, "Clip-d").is_err());
+        assert_eq!(
+            lib.db
+                .query_row("SELECT trashed FROM clips WHERE id=?1", [id], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            trashed
+        );
+        assert_eq!(fs::read(&media).unwrap(), b"other");
+        assert_eq!(fs::read(&marks).unwrap(), b"marks");
+        assert!(lib.thumbnail_path(id).is_file());
+        fs::rename(&job, jobs.join("retired")).unwrap();
+        assert_eq!(lib.enforce_budget(1, "Clip-d").unwrap(), 1 << 30);
+        assert!(!lib.has_clip(id).unwrap());
+        assert!(!media.exists() && !lib.thumbnail_path(id).exists());
+        assert_eq!(marks.exists(), id.starts_with("Clip-"));
+    }
+}
+
+#[test]
+fn recording_purge_rechecks_the_job_after_waiting_for_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+    let jobs = dir.path().join("spool/jobs");
+    fs::create_dir_all(jobs.parent().unwrap()).unwrap();
+    fs::write(&jobs, b"not a directory").unwrap();
+    let path = dir.path().join("media/Session-a.mp4");
+    let marks = path.with_extension("bookmarks.json");
+    fs::write(&path, b"other").unwrap();
+    fs::write(&marks, b"marks").unwrap();
+    lib.db
+        .execute_batch(
+            "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready,trashed)
+         VALUES('Session-a','Old','Session-a.mp4','session',1,1,5,1,1);",
+        )
+        .unwrap();
+    assert!(lib.purge("Session-a").is_err());
+    fs::remove_file(&jobs).unwrap();
+    let job = jobs.join("Session-a");
+    let writer = Library::open_catalog(lib.root.clone()).unwrap();
+    writer.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    lib.db
+        .busy_handler(Some(move |_| {
+            fs::create_dir_all(&job).unwrap();
+            writer.db.execute_batch("COMMIT").unwrap();
+            true
+        }))
+        .unwrap();
+    assert!(lib.purge("Session-a").is_err());
+    lib.recover().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"other");
+    assert_eq!(fs::read(&marks).unwrap(), b"marks");
+    fs::rename(jobs.join("Session-a"), jobs.join("retired")).unwrap();
+    lib.recover().unwrap();
+    assert!(!path.exists() && !marks.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn budget_retries_locked_media_and_thumbnail_before_evicting_another_clip() {
+    for (lock_thumbnail, manual) in [(false, false), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+        lib.db
+            .execute_batch(
+                "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready)
+             VALUES('Screenshot-a','Old','Screenshot-a.png','screenshot',0,1,5,1),
+                   ('Clip-b','Healthy','Clip-b.mp4','clip',1,2,5,1),
+                   ('Clip-c','Latest','Clip-c.mp4','clip',1,3,(1<<30)-5,1);",
+            )
+            .unwrap();
+        let path = dir.path().join("media/Screenshot-a.png");
+        let thumb = lib.thumbnail_path("Screenshot-a");
+        let healthy = dir.path().join("media/Clip-b.mp4");
+        for file in [&path, &thumb, &healthy] {
+            fs::write(file, b"saved").unwrap();
+        }
+        let lock =
+            super::files::open_import_source(if lock_thumbnail { &thumb } else { &path }).unwrap();
+        if manual {
+            // An explicit purge can be interrupted even for a favorite.
+            lib.favorite("Screenshot-a", true).unwrap();
+            lib.trash("Screenshot-a").unwrap();
+            assert!(lib.purge("Screenshot-a").is_err());
+        } else {
+            assert!(lib.enforce_budget(1, "Clip-c").is_err());
+        }
+        assert!(lib.enforce_budget(1, "Clip-c").is_err());
+        assert_eq!(path.exists(), !lock_thumbnail);
+        assert!(lib.has_clip("Screenshot-a").unwrap());
+        drop(lock);
+        assert_eq!(lib.enforce_budget(1, "Clip-c").unwrap(), 1 << 30);
+        assert!(!lib.has_clip("Screenshot-a").unwrap() && !path.exists() && !thumb.exists());
+        assert_eq!(fs::read(healthy).unwrap(), b"saved");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_legacy_screenshot_can_retry_budget_eviction() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+    let lib = open();
+    lib.db
+        .execute_batch(
+            "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready)
+         VALUES('Screenshot-a','Old','Screenshot-a.png','screenshot',0,1,5,1),
+               ('Clip-b','Latest','Clip-b.mp4','clip',1,2,1<<30,1);",
+        )
+        .unwrap();
+    let path = dir.path().join("media/Screenshot-a.png");
+    fs::write(&path, b"saved").unwrap();
+    let lock = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    assert!(lib.enforce_budget(1, "Clip-b").is_err());
+    drop((lock, lib));
+    let lib = open();
+    lib.recover().unwrap();
+    assert!(!lib.detail("Screenshot-a").unwrap().trashed);
+    assert_eq!(lib.enforce_budget(1, "Clip-b").unwrap(), 1 << 30);
+    assert!(!lib.has_clip("Screenshot-a").unwrap() && !path.exists());
 }
 
 #[test]
@@ -646,6 +1118,23 @@ fn edits_keep_sources_and_only_publish_verified_outputs() {
             title: "Highlight".into(),
         },
     };
+    failed_insert_preserves_replacements(&lib, |worker| worker.render(&edit, &job).unwrap_err());
+    block_publication(&lib);
+    assert!(
+        lib.render(&edit, &job)
+            .unwrap_err()
+            .contains("Save pending")
+    );
+    let deferred = unblock_publication(&lib);
+    let staged_size = fs::metadata(dir.path().join(format!("media/{deferred}.part")))
+        .unwrap()
+        .len();
+    assert_eq!(
+        lib.used_bytes().unwrap(),
+        original_bytes.len() as u64 + staged_size
+    );
+    lib.recover().unwrap();
+    assert_eq!(lib.detail(&deferred).unwrap().bookmarks_ms, [0, 800]);
     let RenderState::Saved(id) = lib.render(&edit, &job).unwrap() else {
         panic!()
     };
