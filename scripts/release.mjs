@@ -120,12 +120,8 @@ function assetNames(version, desktop) {
   return names;
 }
 
-function hasDesktopManifest(directory) {
-  return readdirSync(directory).includes('latest-v2.json');
-}
-
-function checksums(directory, version) {
-  return assetNames(version, hasDesktopManifest(directory)).map(name => digest(join(directory, name)) + '  ' + name + '\n').join('');
+function checksums(directory, names) {
+  return names.map(name => digest(join(directory, name)) + '  ' + name + '\n').join('');
 }
 
 function checkSize(file) {
@@ -143,9 +139,14 @@ function parseManifest(source) {
 }
 
 export function verifyAssets(directory, version, setupHash) {
-  const desktop = hasDesktopManifest(directory);
-  const names = [...assetNames(version, desktop), 'SHA256SUMS'].sort();
-  if (!isDeepStrictEqual(readdirSync(directory).sort(), names)) fail('Unexpected release asset set.');
+  return readPackageSignatures(directory, version, setupHash)[0].signature;
+}
+
+function readPackageSignatures(directory, version, setupHash) {
+  const actual = readdirSync(directory).sort();
+  const desktop = actual.includes('latest-v2.json');
+  const names = assetNames(version, desktop);
+  if (!isDeepStrictEqual(actual, [...names, 'SHA256SUMS'].sort())) fail('Unexpected release asset set.');
   const setup = join(directory, setupName(version));
   checkSize(setup);
   if (digest(setup) !== setupHash) fail('Setup differs from the tested build.');
@@ -155,21 +156,23 @@ export function verifyAssets(directory, version, setupHash) {
   if (typeof encoded !== 'string' || encoded.length > 4096) fail('Missing or oversized installer signature.');
   const signature = Buffer.from(encoded, 'base64').toString('utf8');
   if (!isDeepStrictEqual(data, manifest(signature, version, data.pub_date))) fail('Manifest differs from the signed setup metadata.');
+  const assets = [{ file: setup, signature }];
   if (desktop) {
     linuxRecord(directory, version);
     const file = join(directory, 'latest-v2.json');
     if (statSync(file).size > 65536) fail('Desktop manifest is too large.');
     const current = parseManifest(read(file));
     const signatures = {};
-    for (const { platform } of linuxPackages(version)) {
+    for (const { platform, name } of linuxPackages(version)) {
       const encoded = current.platforms?.[platform]?.signature;
       if (typeof encoded !== 'string' || encoded.length > 4096) fail('Missing or oversized Linux signature.');
       signatures[platform] = Buffer.from(encoded, 'base64').toString('utf8');
+      assets.push({ file: join(directory, name), signature: signatures[platform] });
     }
     if (!isDeepStrictEqual(current, desktopManifest(data, signatures))) fail('Desktop manifest differs from the signed metadata.');
   }
-  if (read(join(directory, 'SHA256SUMS')) !== checksums(directory, version)) fail('Release checksum mismatch.');
-  return signature;
+  if (read(join(directory, 'SHA256SUMS')) !== checksums(directory, names)) fail('Release checksum mismatch.');
+  return assets;
 }
 
 export function resourceFor(source, version) {
@@ -427,22 +430,17 @@ function validationComment(identity, commit, setupHash) {
 }
 
 function verifySignature(minisign, file, signature) {
-  run(minisign, ['-V', '-H', '-q', '-P', publicKey(), '-m', file, '-x', signature]);
+  run(minisign, ['-V', '-H', '-q', '-P', publicKey(), '-m', resolve(file), '-x', resolve(signature)]);
 }
 
 function verifySigned(directory, version, hash, minisign) {
-  const signature = verifyAssets(directory, version, hash);
+  const assets = readPackageSignatures(directory, version, hash);
   const scratch = mkdtempSync(join(dirname(resolve(directory)), '.clipp-verify-'));
   try {
-    const file = join(scratch, 'setup.minisig');
-    writeFileSync(file, signature);
-    verifySignature(minisign, join(directory, setupName(version)), file);
-    if (hasDesktopManifest(directory)) {
-      const { platforms } = readJson(join(directory, 'latest-v2.json'));
-      for (const { platform, name } of linuxPackages(version)) {
-        writeFileSync(file, Buffer.from(platforms[platform].signature, 'base64'));
-        verifySignature(minisign, join(directory, name), file);
-      }
+    const detached = join(scratch, 'asset.minisig');
+    for (const { file, signature } of assets) {
+      writeFileSync(detached, signature);
+      verifySignature(minisign, file, detached);
     }
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }
@@ -482,7 +480,7 @@ function restoreProof(source, destination, version, commit, identity, minisign) 
     for (const name of [setupName(version), ...linuxPackages(version).map(p => p.name)]) {
       copyFileSync(join(source, name), join(assets, name));
     }
-    writeFileSync(join(assets, 'SHA256SUMS'), checksums(assets, version));
+    writeFileSync(join(assets, 'SHA256SUMS'), checksums(assets, assetNames(version, true)));
     verifySigned(assets, version, hash, minisign);
     renameSync(assets, destination);
   } finally { rmSync(scratch, { recursive: true, force: true }); }
@@ -517,7 +515,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         break;
       }
       case 'manifest': writeJson(join(a, 'latest.json'), manifest(read(c), b, new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'))); break;
-      case 'checksums': writeFileSync(join(a, 'SHA256SUMS'), checksums(a, b)); break;
+      case 'checksums': {
+        const names = assetNames(b, readdirSync(a).includes('latest-v2.json'));
+        writeFileSync(join(a, 'SHA256SUMS'), checksums(a, names));
+        break;
+      }
       case 'verify-assets': verifyAssets(a, b, c); break;
       case 'verify-signed': verifySigned(...args); break;
       case 'validation-comment': console.log(validationComment(...args)); break;

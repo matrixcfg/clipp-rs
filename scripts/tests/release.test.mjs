@@ -138,7 +138,8 @@ test('Windows signing and hosted publication round trip rejects altered artifact
       if (expected) assert.equal(result.status, 0, result.stderr);
       else assert.notEqual(result.status, 0, 'unexpected success');
     };
-    const verify = ps('verify-release.ps1', '-Offline', '-Version', version, '-Directory', signed, '-ExpectedSetupHash', hash);
+    const verifyArgs = directory => ps('verify-release.ps1', '-Offline', '-Version', version, '-Directory', directory, '-ExpectedSetupHash', hash);
+    const verify = verifyArgs(signed);
     const checksum = () => run(process.execPath, [cli, 'checksums', signed, version], true);
     // Exercise the real local signing command. The temporary checkout has its own signing helper and test key.
     const fixtureScripts = join(dir, 'scripts');
@@ -209,7 +210,7 @@ test('Windows signing and hosted publication round trip rejects altered artifact
     restore({ ...proof, validation: proof.validation.replace(hash, changedHash) }, false);
     writeFileSync(join(source, name), pristineSetup);
     writeFileSync(join(source, 'build.json'), JSON.stringify(record));
-    run(pwsh, verify, true);
+    execFileSync(pwsh, verifyArgs('signed'), { cwd: dir, env, windowsHide: true, stdio: 'pipe' });
     assert.equal(readdirSync(dir).filter(v => /^clipp-.*\.key$/.test(v)).length, 0);
     assert.deepEqual(readdirSync(signed).sort(), [name, ...linux, 'latest.json', 'latest-v2.json', 'SHA256SUMS'].sort());
     assert.equal(sha(join(signed, name)), hash);
