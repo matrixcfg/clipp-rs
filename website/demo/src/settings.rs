@@ -10,6 +10,21 @@ fn defaults() -> Shortcuts {
     }
 }
 
+fn apply_shortcuts(ui: &Dashboard, shortcuts: Shortcuts) {
+    let keycaps = |chord: &str| {
+        if chord.is_empty() {
+            ModelRc::default()
+        } else {
+            strings(&chord.split('+').collect::<Vec<_>>())
+        }
+    };
+    ui.set_save_keycaps(keycaps(&shortcuts.replay));
+    ui.set_session_keycaps(keycaps(&shortcuts.session));
+    ui.set_clip_shortcut_display(shortcuts.replay.clone());
+    ui.set_session_shortcut_display(shortcuts.session.clone());
+    ui.set_saved_shortcuts(shortcuts);
+}
+
 fn select_mode(ui: &Dashboard, mode: i32) {
     let store = ui.global::<Store>();
     let target = match mode {
@@ -39,11 +54,7 @@ pub fn connect(ui: &Dashboard) {
         status: "Updates are available in the Windows app.".into(),
         ..Default::default()
     });
-    ui.set_saved_shortcuts(defaults());
-    ui.set_save_keycaps(strings(&["F8"]));
-    ui.set_session_keycaps(strings(&["Alt", "F7"]));
-    ui.set_session_shortcut_display("Alt+F7".into());
-    ui.set_clip_shortcut_display("F8".into());
+    apply_shortcuts(ui, defaults());
     ui.set_buffer_active(true);
     ui.set_can_save(true);
     ui.set_status_title("Sample library".into());
@@ -108,17 +119,7 @@ pub fn connect(ui: &Dashboard) {
     let weak = ui.as_weak();
     store.on_save_shortcuts(move || {
         let ui = weak.unwrap();
-        ui.set_saved_shortcuts(ui.get_shortcut_draft());
-        if ui.get_saved_shortcuts().replay.is_empty() {
-            ui.set_save_keycaps(ModelRc::default());
-        } else {
-            ui.set_save_keycaps(strings(&["F8"]));
-        }
-        if ui.get_saved_shortcuts().session.is_empty() {
-            ui.set_session_keycaps(ModelRc::default());
-        } else {
-            ui.set_session_keycaps(strings(&["Alt", "F7"]));
-        }
+        apply_shortcuts(&ui, ui.get_shortcut_draft());
     });
     let weak = ui.as_weak();
     store.on_record_shortcut(move |row| {
@@ -137,7 +138,81 @@ pub fn connect(ui: &Dashboard) {
     ui.on_refresh_sources(unavailable());
     store.on_refresh_sources(unavailable());
     store.on_choose_folder(unavailable());
-    store.on_add_audio_app(unavailable());
     store.on_test_mic(unavailable());
-    store.on_add_custom_game(unavailable());
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    fn demo() -> Dashboard {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = Dashboard::new().unwrap();
+        ui.set_connected(true);
+        connect(&ui);
+        slint::platform::update_timers_and_animations();
+        ui
+    }
+
+    #[test]
+    fn clearing_and_restoring_shortcuts_updates_titlebar_hints_and_keycaps() {
+        let ui = demo();
+        let store = ui.global::<Store>();
+        let save = |replay: &str, session: &str| {
+            ui.set_shortcut_draft(Shortcuts {
+                replay: replay.into(),
+                session: session.into(),
+                ..ui.get_shortcut_draft()
+            });
+            store.invoke_save_shortcuts();
+        };
+        let check = |replay: &str, session: &str, save_keys: &[&str], session_keys: &[&str]| {
+            let saved = ui.get_saved_shortcuts();
+            assert_eq!(saved.replay, replay);
+            assert_eq!(saved.session, session);
+            assert_eq!(ui.get_save_keycaps().iter().collect::<Vec<_>>(), save_keys);
+            assert_eq!(
+                ui.get_session_keycaps().iter().collect::<Vec<_>>(),
+                session_keys
+            );
+            assert_eq!(ui.get_clip_shortcut_display(), replay);
+            assert_eq!(ui.get_session_shortcut_display(), session);
+        };
+        check("F8", "Alt+F7", &["F8"], &["Alt", "F7"]);
+        save("", "Alt+F7");
+        check("", "Alt+F7", &[], &["Alt", "F7"]);
+        save("", "");
+        check("", "", &[], &[]);
+        assert_eq!(ui.get_saved_shortcuts().bookmark, "F8");
+        save("F8", "");
+        check("F8", "", &["F8"], &[]);
+        save("Ctrl+F9", "F6");
+        check("Ctrl+F9", "F6", &["Ctrl", "F9"], &["F6"]);
+
+        store.invoke_default_shortcuts();
+        store.invoke_save_shortcuts();
+        check("F8", "Alt+F7", &["F8"], &["Alt", "F7"]);
+    }
+
+    #[test]
+    fn demo_sources_allow_game_filters_without_native_pickers() {
+        let ui = demo();
+        library::connect(&ui);
+        let store = ui.global::<Store>();
+        assert_eq!(ui.get_system_options().row_count(), 2);
+        for mode in 0..=2 {
+            store.set_source_mode(mode);
+            store.invoke_select_mode(mode);
+            for index in 0..ui.get_system_options().row_count() {
+                ui.set_system_index(index as i32);
+                store.invoke_save_settings();
+                assert!(store.get_app_audio_index() < 0);
+                assert!(!store.get_supports_games());
+            }
+        }
+        store.invoke_toggle_game_filter(library::RACING_GAME.into());
+        assert!(ui.get_library_filtered());
+        store.invoke_toggle_game_filter(library::RACING_GAME.into());
+        assert!(!ui.get_library_filtered());
+    }
 }
