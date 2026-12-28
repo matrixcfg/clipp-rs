@@ -248,6 +248,12 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const ROCKET_LEAGUE_EXE: &str = if cfg!(target_os = "macos") {
+        "rocketleague"
+    } else {
+        "rocketleague.exe"
+    };
+
     fn example() -> serde_json::Value {
         json!({
             "id":"356877880938070016","name":"Rocket League",
@@ -279,16 +285,9 @@ mod tests {
         let game = catalog.lookup(&steam).unwrap();
         assert_eq!(game.name, "Rocket League");
         assert_eq!(Some(game), catalog.lookup(&epic));
-        let executable = if cfg!(target_os = "macos") {
-            "rocketleague"
-        } else {
-            "rocketleague.exe"
-        };
-        assert_eq!(Some(game), catalog.lookup(&key(None, executable)));
-        assert_eq!(
-            catalog.lookup(&key(None, "rocketleague.exe")).is_some(),
-            !cfg!(target_os = "macos")
-        );
+        assert_eq!(Some(game), catalog.lookup(&key(None, ROCKET_LEAGUE_EXE)));
+        #[cfg(target_os = "macos")]
+        assert!(catalog.lookup(&key(None, "rocketleague.exe")).is_none());
         assert!(
             game.image
                 .as_ref()
@@ -343,9 +342,10 @@ mod tests {
         second["icon_hash"] = json!("../../not-an-icon");
         let catalog =
             Catalog::build(entries(json!([example(), second]).to_string().as_bytes()).unwrap());
-        assert!(catalog.lookup(&key(None, "rocketleague.exe")).is_none());
+        assert_eq!(catalog.files.get(ROCKET_LEAGUE_EXE), Some(&None));
+        assert!(catalog.lookup(&key(None, ROCKET_LEAGUE_EXE)).is_none());
         let matched = catalog
-            .lookup(&key(Some(StoreId::Steam(12)), "rocketleague.exe"))
+            .lookup(&key(Some(StoreId::Steam(12)), ROCKET_LEAGUE_EXE))
             .unwrap();
         assert_eq!(matched.name, "Another game");
         assert!(matched.image.is_none());

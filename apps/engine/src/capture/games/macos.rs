@@ -92,12 +92,7 @@ fn engine_resources(app: &Path, exe: &Path) -> bool {
     let godot = resources
         .join(exe.file_name().unwrap_or_default())
         .with_extension("pck");
-    let godot = std::fs::File::open(godot).is_ok_and(|mut file| {
-        use std::io::Read;
-        let mut signature = [0; 4];
-        file.read_exact(&mut signature).is_ok() && signature == *b"GDPC"
-    });
-    unity || unreal || godot
+    unity || unreal || super::is_godot_pack(&godot)
 }
 
 pub(super) fn cache_icon(root: &Path, name: &str, exe: &Path) -> Result<()> {
