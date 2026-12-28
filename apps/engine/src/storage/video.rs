@@ -2,22 +2,48 @@ use super::{Library, checked, files::publish_new};
 use crate::media_process::{invoke, media_command, mp4_metadata};
 use clipp_protocol::media::file_input;
 use serde::Deserialize;
-use std::{fs, path::Path, time::Duration};
+use std::{fs, path::Path, process::Command, time::Duration};
 
 const INPUT_FORMATS: &str = "mov,matroska,webm,avi,mpegts,mpeg,flv,ogg";
 pub(super) const QUICK_JOB: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy)]
+pub(super) enum VideoInput<'a> {
+    Path(&'a Path),
+    #[cfg(unix)]
+    Open(&'a fs::File),
+}
+
+impl VideoInput<'_> {
+    fn attach(self, command: &mut Command) -> Result<&mut Command, String> {
+        let path = match self {
+            Self::Path(path) => path,
+            #[cfg(unix)]
+            Self::Open(file) => {
+                use std::io::Seek;
+                // /dev/fd keeps the regular file seekable, including MP4s with
+                // a trailing index. Duplicated descriptors can share an offset.
+                let mut input = checked(file.try_clone())?;
+                checked(input.rewind())?;
+                command.stdin(input);
+                Path::new("/dev/fd/0")
+            }
+        };
+        Ok(file_input(command, path, INPUT_FORMATS))
+    }
+}
+
 impl Library {
     pub(super) fn probe(&self, path: &Path) -> Result<VideoInfo, String> {
+        self.probe_input(VideoInput::Path(path))
+    }
+
+    pub(super) fn probe_input(&self, input: VideoInput<'_>) -> Result<VideoInfo, String> {
         let mut command = media_command(&self.ffprobe);
         command.args(["-v", "error", "-show_entries",
             "format=format_name,duration:format_tags=clipp_game:stream=codec_type,codec_name,pix_fmt,duration:stream_disposition=attached_pic",
             "-of", "json"]);
-        let output = invoke(
-            file_input(&mut command, path, INPUT_FORMATS),
-            "FFprobe",
-            QUICK_JOB,
-        )?;
+        let output = invoke(input.attach(&mut command)?, "FFprobe", QUICK_JOB)?;
         let probed: Probe = checked(serde_json::from_slice(&output))?;
         let video = probed
             .streams
@@ -65,7 +91,7 @@ impl Library {
 
     pub(super) fn normalize(
         &self,
-        source: &Path,
+        source: VideoInput<'_>,
         staging: &Path,
         info: &VideoInfo,
     ) -> Result<(), String> {
@@ -81,7 +107,8 @@ impl Library {
             "-threads",
             "2",
         ]);
-        file_input(&mut command, source, INPUT_FORMATS)
+        source
+            .attach(&mut command)?
             .args(["-map", "0:V:0", "-map", "0:a?", "-threads", "2"]);
         if info.h264 {
             command.args(["-c:v", "copy"]);

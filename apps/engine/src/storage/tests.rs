@@ -707,6 +707,107 @@ fn unblock_publication(lib: &Library) -> String {
 }
 
 #[test]
+fn import_keeps_the_hashed_video_when_its_name_is_replaced() {
+    let (ffmpeg, ffprobe) = media_tools();
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original.mp4");
+    invoke(
+        media_command(&ffmpeg)
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=64x64:r=5:d=1",
+                "-c:v",
+                "libx264",
+                "-metadata",
+                "clipp_game=Original",
+                "-metadata",
+                "title=Video-A",
+                "-movflags",
+                "use_metadata_tags",
+            ])
+            .arg(&original),
+        "FFmpeg",
+        QUICK_JOB,
+    )
+    .unwrap();
+    let bytes = fs::read(&original).unwrap();
+    let mut other = bytes.clone();
+    let offset = other.windows(8).position(|w| w == b"Original").unwrap();
+    other[offset..offset + 8].copy_from_slice(b"Replaced");
+    let offset = other.windows(7).position(|w| w == b"Video-A").unwrap();
+    other[offset..offset + 7].copy_from_slice(b"Video-B");
+    for extension in ["MP4", "mov"] {
+        let root = dir.path().join(extension);
+        fs::create_dir(&root).unwrap();
+        let source = root.join("Incoming").with_extension(extension);
+        fs::write(&source, &bytes).unwrap();
+        let swap = root.join("replacement");
+        fs::write(&swap, &other).unwrap();
+        let lib = Library::open(root.clone(), ffmpeg.clone(), ffprobe.clone()).unwrap();
+        #[cfg(unix)]
+        let lib = {
+            use std::os::unix::fs::PermissionsExt;
+            // The very first probe runs after hashing and before either the
+            // copy or FFmpeg. Swap equal-size, equal-duration inputs there.
+            let mut lib = lib;
+            lib.ffprobe = root.join("swap-and-probe");
+            fs::write(
+                &lib.ffprobe,
+                format!(
+                    r#"#!/bin/sh
+set -eu
+cd "${{0%/*}}"
+if test -f replacement; then mv replacement Incoming.{extension}; fi
+exec ffprobe "$@"
+"#
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&lib.ffprobe, fs::Permissions::from_mode(0o700)).unwrap();
+            lib
+        };
+        #[cfg(windows)]
+        {
+            let from = swap.clone();
+            let to = source.clone();
+            lib.db
+                .create_scalar_function("try_swap", 0, Default::default(), move |_| {
+                    assert!(fs::rename(&from, &to).is_err());
+                    Ok(true)
+                })
+                .unwrap();
+            lib.db
+                .execute_batch(
+                    "CREATE TEMP TRIGGER swap BEFORE INSERT ON clips BEGIN SELECT try_swap(); END;",
+                )
+                .unwrap();
+        }
+        assert!(lib.import(&source).unwrap());
+        #[cfg(windows)]
+        {
+            lib.db.execute_batch("DROP TRIGGER swap").unwrap();
+            fs::rename(&swap, &source).unwrap();
+        }
+        let clip = lib.list(false, 0, 1).unwrap().remove(0);
+        let published = fs::read(&clip.path).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), other);
+        assert_eq!(clip.title, "Incoming");
+        assert_eq!(clip.game.as_deref(), Some("Original"));
+        // The game is assigned from the probe, the title follows the media
+        // consumed by FFmpeg even when remuxing the MOV.
+        assert!(published.windows(7).any(|w| w == b"Video-A"));
+        assert_eq!(published == bytes, extension == "MP4");
+        assert!(!lib.import(&original).unwrap());
+        assert!(lib.import(&source).unwrap());
+    }
+}
+
+#[test]
 fn video_import_export_thumbnail_and_recording_recovery() {
     let (ffmpeg, ffprobe) = media_tools();
     let dir = tempfile::tempdir().unwrap();
