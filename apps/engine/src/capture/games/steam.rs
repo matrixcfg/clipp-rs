@@ -12,6 +12,19 @@ use windows_sys::{
     core::w,
 };
 
+// Case sensitivity can vary between directories on the same machine.
+// Only accept a different spelling if both names resolve to the same directory.
+fn same_directory(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    let identity = |path: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        path.metadata().map(|m| (m.dev(), m.ino()))
+    };
+    #[cfg(windows)]
+    let identity = Path::canonicalize;
+    matches!((identity(a), identity(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 pub(super) fn game(
     apps: &Path,
     install: &Path,
@@ -20,6 +33,7 @@ pub(super) fn game(
     exe_name: &str,
 ) -> Option<(String, u32)> {
     let relative = exe.strip_prefix(install).ok()?;
+    let folder = install.file_name()?;
     for entry in fs::read_dir(apps).ok()?.take(2048).flatten() {
         let filename = entry.file_name();
         let name = filename.to_string_lossy();
@@ -38,29 +52,33 @@ pub(super) fn game(
         };
         let value = |key| {
             acf.lines().find_map(|line| {
-                let fields: Vec<_> = line.trim().split('"').collect();
-                (fields.len() == 5 && fields[1] == key).then(|| fields[3])
+                let mut fields = line.split('"');
+                let field = fields.nth(1)?;
+                let value = fields.nth(1)?;
+                (field == key && fields.count() == 1).then_some(value)
             })
         };
-        if !install
-            .file_name()?
-            .eq_ignore_ascii_case(value("installdir").unwrap_or(""))
-        {
+        if !value("installdir").is_some_and(|dir| {
+            folder == dir
+                || folder.eq_ignore_ascii_case(dir)
+                    && same_directory(install, &install.with_file_name(dir))
+        }) {
             continue;
         }
-        let title = value("name")?.to_owned();
+        let title = value("name")?;
         let info = apps
             .parent()
             .map(|root| root.join("appcache/appinfo.vdf"))
             .filter(|p| p.is_file())
             .or_else(|| steam_home().map(|p| p.join("appcache/appinfo.vdf")))
             .and_then(|p| app_info(&p, id, relative));
-        return match info {
-            Some((game, launch)) => (game
-                && (launch || engine_layout || super::title_key(&title) == exe_name))
-                .then_some((title, id)),
-            None => engine_layout.then_some((title, id)),
+        let matched = match info {
+            Some((game, launch)) => {
+                game && (launch || engine_layout || super::title_key(title) == exe_name)
+            }
+            None => engine_layout,
         };
+        return matched.then(|| (title.to_owned(), id));
     }
     None
 }
@@ -204,10 +222,9 @@ fn classify(mut data: &[u8], keys: Option<&[&[u8]]>, exe: &Path) -> Option<(bool
                                 .any(|v| val.eq_ignore_ascii_case(v)),
                         );
                     }
-                    [b"appinfo", b"config", b"launch", _] if key == b"executable" => {
-                        if let Ok(path) = std::str::from_utf8(val) {
-                            launch |= matches_launch_path(path, exe);
-                        }
+                    [b"appinfo", b"config", b"launch", _] if !launch && key == b"executable" => {
+                        launch = std::str::from_utf8(val)
+                            .is_ok_and(|path| matches_launch_path(path, exe));
                     }
                     _ => {}
                 }
@@ -228,15 +245,27 @@ fn classify(mut data: &[u8], keys: Option<&[&[u8]]>, exe: &Path) -> Option<(bool
 mod tests {
     use super::*;
 
+    fn library() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("steamapps/common")).unwrap();
+        // Keep the engine-layout fallback independent of the user's Steam cache.
+        fs::create_dir(root.path().join("appcache")).unwrap();
+        fs::write(root.path().join("appcache/appinfo.vdf"), []).unwrap();
+        root
+    }
+
     #[test]
     fn keeps_the_app_id_from_the_matching_install() {
-        let root = tempfile::tempdir().unwrap();
+        let root = library();
         let apps = root.path().join("steamapps");
-        fs::create_dir(&apps).unwrap();
         let install = apps.join("common/RocketLeague");
+        fs::create_dir(&install).unwrap();
         fs::write(
             apps.join("appmanifest_252950.acf"),
-            "\"installdir\" \"RocketLeague\"\n\"name\" \"Rocket League\"",
+            r#""installdir" "Other" "extra"
+              "installdir" "RocketLeague"
+              "name" "Unterminated
+              "name" "Rocket League""#,
         )
         .unwrap();
         assert_eq!(
@@ -249,6 +278,35 @@ mod tests {
             ),
             Some(("Rocket League".into(), 252950))
         );
+    }
+
+    #[test]
+    fn case_variants_share_a_steam_id_only_for_the_same_directory() {
+        let root = library();
+        let apps = root.path().join("steamapps");
+        let upper = apps.join("common/Flight");
+        let lower = apps.join("common/flight");
+        fs::create_dir(&upper).unwrap();
+        let lookup =
+            |install: &Path| game(&apps, install, &install.join("Pilot.exe"), true, "pilot");
+        fs::write(
+            apps.join("appmanifest_1.acf"),
+            "\"installdir\" \"Flight\"\n\"name\" \"First\"",
+        )
+        .unwrap();
+        if lower.is_dir() {
+            assert_eq!(lookup(&lower), Some(("First".into(), 1)));
+        } else {
+            fs::create_dir(&lower).unwrap();
+            assert_eq!(lookup(&lower), None);
+            fs::write(
+                apps.join("appmanifest_2.acf"),
+                "\"installdir\" \"flight\"\n\"name\" \"Second\"",
+            )
+            .unwrap();
+            assert_eq!(lookup(&lower), Some(("Second".into(), 2)));
+        }
+        assert_eq!(lookup(&upper), Some(("First".into(), 1)));
     }
 
     #[test]
@@ -268,7 +326,10 @@ mod tests {
 
     #[test]
     fn steam_uses_app_type_and_the_registered_launch_path() {
-        let blob = b"\0appinfo\0\0common\0\x01type\0Game\0\x08\0config\0\0launch\0\x000\0\x01executable\0bin/Play.exe\0\x08\x08\x08\x08\x08";
+        let blob = b"\0appinfo\0\0config\0\0launch\0\
+                     \x000\0\x01executable\0bin/Play.exe\0\x08\
+                     \x001\0\x01executable\0bin/Alternate.exe\0\x08\x08\x08\
+                     \0common\0\x01type\0Game\0\x08\x08\x08";
         assert_eq!(
             classify(
                 blob,
@@ -279,6 +340,10 @@ mod tests {
                     "bin/Play.exe"
                 })
             ),
+            Some((true, true))
+        );
+        assert_eq!(
+            classify(blob, None, Path::new("bin/Alternate.exe")),
             Some((true, true))
         );
         assert_eq!(
