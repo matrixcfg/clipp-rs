@@ -9,7 +9,7 @@ use clipp_protocol::{
     media::{file_input, media_command, run_media},
 };
 use std::{
-    fs::{self, File},
+    fs,
     io::{BufRead, BufReader},
     path::Path,
     time::{Duration, SystemTime},
@@ -63,12 +63,7 @@ impl Library {
         let mut journal_started = false;
         let result = (|| {
             let bytes = self.encode_selection(&source, &staging, edit, job)?;
-            checked(
-                File::options()
-                    .write(true)
-                    .open(&staging)
-                    .and_then(|f| f.sync_all()),
-            )?;
+            checked(super::files::sync_staging(&staging))?;
             let output = self.probe(&staging)?;
             let duration = (edit.end_us - edit.start_us) / 1000;
             if !output.h264

@@ -8,7 +8,7 @@ use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
-    fs::{self, File},
+    fs,
     io::{self, Seek},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
@@ -82,12 +82,7 @@ impl Library {
             checked(copy_open(&mut locked_source, &output_path, None))?;
         } else {
             self.normalize(video, &output_path, &input)?;
-            checked(
-                File::options()
-                    .write(true)
-                    .open(&output_path)
-                    .and_then(|file| file.sync_all()),
-            )?;
+            checked(super::files::sync_staging(&output_path))?;
         }
         #[cfg(unix)]
         {

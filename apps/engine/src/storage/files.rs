@@ -101,6 +101,10 @@ pub(super) fn copy_open(
     result.map(|_| ())
 }
 
+pub(super) fn sync_staging(path: &Path) -> io::Result<()> {
+    File::options().write(true).open(path)?.sync_all()
+}
+
 pub(super) fn open_import_source(path: &Path) -> io::Result<File> {
     let mut options = File::options();
     options.read(true);
