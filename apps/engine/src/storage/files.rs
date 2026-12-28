@@ -131,7 +131,7 @@ pub(super) struct VerifiedMedia {
 }
 
 impl VerifiedMedia {
-    pub(super) fn open(path: &Path, bytes: u64) -> io::Result<Self> {
+    fn options() -> OpenOptions {
         let mut options = File::options();
         options.read(true);
         #[cfg(unix)]
@@ -150,7 +150,26 @@ impl VerifiedMedia {
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
         }
-        let mut file = options.open(path)?;
+        options
+    }
+
+    // Keep the exclusive create handle for rollback. Reopening the name
+    // after writing could pin another file that has already replaced it.
+    pub(super) fn create_sidecar(path: &Path, data: &[u8]) -> io::Result<Self> {
+        use std::io::Write;
+        let mut file = Self::options().write(true).create_new(true).open(path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(Self {
+            #[cfg(unix)]
+            metadata: file.metadata()?,
+            file,
+            digest: Sha256::digest(data).into(),
+        })
+    }
+
+    pub(super) fn open(path: &Path, bytes: u64) -> io::Result<Self> {
+        let mut file = Self::options().open(path)?;
         let meta = file.metadata()?;
         check_media_file(&meta)?;
         let mut hash = Sha256::new();
@@ -226,6 +245,26 @@ impl VerifiedMedia {
 
     pub(super) fn delete(&self, path: &Path) -> io::Result<()> {
         delete_entry(path, None, Some(self))
+    }
+
+    #[cfg(unix)]
+    pub(super) fn links(&self) -> io::Result<u64> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(self.file.metadata()?.nlink())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn links(&self) -> io::Result<u64> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: The pinned handle and the output buffer remain valid throughout the call.
+        if unsafe { GetFileInformationByHandle(self.file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(u64::from(info.nNumberOfLinks))
     }
 
     pub(super) fn remove_alias(&self, staging: &Path, media: &Path) -> io::Result<()> {

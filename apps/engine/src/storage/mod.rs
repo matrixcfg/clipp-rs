@@ -176,7 +176,7 @@ impl Library {
                  ORDER BY trashed DESC,created_ms,id",
                 [newest],
             )?;
-            let cache = Stages::new();
+            let cache = Stages::default();
             for id in ids {
                 if let Some(size) = self.purge_item(&id, true, &cache)? {
                     used = used.saturating_sub(size);
@@ -240,7 +240,7 @@ impl Library {
     pub fn trash_batch(&self, action: clipp_protocol::TrashAction) -> Result<String, String> {
         use clipp_protocol::TrashAction;
         type Operation<'a> = &'a dyn Fn(&str) -> Result<(), String>;
-        let cache = Stages::new();
+        let cache = Stages::default();
         let delete = |id: &str| self.purge_with(id, &cache);
         let reversible = matches!(action, TrashAction::Move(_) | TrashAction::Restore(_));
         let (ids, operation, success): (_, Operation, _) = match action {
@@ -309,7 +309,7 @@ impl Library {
     }
 
     pub fn purge(&self, id: &str) -> Result<(), String> {
-        self.purge_with(id, &Stages::new())
+        self.purge_with(id, &Stages::default())
     }
 
     fn purge_with(&self, id: &str, cache: &Stages) -> Result<(), String> {
@@ -368,7 +368,12 @@ impl Library {
             return Ok(None);
         }
         if staged {
-            for stage in self.staging_paths(&dir, id, bytes, cache)? {
+            let stages = if id.starts_with("Screenshot-") {
+                self.purge_screenshot_stages(&dir, id, bytes, verified.as_ref(), cache)?
+            } else {
+                self.staging_paths(&dir, id, bytes, cache)?
+            };
+            for stage in stages {
                 let output = verified
                     .as_ref()
                     .ok_or("Cannot verify the remaining stage")?;
@@ -384,10 +389,18 @@ impl Library {
         if id.starts_with("Session-") || id.starts_with("Edit-") {
             checked(delete_managed(&media.with_extension("bookmarks.json")))?;
         }
-        checked(
-            self.db
-                .execute("DELETE FROM clips WHERE id=?1 AND trashed=2", [id]),
-        )?;
+        let tx = checked(self.db.unchecked_transaction())?;
+        checked(tx.execute("DELETE FROM clips WHERE id=?1 AND trashed=2", [id]))?;
+        // A writer may have delayed the DELETE. Keep ownership if a staging
+        // name appeared while we waited, even after the PNG was removed.
+        if id.starts_with("Screenshot-") {
+            for ext in ["part", "part2"] {
+                if checked(files::media_exists(&media.with_extension(ext), bytes))? {
+                    return Err("A screenshot stage appeared during deletion".into());
+                }
+            }
+        }
+        checked(tx.commit())?;
         Ok(Some(bytes))
     }
 
@@ -422,7 +435,16 @@ impl Library {
         digest: Option<&[u8]>,
     ) -> Result<VerifiedMedia, String> {
         let output = checked(VerifiedMedia::open(staging, clip.bytes))?;
-        self.insert(clip, filename, Some(&output.digest), digest)?;
+        if let Err(error) = self.insert(clip, filename, Some(&output.digest), digest) {
+            // SQLite can wait for another writer while the entry is replaced.
+            // Roll back only our verified video. Screenshots retry at startup.
+            if !clip.id.starts_with("Screenshot-")
+                && let Ok(dir) = self.managed_dir("media")
+            {
+                let _ = output.delete(&dir.join(format!("{}.part", clip.id)));
+            }
+            return Err(error);
+        }
         Ok(output)
     }
 

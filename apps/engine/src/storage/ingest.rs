@@ -59,7 +59,7 @@ impl Library {
             .file_stem()
             .unwrap_or(OsStr::new("Imported video"))
             .to_string_lossy();
-        let result: Result<_, String> = (|| {
+        let result: Result<Clip, String> = (|| {
             let mp4 = source
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
@@ -93,15 +93,15 @@ impl Library {
                 trashed: false,
                 bookmarks_ms: Vec::new(),
             };
-            let verified = self.journal(&clip, &filename, &staging, Some(&digest))?;
-            Ok((clip, verified))
+            Ok(clip)
         })();
-        drop(locked_source);
         if result.is_err() {
             let _ = fs::remove_file(&staging);
         }
         // Once inserted, recovery owns the staging file even on failure.
-        let (clip, verified) = result?;
+        let clip = result?;
+        let verified = self.journal(&clip, &filename, &staging, Some(&digest))?;
+        drop(locked_source);
         self.publish(&clip, &staging, &verified)?;
         Ok(true)
     }

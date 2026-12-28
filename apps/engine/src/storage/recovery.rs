@@ -1,25 +1,29 @@
 use super::{
     Library, checked,
-    files::{VerifiedMedia, delete_managed, media_exists, recording_name, valid_media_name},
+    files::{VerifiedMedia, media_exists, recording_name, valid_media_name},
     screenshot::Stages,
 };
 use std::{
     collections::HashMap,
-    fs, io,
+    fs,
     path::{Path, PathBuf},
 };
+
+// Give bundled SQLite a separate index lookup for each name. UNION counts
+// a row that matches both its id and filename only once.
+pub(super) const STAGE_OWNERS: &str = "SELECT count(*) FROM (
+        SELECT rowid FROM clips WHERE id=?1 COLLATE NOCASE
+        UNION SELECT rowid FROM clips WHERE filename=(?1||'.mp4') COLLATE NOCASE
+        UNION SELECT rowid FROM clips WHERE filename=(?1||'.png') COLLATE NOCASE
+    )";
 
 impl Library {
     // Managed IDs are ASCII. A case-only rename must not turn a journaled
     // stage into an orphan, including on case-insensitive library volumes.
     // A surviving filename still protects the stage if the ID is malformed.
     pub(super) fn stage_owners(&self, id: &str) -> Result<i64, String> {
-        checked(self.db.query_row(
-            "SELECT count(*) FROM clips WHERE id=?1 COLLATE NOCASE
-                OR filename=(?1||'.mp4') COLLATE NOCASE OR filename=(?1||'.png') COLLATE NOCASE",
-            [id],
-            |row| row.get(0),
-        ))
+        let mut query = checked(self.db.prepare_cached(STAGE_OWNERS))?;
+        checked(query.query_row([id], |row| row.get(0)))
     }
 
     pub(super) fn staging_paths(
@@ -116,7 +120,7 @@ impl Library {
     pub fn recover(&self) -> Result<(), String> {
         self.clean_share_cache();
         let media = self.managed_dir("media")?;
-        let cache = Stages::new();
+        let cache = Stages::default();
         for id in self.item_ids("SELECT id FROM clips WHERE trashed=2", [])? {
             if let Err(error) = self.purge_with(&id, &cache) {
                 eprintln!("Could not finish permanent deletion for {id}: {error}");
@@ -144,18 +148,8 @@ impl Library {
             if !checked(file.file_type())?.is_file() {
                 continue;
             }
-            if (name.starts_with("Import-") || name.starts_with("Edit-"))
-                && let Some(id) = name.strip_suffix(".part")
-                && valid_media_name(id, &format!("{id}.mp4"))
-                && self.stage_owners(id)? == 0
-                && media
-                    .join(format!("{id}.mp4"))
-                    .symlink_metadata()
-                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-                && let Err(error) = delete_managed(&file.path())
-            {
-                eprintln!("Could not clean up {name}: {error}");
-            }
+            // An unjournaled .part may be a replacement that arrived during
+            // rollback. Only the original job can prove ownership for cleanup.
             if let Some((id, kind)) = recording_name(&name)
                 && !self.has_clip(id)?
                 && let Err(error) = self.ingest_recording(&file.path(), kind)

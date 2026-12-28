@@ -1,6 +1,6 @@
 use super::{
     Library, checked,
-    files::{publish_new, unique_suffix, valid_media_name},
+    files::{VerifiedMedia, publish_new, unique_suffix, valid_media_name},
     ingest::epoch_millis,
 };
 use crate::{media_process::mp4_metadata, work::Render};
@@ -10,7 +10,7 @@ use clipp_protocol::{
 };
 use std::{
     fs::{self, File},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader},
     path::Path,
     time::{Duration, SystemTime},
 };
@@ -60,7 +60,7 @@ impl Library {
             return Err("That file already exists. Choose a new name.".into());
         }
         let staging = target.with_file_name(format!("{id}.part"));
-        let mut journaled = false;
+        let mut journal_started = false;
         let result = (|| {
             let bytes = self.encode_selection(&source, &staging, edit, job)?;
             checked(
@@ -92,15 +92,17 @@ impl Library {
                         .filter(|us| (edit.start_us..edit.end_us).contains(us))
                         .map(|us| (us - edit.start_us) / 1000)
                         .collect();
-                    let sidecar = target.with_extension("bookmarks.json");
-                    if !marks.is_empty() {
-                        let data = serde_json::json!({"timestamps_ms": marks});
-                        let mut file = checked(File::create_new(&sidecar))?;
-                        checked(
-                            file.write_all(data.to_string().as_bytes())
-                                .and_then(|_| file.sync_all()),
-                        )?;
-                    }
+                    let bookmarks = if !marks.is_empty() {
+                        let sidecar = self
+                            .managed_dir("media")?
+                            .join(format!("{id}.bookmarks.json"));
+                        let data = serde_json::json!({"timestamps_ms": marks}).to_string();
+                        let verified =
+                            checked(VerifiedMedia::create_sidecar(&sidecar, data.as_bytes()))?;
+                        Some((sidecar, verified))
+                    } else {
+                        None
+                    };
                     let clip = Clip {
                         id,
                         title: title.trim().to_owned(),
@@ -116,14 +118,17 @@ impl Library {
                         game_icon: None,
                         bookmarks_ms: marks,
                     };
+                    journal_started = true;
                     let output =
                         self.journal(&clip, &filename, &staging, None)
                             .inspect_err(|_| {
-                                if !clip.path.exists() && !clip.bookmarks_ms.is_empty() {
-                                    let _ = fs::remove_file(sidecar);
+                                if let Some((path, verified)) = &bookmarks
+                                    && matches!(clip.path.try_exists(), Ok(false))
+                                {
+                                    let _ = verified.delete(path);
                                 }
                             })?;
-                    journaled = true;
+                    drop(bookmarks);
                     self.publish(&clip, &staging, &output)?;
                     Ok(RenderState::Saved(clip.id))
                 }
@@ -137,7 +142,7 @@ impl Library {
                 }
             }
         })();
-        if result.is_err() && !journaled {
+        if result.is_err() && !journal_started {
             let _ = fs::remove_file(staging);
         }
         result

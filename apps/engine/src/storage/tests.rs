@@ -168,6 +168,16 @@ fn pending_import_and_trash_survive_restart() {
         bookmarks_ms: Vec::new(),
     };
     let staging = clip.path.with_extension("part");
+    lib.db
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_insert BEFORE INSERT ON clips
+         BEGIN SELECT RAISE(ABORT,'insert failed'); END;",
+        )
+        .unwrap();
+    fs::write(&staging, b"mp4").unwrap();
+    assert!(lib.journal(&clip, filename, &staging, None).is_err());
+    assert!(!staging.exists());
+    lib.db.execute_batch("DROP TRIGGER fail_insert").unwrap();
     fs::write(&staging, b"mp4").unwrap();
     lib.journal(&clip, filename, &staging, None).unwrap();
     assert!(lib.list(false, 0, 10).unwrap().is_empty());
@@ -337,7 +347,7 @@ fn malformed_rows_and_case_only_conflicts_do_not_lose_stages_or_block_other_save
     assert_eq!(fs::read(media.join("Import-0.part")).unwrap(), b"bad");
     assert!(lib.has_clip("Import-0").unwrap());
     assert!(lib.detail("Import-b").is_ok());
-    assert!(!media.join("Import-d.part").exists());
+    assert_eq!(fs::read(media.join("Import-d.part")).unwrap(), b"abandoned");
     // A final-only legacy row cannot prove that the name is still its own.
     assert!(lib.has_clip("Edit-c").unwrap() && lib.detail("Edit-c").is_err());
     assert_eq!(fs::read(media.join("Edit-c.mp4")).unwrap(), b"old");
@@ -349,6 +359,32 @@ fn malformed_rows_and_case_only_conflicts_do_not_lose_stages_or_block_other_save
     }
     lib.recover().unwrap();
     assert!(lib.detail("Edit-a").is_ok());
+}
+
+#[test]
+fn stage_ownership_uses_indexed_lookups_and_counts_each_row_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+    lib.db.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1024)
+         INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready)
+         SELECT printf('Screenshot-%x',i),'Test',printf('Screenshot-%x.png',i),'screenshot',0,i,10,1 FROM n;
+         ANALYZE;"
+    ).unwrap();
+    let sql = format!("EXPLAIN QUERY PLAN {}", super::recovery::STAGE_OWNERS);
+    let mut statement = lib.db.prepare(&sql).unwrap();
+    let plan = statement
+        .query_map(["Screenshot-A"], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n");
+    assert_eq!(lib.stage_owners("Screenshot-A").unwrap(), 1);
+    assert_eq!(lib.stage_owners("Screenshot-ffff").unwrap(), 0);
+    assert!(!plan.contains("SCAN clips"), "{plan}");
+    for index in ["clips_stage_id", "clips_stage_name"] {
+        assert!(plan.contains(index), "{plan}");
+    }
 }
 
 #[test]
@@ -437,6 +473,48 @@ fn original_export_conflict_does_not_hide_source_or_staging_errors() {
     assert_eq!(fs::read(&target).unwrap(), b"keep");
 }
 
+// The stage is verified when the writer lock prevents the journal insert.
+// Rename it away and put an unrelated file at the same path before rollback.
+fn failed_insert_preserves_replacements(lib: &Library, save: impl FnOnce(&Library) -> String) {
+    let open = || Library::open(lib.root.clone(), lib.ffmpeg.clone(), lib.ffprobe.clone()).unwrap();
+    let mut worker = open();
+    let media = lib.root.join("media");
+    let (tx, rx) = std::sync::mpsc::channel();
+    lib.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    worker
+        .db
+        .busy_handler(Some(move |_| {
+            let stage = fs::read_dir(&media)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "part"))
+                .unwrap();
+            for path in [stage.clone(), stage.with_extension("bookmarks.json")] {
+                if path.exists() {
+                    let bytes = vec![42; fs::metadata(&path).unwrap().len() as usize];
+                    fs::rename(&path, path.with_added_extension("old")).unwrap();
+                    fs::write(&path, &bytes).unwrap();
+                    tx.send((path, bytes)).unwrap();
+                }
+            }
+            false
+        }))
+        .unwrap();
+    assert!(save(&worker).contains("database is locked"));
+    lib.db.execute_batch("ROLLBACK").unwrap();
+    drop(worker);
+    let replacements: Vec<_> = rx.try_iter().collect();
+    assert!(!replacements.is_empty());
+    for (path, bytes) in &replacements {
+        assert_eq!(fs::read(path).unwrap(), *bytes);
+    }
+    open().recover().unwrap();
+    for (path, bytes) in replacements {
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(path.with_added_extension("old").is_file());
+    }
+}
+
 // Occupy the generated filename after the journal insert, before publication.
 fn block_publication(lib: &Library) {
     let media = lib.root.join("media");
@@ -513,6 +591,7 @@ fn video_import_export_thumbnail_and_recording_recovery() {
         QUICK_JOB,
     )
     .unwrap();
+    failed_insert_preserves_replacements(&lib, |worker| worker.import(&source).unwrap_err());
     block_publication(&lib);
     assert!(lib.import(&source).unwrap_err().contains("Save pending"));
     assert!(lib.import(&source).unwrap_err().contains("still pending"));
@@ -810,6 +889,7 @@ fn edits_keep_sources_and_only_publish_verified_outputs() {
             title: "Highlight".into(),
         },
     };
+    failed_insert_preserves_replacements(&lib, |worker| worker.render(&edit, &job).unwrap_err());
     block_publication(&lib);
     assert!(
         lib.render(&edit, &job)

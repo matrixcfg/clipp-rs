@@ -192,6 +192,9 @@ Recovery checks that fingerprint before accepting a published file or retrying
 deletion. New screenshots use `.part2` until publication. A legacy screenshot
 `.part` without a journal row could be either an interrupted save or a leftover
 link to a deleted image. Startup leaves it in place without indexing it.
+If a video journal insert fails, the worker can remove the file it still
+holds open. Startup leaves unindexed import and edit stages in place because
+their names alone cannot prove that they still belong to the failed save.
 
 ### Clip editing
 

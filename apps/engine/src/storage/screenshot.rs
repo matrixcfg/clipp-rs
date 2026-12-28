@@ -1,6 +1,6 @@
 use super::{
     Library, checked,
-    files::{VerifiedMedia, delete_managed, unique_suffix, valid_media_name},
+    files::{VerifiedMedia, delete_managed, media_exists, unique_suffix, valid_media_name},
     ingest::epoch_millis,
 };
 use clipp_protocol::Clip;
@@ -51,9 +51,14 @@ fn no_staged_screenshots(media: &Path) -> bool {
     true
 }
 
-// Share one lazy directory scan within a recovery, eviction or Trash batch.
-// Each actual entry is checked against the verified file before removal.
-pub(super) type Stages = OnceCell<Result<HashMap<String, Vec<PathBuf>>, String>>;
+type Scan = OnceCell<Result<HashMap<String, Vec<PathBuf>>, String>>;
+
+// Bound directory enumeration even if another process keeps creating links.
+#[derive(Default)]
+pub(super) struct Stages {
+    initial: Scan,
+    refresh: Scan,
+}
 
 fn scan_stages(media: &Path) -> Result<HashMap<String, Vec<PathBuf>>, String> {
     let mut stages = HashMap::<String, Vec<PathBuf>>::new();
@@ -83,7 +88,9 @@ impl Library {
         cache: &Stages,
     ) -> Result<Vec<PathBuf>, String> {
         let stages = cache
-            .get_or_init(|| scan_stages(media))
+            .refresh
+            .get()
+            .unwrap_or_else(|| cache.initial.get_or_init(|| scan_stages(media)))
             .as_ref()
             .map_err(Clone::clone)?;
         let Some(paths) = stages.get(&id.to_ascii_lowercase()) else {
@@ -93,6 +100,48 @@ impl Library {
             return Err("Ambiguous screenshot stage ownership".into());
         }
         Ok(paths.clone())
+    }
+
+    pub(super) fn purge_screenshot_stages(
+        &self,
+        media: &Path,
+        id: &str,
+        bytes: u64,
+        output: Option<&VerifiedMedia>,
+        cache: &Stages,
+    ) -> Result<Vec<PathBuf>, String> {
+        let cached = cache.initial.get().is_some();
+        let paths = self.screenshot_stages(media, id, cache)?;
+        if !cached {
+            return Ok(paths);
+        }
+        // A previous victim's scan cannot rule out a new direct stage. A
+        // new hard link can also have different casing on a sensitive volume.
+        let mut changed = false;
+        for ext in ["part", "part2"] {
+            let path = media.join(format!("{id}.{ext}"));
+            let seen = paths.iter().any(|entry| {
+                entry
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(std::ffi::OsStr::new(ext)))
+            });
+            if !seen && checked(media_exists(&path, bytes))? {
+                changed = true;
+            }
+        }
+        if let Some(output) = output
+            && checked(output.links())? > paths.len() as u64 + 1
+        {
+            changed = true;
+        }
+        if !changed {
+            return Ok(paths);
+        }
+        if cache.refresh.get().is_some() {
+            return Err("Screenshot links changed during deletion. Retry the library scan.".into());
+        }
+        let _ = cache.refresh.get_or_init(|| scan_stages(media));
+        self.screenshot_stages(media, id, cache)
     }
 
     pub(crate) fn save_screenshot(
@@ -617,6 +666,58 @@ mod tests {
             assert!(!lib.has_clip(&clip.id).unwrap());
             assert!(!lib.has_clip("Screenshot-A").unwrap());
             assert!(!alias.exists() && !clip.path.exists());
+        }
+    }
+
+    #[test]
+    fn batch_purge_rechecks_links_created_after_the_first_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+        let lib = open();
+        let media = dir.path().join("media");
+        let ids = ["Screenshot-a", "Screenshot-b", "Screenshot-c"];
+        for id in ids {
+            let stage = media.join(format!("{id}.part2"));
+            fs::write(&stage, test_png()).unwrap();
+            fs::write(lib.thumbnail_path(id), b"jpg").unwrap();
+            lib.save_screenshot(&stage, None).unwrap();
+            lib.trash(id).unwrap();
+        }
+        let late = media.clone();
+        lib.db
+            .create_scalar_function(
+                "late_links",
+                0,
+                rusqlite::functions::FunctionFlags::default(),
+                move |_| {
+                    assert!(!late.join("Screenshot-a.png").exists());
+                    for (token, alias) in [("b", "b"), ("c", "C")] {
+                        fs::hard_link(
+                            late.join(format!("Screenshot-{token}.png")),
+                            late.join(format!("Screenshot-{alias}.part2")),
+                        )
+                        .unwrap();
+                    }
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        lib.db
+            .execute_batch(
+                "CREATE TEMP TRIGGER late AFTER DELETE ON clips WHEN OLD.id='Screenshot-a'
+             BEGIN SELECT late_links(); END;",
+            )
+            .unwrap();
+        lib.trash_batch(clipp_protocol::TrashAction::Delete(
+            ids.map(String::from).to_vec(),
+        ))
+        .unwrap();
+        drop(lib);
+        for _ in 0..2 {
+            let lib = open();
+            lib.recover().unwrap();
+            assert_eq!(fs::read_dir(&media).unwrap().count(), 0);
+            assert!(lib.list(false, 0, 10).unwrap().is_empty());
         }
     }
 
