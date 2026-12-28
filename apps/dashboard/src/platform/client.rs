@@ -26,7 +26,7 @@ pub enum Job {
     CheckRenderCancel,
     Updater(Command),
     Sources,
-    Browse(Browse),
+    Browse(PageRequest),
     Detail { id: String, token: u64 },
     Stop,
 }
@@ -40,6 +40,12 @@ pub struct Browse {
     pub games: Vec<String>,
     pub oldest_first: bool,
     pub largest_first: bool,
+}
+
+#[derive(Default)]
+pub struct PageRequest {
+    pub token: u64,
+    pub browse: Browse,
 }
 
 #[derive(Default)]
@@ -65,7 +71,7 @@ pub enum Update {
     MicrophoneSettled,
     ShortcutsResult(Result<(), String>),
     Library {
-        browse: Browse,
+        token: u64,
         page: Page,
     },
     Detail {
@@ -209,7 +215,11 @@ pub fn start() -> Result<Client> {
 }
 
 // Combine only adjacent reads. Never reorder writes, recorder commands or Stop.
-fn latest_browse(mut next: Browse, jobs: &Receiver<Job>, pending: &mut Option<Job>) -> Browse {
+fn latest_browse(
+    mut next: PageRequest,
+    jobs: &Receiver<Job>,
+    pending: &mut Option<Job>,
+) -> PageRequest {
     while let Ok(job) = jobs.try_recv() {
         match job {
             Job::Browse(newer) => next = newer,
@@ -230,7 +240,7 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
     let mut connected = false;
     let mut status_before: Option<Status> = None;
     let mut render: Option<ActiveRender> = None;
-    let mut browse = Browse::default();
+    let mut browse = PageRequest::default();
     loop {
         let job = if pending.is_some() {
             pending.take()
@@ -336,8 +346,9 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                 revision = None;
                 if let Some(current) = &status_before {
                     refresh_page(&mut browse, &mut revision, current, &send);
-                    continue;
                 }
+                // Offline navigation only changes the view for the next successful status.
+                continue;
             }
             Some(Job::Detail { id, token }) => send(Update::Detail {
                 token,
@@ -356,12 +367,8 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                 render = render.filter(|active| active.running(&status));
                 let first_connection = !connected;
                 connected = true;
-                if status_before
-                    .as_ref()
-                    .is_none_or(|old| !same_status(old, &status))
-                {
+                if status_before.as_ref() != Some(&status) {
                     send(Update::Status(Box::new(status.clone())));
-                    status_before = Some(status.clone());
                 }
                 // An accepted command can still be waiting on the media worker.
                 // Reconcile exactly the requests sent before this idle status.
@@ -370,6 +377,7 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                     revision = None;
                 }
                 refresh_page(&mut browse, &mut revision, &status, &send);
+                status_before = Some(status);
                 if first_connection {
                     match sources() {
                         Ok(value) => send(Update::Sources(value)),
@@ -402,24 +410,13 @@ fn configure(edit: impl FnOnce(&mut Settings)) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-fn same_status(old: &Status, new: &Status) -> bool {
-    old.pid == new.pid
-        && old.settings == new.settings
-        && old.game_presets == new.game_presets
-        && old.capture == new.capture
-        && old.last_event == new.last_event
-        && old.library_revision == new.library_revision
-        && old.jobs == new.jobs
-        && old.render == new.render
-        && old.update == new.update
+fn status() -> Result<Status> {
+    decode_status(request(&Command::Status)?)
 }
 
-fn status() -> Result<Status> {
-    let mut status: Status = serde_json::from_value(request(&Command::Status)?)?;
-    status
-        .settings
-        .screenshot_hotkey
-        .clone_from(&status.screenshot_hotkey);
+fn decode_status(reply: serde_json::Value) -> Result<Status> {
+    let mut status: Status = serde_json::from_value(reply)?;
+    status.settings.screenshot_hotkey = status.screenshot_hotkey.take();
     status.settings.discord_game = status.discord_game;
     status.settings.discord_presence = status.discord_presence;
     status.settings.start_clips_muted = status.start_clips_muted;
@@ -442,7 +439,7 @@ fn detail(id: String) -> Result<Clip> {
 }
 
 fn refresh_page(
-    browse: &mut Browse,
+    request: &mut PageRequest,
     revision: &mut Option<(u32, u64)>,
     status: &Status,
     send: impl Fn(Update),
@@ -451,14 +448,12 @@ fn refresh_page(
     if *revision == Some(marker) {
         return;
     }
-    match read_page(browse, status.screenshot_hotkey.is_some()) {
+    match read_page(&request.browse, status.settings.screenshot_hotkey.is_some()) {
         Ok(page) => {
             *revision = Some(marker);
-            // The UI matches the original request even if the last page disappeared.
-            let requested = browse.clone();
-            browse.number = page.number;
+            request.browse.number = page.number;
             send(Update::Library {
-                browse: requested,
+                token: request.token,
                 page,
             });
         }
@@ -548,17 +543,66 @@ fn read_page(browse: &Browse, screenshot_support: bool) -> Result<Page> {
 }
 
 #[test]
+fn normalized_status_detects_independent_changes_from_legacy_replies() -> Result<()> {
+    use serde_json::json;
+
+    let legacy = json!({
+        "pid": 1, "settings": {}, "capture": {}, "last_event": "",
+        "library_revision": 0, "jobs": 0
+    });
+    let before = decode_status(legacy.clone())?;
+    assert!(before.settings.screenshot_hotkey.is_none());
+    assert!(before.render.is_none());
+    let changes = json!({
+        "pid": 2, "settings": {"fps": 30}, "capture": {"active": true},
+        "last_event": "Saved", "library_revision": 1, "jobs": 1,
+        "game_presets": [], "preferences": {"budget_gib": 25},
+        "render": {"token": 7, "state": {"running": 20}},
+        "update": clipp_protocol::UpdateStatus {
+            phase: UpdatePhase::Checking, ..Default::default()
+        },
+        "screenshot_hotkey": "", "recording_options": {}, "encoding": {},
+        "discord_presence": false, "discord_game": false, "start_clips_muted": false,
+        "playback_volume": 0, "theme": "oled", "dashboard_hardware_acceleration": false,
+        "trash_retention_days": 0
+    });
+    for (field, value) in changes.as_object().unwrap() {
+        let mut reply = legacy.clone();
+        reply[field] = value.clone();
+        let changed = decode_status(reply.clone())?;
+        assert_ne!(before, changed, "{field}");
+        assert_eq!(changed, decode_status(reply)?, "{field}");
+    }
+
+    for key in ["", "F7"] {
+        let mut reply = legacy.clone();
+        reply["screenshot_hotkey"] = json!(key);
+        let wire = serde_json::to_value(serde_json::from_value::<Status>(reply)?)?;
+        assert_eq!(wire["screenshot_hotkey"], key);
+        assert!(wire["settings"].get("screenshot_hotkey").is_none());
+        let status = decode_status(wire)?;
+        assert_eq!(status.settings.screenshot_hotkey.as_deref(), Some(key));
+        assert!(status.screenshot_hotkey.is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn rapid_browsing_stops_at_the_first_non_navigation_job() {
     let (tx, rx) = mpsc::channel();
-    let page = |number| Browse {
-        number,
-        ..Default::default()
+    let page = |number, token| PageRequest {
+        token,
+        browse: Browse {
+            number,
+            ..Default::default()
+        },
     };
-    tx.send(Job::Browse(page(2))).unwrap();
+    tx.send(Job::Browse(page(2, 12))).unwrap();
     tx.send(Job::Favorite("clip".into(), true)).unwrap();
-    tx.send(Job::Browse(page(3))).unwrap();
+    tx.send(Job::Browse(page(3, 13))).unwrap();
     let mut pending = None;
-    assert_eq!(latest_browse(page(1), &rx, &mut pending).number, 2);
+    let latest = latest_browse(page(1, 11), &rx, &mut pending);
+    assert_eq!((latest.browse.number, latest.token), (2, 12));
     assert!(matches!(pending, Some(Job::Favorite(_, true))));
-    assert!(matches!(rx.try_recv(),Ok(Job::Browse(b)) if b.number==3));
+    assert!(matches!(rx.try_recv(), Ok(Job::Browse(b)) if b.browse.number == 3 && b.token == 13));
 }

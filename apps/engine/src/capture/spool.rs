@@ -1,6 +1,10 @@
+mod publication;
+
 use super::available_space;
 use crate::media_process::{invoke, media_command, mp4_metadata};
 use anyhow::{Context, Result, ensure};
+use clipp_protocol::media::file_input;
+use publication::Output;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -30,6 +34,42 @@ pub(super) fn valid_id(s: &str) -> bool {
 }
 const INIT: &str = "init.mp4";
 
+#[cfg(target_os = "linux")]
+pub(super) fn writer_lease(run: &Path) -> Result<fs::File> {
+    let file = fs::File::create_new(run.join("writer.lock"))?;
+    file.try_lock()?;
+    Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_writer(run: &Path) -> Result<()> {
+    let path = run.join("writer.lock");
+    let Some(meta) = optional_metadata(&path)? else {
+        return Ok(()); // Runs from older recorders have no lease.
+    };
+    ensure!(meta.is_file(), "Invalid recording writer lease");
+    let file = fs::File::options().read(true).write(true).open(path)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(e).context("Waiting for the previous recording to finish"),
+        }
+    }
+}
+
+// Only absence permits recovery to proceed without a run, decoder
+// configuration or published recording. A dangling link is a conflict too.
+fn optional_metadata(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        result => result.map(Some),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Segments {
     Transport,
@@ -45,12 +85,15 @@ impl Segments {
         }
     }
 
-    fn on_disk(dir: &Path) -> Self {
-        if dir.join(INIT).is_file() {
-            Self::Fragmented
-        } else {
-            Self::Transport
-        }
+    fn on_disk(dir: &Path) -> Result<Self> {
+        let Some(init) = optional_metadata(&dir.join(INIT))? else {
+            return Ok(Self::Transport);
+        };
+        ensure!(
+            init.is_file() && init.len() > 0,
+            "Invalid recording decoder configuration"
+        );
+        Ok(Self::Fragmented)
     }
 
     fn extension(self) -> &'static str {
@@ -69,14 +112,99 @@ pub(super) fn managed_job(name: &str) -> bool {
         .or_else(|| name.strip_prefix("Session-"))
         .is_some_and(valid_id)
 }
-fn segment_end(dir: &Path) -> Result<u32> {
-    scan_segments(dir, Segments::on_disk(dir), |_, _| {})
+
+// Only a freshly created private directory has a known-empty destination
+// for an ordinary rename, even when RENAME_NOREPLACE is unavailable.
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(false).create(path)
+}
+
+pub(super) const RETIRED: &str = ".retired-";
+
+// Keep the receipt outside the tree being removed. Even if cleanup has
+// already removed intent.json, the original job name is free for indexing.
+pub(super) fn retire(job: &Path) -> Result<PathBuf> {
+    let name = job
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| managed_job(n))
+        .context("Invalid recording job")?;
+    ensure!(
+        fs::symlink_metadata(job)?.is_dir(),
+        "Invalid recording directory"
+    );
+    let root = job.with_file_name(format!("{RETIRED}{}", id()));
+    create_private_dir(&root)?;
+    let receipt = root.join("published");
+    let mut file = fs::File::create_new(&receipt)?;
+    let result = file
+        .write_all(name.as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) = result.and_then(|_| fs::rename(job, root.join(name))) {
+        // A failed move never authorizes deleting a competing directory.
+        let _ = fs::remove_file(receipt);
+        let _ = fs::remove_dir(root);
+        return Err(error.into());
+    }
+    Ok(root)
+}
+
+pub(super) fn cleanup_retired(
+    root: &Path,
+    remove: fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind::InvalidData};
+    let receipt = root.join("published");
+    if !fs::symlink_metadata(root)?.is_dir() {
+        return Err(Error::new(
+            InvalidData,
+            "Unknown recording cleanup directory",
+        ));
+    }
+    let Some(meta) = optional_metadata(&receipt)? else {
+        // A matching directory name alone is not proof of ownership.
+        return Ok(());
+    };
+    if !meta.is_file() || meta.len() > 64 + "Session-".len() as u64 {
+        return Err(Error::new(InvalidData, "Invalid recording cleanup receipt"));
+    }
+    let name = fs::read_to_string(&receipt)?;
+    if !managed_job(&name) {
+        return Err(Error::new(InvalidData, "Invalid recording cleanup receipt"));
+    }
+    let pins = root.join(name);
+    if let Some(meta) = optional_metadata(&pins)? {
+        if !meta.is_dir() {
+            return Err(Error::new(
+                InvalidData,
+                "Invalid retired recording directory",
+            ));
+        }
+        // Cleanup may already have removed the intent. If it survived,
+        // leave unreadable journals and links alone.
+        if let Some(intent) = optional_metadata(&pins.join("intent.json"))?
+            && (!intent.is_file() || read_intent(&pins).is_err())
+        {
+            return Err(Error::new(InvalidData, "Invalid retired recording intent"));
+        }
+        remove(&pins)?;
+    }
+    fs::remove_file(receipt)?;
+    fs::remove_dir(root)
+}
+
+fn segment_end(dir: &Path, segments: Segments) -> Result<u32> {
+    scan_segments(dir, segments, |_, _| Ok(()))
 }
 
 fn scan_segments(
     dir: &Path,
     segments: Segments,
-    mut visit: impl FnMut(u32, &fs::DirEntry),
+    mut visit: impl FnMut(u32, &fs::DirEntry) -> Result<()>,
 ) -> Result<u32> {
     let mut end = 0;
     for entry in fs::read_dir(dir)? {
@@ -94,7 +222,7 @@ fn scan_segments(
             // Parsing also accepts a leading '+'. Keep the old bounds, but
             // only the exact name produced by part() can prove a pin.
             if !digits.starts_with('+') {
-                visit(n, &entry);
+                visit(n, &entry)?;
             }
         }
     }
@@ -110,6 +238,10 @@ pub(super) struct Intent {
     pub end: Option<f64>,
     #[serde(default)]
     pub timestamps_ms: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output: Option<Output>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bookmarks_published: bool,
 }
 
 pub(super) struct Job {
@@ -119,13 +251,16 @@ pub(super) struct Job {
     pub failed: bool,
 }
 
-fn persist(dir: &Path, intent: &Intent) -> Result<()> {
+fn stage_intent(dir: &Path, intent: &Intent) -> Result<PathBuf> {
     let tmp = dir.join("intent.new");
     let mut f = fs::File::create(&tmp)?;
     f.write_all(&serde_json::to_vec(intent)?)?;
     f.sync_all()?;
-    drop(f);
-    fs::rename(tmp, dir.join("intent.json"))?;
+    Ok(tmp)
+}
+
+fn persist(dir: &Path, intent: &Intent) -> Result<()> {
+    fs::rename(stage_intent(dir, intent)?, dir.join("intent.json"))?;
     Ok(())
 }
 fn read_intent(dir: &Path) -> Result<Intent> {
@@ -144,22 +279,58 @@ fn read_intent(dir: &Path) -> Result<Intent> {
         valid_id(&intent.run)
             && intent.timestamps_ms.len() <= 4096
             && intent
+                .output
+                .as_ref()
+                .is_none_or(|o| intent.end.is_some() && o.bytes > 0)
+            && intent
                 .end
                 .is_none_or(|t| t.is_finite() && t > intent.start as f64 && t <= u32::MAX as f64),
         "Invalid capture intent"
     );
     Ok(intent)
 }
+fn segment_size(path: &Path) -> Result<u64> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_file() && meta.len() > 0,
+        "Invalid or empty recording segment"
+    );
+    Ok(meta.len())
+}
+
+fn verify_pin(source: &Path, pin: &Path) -> Result<()> {
+    let bytes = segment_size(source)?;
+    let meta = fs::symlink_metadata(pin)?;
+    ensure!(
+        meta.is_file() && meta.len() == bytes,
+        "Recording pin size differs from run"
+    );
+    ensure!(
+        same_file::is_same_file(source, pin)? || same_contents(pin, &meta, source)?,
+        "Recording pin differs from run"
+    );
+    Ok(())
+}
+
 fn pin_file(run: &Path, job: &Path, name: &str) -> Result<()> {
     let dest = job.join(name);
-    if !dest.is_file() {
-        let src = run.join(name);
-        if fs::hard_link(&src, &dest).is_err() {
-            // exFAT has no hard links. Publish the copy only when every packet is on disk.
-            let tmp = job.join("link.tmp");
-            fs::copy(src, &tmp)?;
-            fs::rename(tmp, dest)?;
+    if let Some(meta) = optional_metadata(&dest)? {
+        ensure!(meta.is_file(), "Invalid recording pin");
+        if meta.len() > 0 {
+            return Ok(());
         }
+    }
+    let src = run.join(name);
+    let bytes = segment_size(&src)?;
+    if fs::hard_link(&src, &dest).is_err() {
+        // Repair an empty pin or copy on filesystems without hard links.
+        // Keep the old entry in place until the copy is complete.
+        let tmp = job.join("link.tmp");
+        ensure!(
+            fs::copy(src, &tmp)? == bytes,
+            "Incomplete recording segment"
+        );
+        fs::rename(tmp, dest)?;
     }
     Ok(())
 }
@@ -181,6 +352,8 @@ impl Job {
             start,
             end,
             timestamps_ms: Vec::new(),
+            output: None,
+            bookmarks_published: false,
         };
         persist(&dir, &intent)?;
         Ok(Self {
@@ -201,36 +374,109 @@ impl Job {
         })
     }
     pub fn recover(&mut self, run: &Path) -> Result<()> {
-        let linked = segment_end(&self.dir)?;
-        let in_run = if run.is_dir() { segment_end(run)? } else { 0 };
-        self.finish_recovery(run, linked.max(in_run))
+        // Resolve both locations before persisting a possibly shorter end.
+        // Either copy of init.mp4 identifies fragments in both directories.
+        let mut segments = Segments::on_disk(&self.dir)?;
+        let run_meta = optional_metadata(run)?;
+        if let Some(meta) = &run_meta {
+            ensure!(meta.is_dir(), "Invalid recording run directory");
+            #[cfg(target_os = "linux")]
+            wait_for_writer(run)?;
+            if Segments::on_disk(run)? == Segments::Fragmented {
+                segments = Segments::Fragmented;
+            }
+        }
+        if self.intent.output.is_some() {
+            // Cleanup may already have removed pins that aged out of the run.
+            // The worker must verify the MP4 or remux the full original range.
+            self.next = self.intent.end.context("Missing recording end")?.ceil() as u32;
+            if run_meta.is_some() {
+                self.check_run(run, segments)?;
+            }
+        } else {
+            let mut closed = segment_end(&self.dir, segments)?;
+            if run_meta.is_some() {
+                closed = closed.max(segment_end(run, segments)?);
+            }
+            self.finish_recovery(run, closed, segments, run_meta.is_some())?;
+        }
+        Ok(())
     }
 
-    fn finish_recovery(&mut self, run: &Path, closed: u32) -> Result<()> {
-        let start = self.intent.start;
-        let end = self.intent.end.unwrap_or(closed as f64).min(closed as f64);
-        ensure!(end > start as f64, "No completed GOP survived");
-        self.finish_at(end)?;
+    // Visit only the retained run, never every pin of a long recording.
+    fn check_run(&self, run: &Path, segments: Segments) -> Result<u32> {
+        let check = |name: &str| {
+            if self.intent.output.is_some() {
+                // Keep the surviving source even if the MP4 check fails.
+                pin_file(run, &self.dir, name)?;
+            }
+            verify_pin(&run.join(name), &self.dir.join(name))
+        };
+        if segments == Segments::Fragmented && optional_metadata(&run.join(INIT))?.is_some() {
+            check(INIT)?;
+        }
+        scan_segments(run, segments, |n, _| {
+            if (self.intent.start..self.next).contains(&n) {
+                check(&segments.part(n))?;
+            }
+            Ok(())
+        })
+    }
 
+    fn finish_recovery(
+        &mut self,
+        run: &Path,
+        closed: u32,
+        segments: Segments,
+        has_run: bool,
+    ) -> Result<()> {
+        // Keep the original open session or requested cutoff on disk until
+        // the overlap scan confirms that no more of that interval arrived.
+        let requested = self.intent.end.unwrap_or(f64::INFINITY);
+        let mut end = requested.min(closed as f64);
+        ensure!(end > self.intent.start as f64, "No completed GOP survived");
+        for _ in 0..2 {
+            self.intent.end = Some(end);
+            let pending = stage_intent(&self.dir, &self.intent)?;
+            self.restore_pins(run, segments, end.ceil() as u32)?;
+            if has_run {
+                let latest = requested.min(self.check_run(run, segments)? as f64);
+                if latest > end {
+                    end = latest;
+                    continue;
+                }
+            }
+            fs::rename(pending, self.dir.join("intent.json"))?;
+            return Ok(());
+        }
+        anyhow::bail!("Recording segments are still being published")
+    }
+
+    fn restore_pins(&mut self, run: &Path, segments: Segments, limit: u32) -> Result<()> {
         // A pin can disappear during the durable write. Check the job afresh
         // and use the same format for both the prefix and any missing parts.
-        let segments = self.pin_format(run)?;
+        if segments == Segments::Fragmented {
+            pin_file(run, &self.dir, INIT)?;
+        }
         // Entries can arrive in any order. Cap the cache at one day of
         // one-second segments, regardless of the highest index on disk.
-        let limit = end.ceil() as u32;
+        let start = self.intent.start;
         let mut pinned = vec![false; (limit - start).min(24 * 60 * 60) as usize];
         let scan = scan_segments(&self.dir, segments, |n, entry| {
             if let Some(i) = n.checked_sub(start)
                 && let Some(slot) = pinned.get_mut(i as usize)
-                && entry.file_type().is_ok_and(|t| t.is_file())
+                && entry.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
             {
                 *slot = true;
             }
+            Ok(())
         });
 
-        if scan.is_ok() {
-            self.next = start + pinned.iter().take_while(|&&present| present).count() as u32;
-        }
+        self.next = if scan.is_ok() {
+            start + pinned.iter().take_while(|&&present| present).count() as u32
+        } else {
+            start
+        };
         self.pin_parts(run, segments, limit)
     }
     pub fn finish_at(&mut self, time: f64) -> Result<()> {
@@ -280,10 +526,10 @@ impl Job {
     fn pin_format(&self, run: &Path) -> Result<Segments> {
         // Pin decoder configuration before any fragment, including on a
         // nonzero replay cut. Recovery can then operate without the live run.
-        if run.join(INIT).is_file() {
+        if Segments::on_disk(run)? == Segments::Fragmented {
             pin_file(run, &self.dir, INIT)?;
         }
-        Ok(Segments::on_disk(&self.dir))
+        Segments::on_disk(&self.dir)
     }
 
     fn pin_parts(&mut self, run: &Path, segments: Segments, limit: u32) -> Result<()> {
@@ -303,18 +549,14 @@ impl Job {
 }
 
 pub(super) fn export(job: &Path, tools: &Path, media: &Path) -> Result<(PathBuf, String)> {
-    let partial = media.join(format!(
+    export_with_capacity(job, tools, media, available_space(media)?)
+}
+
+fn partial_path(job: &Path, media: &Path) -> PathBuf {
+    media.join(format!(
         ".{}.partial",
         job.file_name().unwrap().to_string_lossy()
-    ));
-    if partial.is_file() {
-        fs::remove_file(&partial)?;
-    }
-    let result = export_with_capacity(job, tools, media, available_space(media)?);
-    if result.is_err() {
-        let _ = fs::remove_file(partial);
-    }
-    result
+    ))
 }
 
 fn export_with_capacity(
@@ -323,7 +565,7 @@ fn export_with_capacity(
     media: &Path,
     free: u64,
 ) -> Result<(PathBuf, String)> {
-    let spec = read_intent(job)?;
+    let mut spec = read_intent(job)?;
     let end = spec.end.context("Session is still recording")?;
     let duration = end - spec.start as f64;
     ensure!(duration > 0., "Recording has no completed frames");
@@ -334,11 +576,28 @@ fn export_with_capacity(
         "clip"
     };
     let final_path = media.join(format!("{stem}.mp4"));
-    if final_path.is_file() {
-        return Ok((final_path, kind.into()));
-    }
+    publication::finish(
+        job,
+        tools,
+        &final_path,
+        &mut spec,
+        kind == "session",
+        |spec, target| remux(job, tools, target, free, spec, duration),
+    )
+    .context("Cannot verify or publish recording. Saved segments are retained")?;
+    Ok((final_path, kind.into()))
+}
+
+fn remux(
+    job: &Path,
+    tools: &Path,
+    target: &Path,
+    free: u64,
+    spec: &Intent,
+    duration: f64,
+) -> Result<Recording> {
+    let segments = Segments::on_disk(job)?;
     // Both segment formats retain one clock across cuts.
-    let segments = Segments::on_disk(job);
     let fragmented = segments == Segments::Fragmented;
     let version = if fragmented { 7 } else { 3 };
     let mut list = BufWriter::new(fs::File::create(job.join("inputs.m3u8"))?);
@@ -346,15 +605,15 @@ fn export_with_capacity(
         list,
         "#EXTM3U\n#EXT-X-VERSION:{version}\n#EXT-X-TARGETDURATION:1\n#EXT-X-PLAYLIST-TYPE:VOD"
     )?;
-    let count = end.ceil() as u32;
+    let count = spec.end.context("Missing recording end")?.ceil() as u32;
     let mut bytes = 0u64;
     if fragmented {
         writeln!(list, "#EXT-X-MAP:URI=\"{INIT}\"")?;
-        bytes = fs::metadata(job.join(INIT))?.len();
+        bytes = segment_size(&job.join(INIT))?;
     }
     for i in spec.start..count {
         let name = segments.part(i);
-        bytes += fs::metadata(job.join(&name))?.len();
+        bytes += segment_size(&job.join(&name))?;
         writeln!(list, "#EXTINF:1.0,\n{name}")?;
     }
     writeln!(list, "#EXT-X-ENDLIST")?;
@@ -364,13 +623,13 @@ fn export_with_capacity(
         free > bytes + (32 << 20),
         "Insufficient free space to finalize recording. Saved segments are retained"
     );
-    let temp_path = media.join(format!(".{stem}.partial"));
     let mut remux = media_command(&tools.join(clipp_protocol::media::executable("ffmpeg")));
     remux.current_dir(job).args([
         "-hide_banner",
         "-nostdin",
         "-loglevel",
         "error",
+        "-xerror",
         "-y",
         "-f",
         "hls",
@@ -399,23 +658,37 @@ fn export_with_capacity(
         "handler_name=Microphone",
     ]);
     mp4_metadata(&mut remux, spec.game.as_deref());
-    remux.args(["-f", "mp4"]).arg(&temp_path);
+    remux.args(["-f", "mp4"]).arg(target);
     // Scale the deadline for long sessions on slow local drives.
     let deadline = Duration::from_secs(60 + bytes / (1024 * 1024));
     invoke(&mut remux, "Recording remux", deadline).map_err(anyhow::Error::msg)?;
+    probe_recording(tools, target, segments, duration)
+}
+
+struct Recording {
+    seconds: f64,
+    frames: Option<u64>,
+    start: Option<f64>,
+}
+
+fn probe_recording(
+    tools: &Path,
+    path: &Path,
+    segments: Segments,
+    duration: f64,
+) -> Result<Recording> {
     let mut probe = media_command(&tools.join(clipp_protocol::media::executable("ffprobe")));
-    probe
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=codec_name:format=duration",
-            "-of",
-            "json",
-        ])
-        .arg(&temp_path);
+    probe.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "V:0",
+        "-show_entries",
+        "stream=codec_name,nb_frames,start_time:format=duration",
+        "-of",
+        "json",
+    ]);
+    file_input(&mut probe, path, "mov");
     let output = invoke(&mut probe, "Recording probe", Duration::from_secs(30))
         .map_err(anyhow::Error::msg)?;
     let info: serde_json::Value =
@@ -428,31 +701,855 @@ fn export_with_capacity(
         matches!(
             (segments, info["streams"][0]["codec_name"].as_str()),
             (Segments::Transport, Some("h264")) | (Segments::Fragmented, Some("hevc" | "av1"))
-        ) && length > 0.
+        ) && length.is_finite()
+            && length > 0.
             && length + 1. >= duration,
         "Incomplete encoded capture; saved segments are retained"
     );
-    if kind == "session" {
-        let last_ms = ((length * 1000.0) as u64).saturating_sub(1);
-        let timestamps_ms: Vec<_> = spec
-            .timestamps_ms
-            .into_iter()
-            .map(|n| n.min(last_ms))
-            .collect();
-        let tmp = media.join(format!(".{stem}.bookmarks.partial"));
-        let mut f = fs::File::create(&tmp)?;
-        serde_json::to_writer(&mut f, &serde_json::json!({"timestamps_ms":timestamps_ms}))?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(tmp, final_path.with_extension("bookmarks.json"))?;
+    let video = &info["streams"][0];
+    Ok(Recording {
+        seconds: length,
+        frames: video["nb_frames"].as_str().and_then(|s| s.parse().ok()),
+        start: video["start_time"].as_str().and_then(|s| s.parse().ok()),
+    })
+}
+
+// Compare independent copies in bounded chunks. Propagate read errors so a
+// failed lookup can't be mistaken for an ordinary change of container.
+fn same_contents(path: &Path, original: &fs::Metadata, reference: &Path) -> Result<bool> {
+    let mut expected = fs::File::open(reference)?;
+    let mut remaining = expected.metadata()?.len();
+    if remaining != original.len() {
+        return Ok(false);
     }
-    fs::rename(temp_path, &final_path)?;
-    Ok((final_path, kind.into()))
+    let mut actual = fs::File::open(path)?;
+    let mut left = vec![0; 64 * 1024];
+    let mut right = vec![0; left.len()];
+    while remaining > 0 {
+        let n = remaining.min(left.len() as u64) as usize;
+        expected.read_exact(&mut left[..n])?;
+        actual.read_exact(&mut right[..n])?;
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+        remaining -= n as u64;
+    }
+    let current = fs::symlink_metadata(path)?;
+    ensure!(
+        current.is_file()
+            && current.len() == original.len()
+            && current.modified()? == original.modified()?,
+        "Recording changed during verification"
+    );
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_tools() -> Result<PathBuf> {
+        #[cfg(windows)]
+        return Ok(Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/media")
+            .canonicalize()?);
+        #[cfg(not(windows))]
+        crate::media_process::media_dir()
+    }
+
+    fn fixture(tools: &Path, job: &Job, args: &str) -> Result<()> {
+        let mut command = media_command(&tools.join(clipp_protocol::media::executable("ffmpeg")));
+        command
+            .current_dir(&job.dir)
+            .args(["-nostdin", "-v", "error", "-filter_threads", "1"])
+            .args(args.split_ascii_whitespace());
+        invoke(
+            &mut command,
+            "Generating recording fixture",
+            Duration::from_secs(30),
+        )
+        .map_err(anyhow::Error::msg)?;
+        Ok(())
+    }
+
+    fn encoded_session(
+        media: &Path,
+        tools: &Path,
+        codec: &str,
+        start: u32,
+        duration: f64,
+    ) -> Result<Job> {
+        let mut job = Job::create(
+            media,
+            "Session",
+            id(),
+            start,
+            Some(start as f64 + duration),
+            Some("Fixture".into()),
+        )?;
+        job.bookmark(start as f64 + 1.)?;
+        let encoder = match codec {
+            "libx265" => "-x265-params pools=none:log-level=error",
+            "libaom-av1" => "-cpu-used 8 -lag-in-frames 0",
+            _ => "",
+        };
+        let segments = if codec == "libx264" {
+            "-hls_segment_filename p%09d.ts"
+        } else {
+            "-hls_segment_type fmp4 -hls_segment_filename p%09d.m4s"
+        };
+        let seconds = duration.ceil();
+        fixture(
+            tools,
+            &job,
+            &format!(
+                "-f lavfi -i testsrc2=s=128x72:r=30:d={seconds} -f lavfi -i sine=r=48000:d={seconds} \
+                 -c:v {codec} -bf 0 -g 30 -threads 1 {encoder} -c:a aac \
+                 -f hls -hls_time 1 -start_number {start} {segments} fixture.m3u8"
+            ),
+        )?;
+        Ok(job)
+    }
+
+    #[test]
+    fn retirement_never_replaces_an_entry_or_sweeps_unrecognized_jobs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let jobs = root.path().join("spool/jobs");
+        fs::create_dir_all(&jobs)?;
+        let active = jobs.join("Session-a-b-c");
+        let unrelated = jobs.join(".retired-a-b-c");
+        let invalid = unrelated.join("Clip-d-e-f");
+        fs::create_dir_all(&invalid)?;
+        fs::create_dir(&active)?;
+        fs::write(active.join("intent.json"), b"{")?;
+        fs::write(invalid.join("intent.json"), b"{")?;
+        assert!(create_private_dir(&unrelated).is_err());
+        let empty = jobs.join("empty");
+        create_private_dir(&empty)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(empty.metadata()?.permissions().mode() & 0o777, 0o700);
+        }
+        for marker in [None, Some("../Session-a-b-c"), Some("Clip-d-e-f")] {
+            if let Some(contents) = marker {
+                fs::write(unrelated.join("published"), contents)?;
+            }
+            let mut capture = crate::capture::Capture::new(root.path().into(), root.path().into())?;
+            capture.stop()?;
+            assert!(capture.check_update_exports(true).is_err());
+            assert_eq!(fs::read(active.join("intent.json"))?, b"{");
+            assert_eq!(fs::read(invalid.join("intent.json"))?, b"{");
+            assert!(empty.is_dir());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restart_reclaims_an_empty_reservation_without_writing_through_links() -> Result<()> {
+        let tools = fixture_tools()?;
+        let root = tempfile::tempdir()?;
+        let media = root.path().join("media");
+        let jobs = root.path().join("spool/jobs");
+        fs::create_dir_all(&jobs)?;
+        fs::create_dir(&media)?;
+        let job = encoded_session(&jobs, &tools, "libx264", 0, 2.75)?;
+        let partial = partial_path(&job.dir, &media);
+        let path = media
+            .join(job.dir.file_name().unwrap())
+            .with_extension("mp4");
+        let empty = root.path().join("empty");
+        fs::File::create_new(&empty)?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&empty, &partial)?;
+            assert!(export(&job.dir, &tools, &media).is_err());
+            assert!(partial.is_symlink());
+            assert!(!path.exists());
+            fs::remove_file(&partial)?;
+        }
+        // A crash immediately after create_new leaves no bytes to verify.
+        fs::hard_link(&empty, &partial)?;
+        let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
+        capture.stop()?;
+        capture.check_update_exports(true)?;
+        assert_eq!(fs::metadata(empty)?.len(), 0);
+        assert!(!job.dir.exists() && !partial.exists());
+        assert_eq!(fs::read_dir(&media)?.count(), 2);
+        let video = probe_recording(&tools, &path, Segments::Transport, 2.75)?;
+        assert!((video.seconds - 2.75).abs() < 0.1);
+        assert_eq!(
+            fs::read(path.with_extension("bookmarks.json"))?,
+            br#"{"timestamps_ms":[1000]}"#
+        );
+        Ok(())
+    }
+
+    fn displaced_partial(media: &Path) -> Result<Vec<u8>> {
+        for entry in fs::read_dir(media)? {
+            let previous = entry?.path().join("previous");
+            if previous.is_file() {
+                return Ok(fs::read(previous)?);
+            }
+        }
+        anyhow::bail!("Missing interrupted partial")
+    }
+
+    #[test]
+    fn restart_recovers_intact_pins_after_an_interrupted_remux() -> Result<()> {
+        let tools = fixture_tools()?;
+        let root = tempfile::tempdir()?;
+        let media = root.path().join("media");
+        let jobs = root.path().join("spool/jobs");
+        fs::create_dir_all(&jobs)?;
+        fs::create_dir(&media)?;
+        let job = encoded_session(&jobs, &tools, "libx264", 0, 2.75)?;
+        let partial = partial_path(&job.dir, &media);
+        // Stop an older export after it wrote media but before MP4 finalization.
+        let mut writer = media_command(&tools.join(clipp_protocol::media::executable("ffmpeg")))
+            .current_dir(&job.dir)
+            .args(["-nostdin", "-v", "error", "-re", "-i", "fixture.m3u8"])
+            .args([
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                "-flush_packets",
+                "1",
+                "-f",
+                "mp4",
+            ])
+            .arg(&partial)
+            .spawn()?;
+        for _ in 0..500 {
+            if writer.try_wait()?.is_some()
+                || fs::File::open(&partial)
+                    .and_then(|f| f.metadata())
+                    .is_ok_and(|m| m.len() > 512)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        writer.kill()?;
+        assert!(!writer.wait()?.success());
+        let interrupted = fs::read(&partial)?;
+        assert!(interrupted.len() > 512);
+        assert!(export_with_capacity(&job.dir, &tools, &media, 0).is_err());
+        assert_eq!(fs::read(&partial)?, interrupted);
+        assert!(read_intent(&job.dir)?.output.is_none());
+        let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
+        capture.stop()?;
+        capture.check_update_exports(true)?;
+        assert!(!job.dir.exists() && !partial.exists());
+        assert_eq!(displaced_partial(&media)?, interrupted);
+        let path = media
+            .join(job.dir.file_name().unwrap())
+            .with_extension("mp4");
+        let video = probe_recording(&tools, &path, Segments::Transport, 2.75)?;
+        assert!((video.seconds - 2.75).abs() < 0.1);
+        assert_eq!(
+            fs::read(path.with_extension("bookmarks.json"))?,
+            br#"{"timestamps_ms":[1000]}"#
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verified_recording_is_visible_when_pin_cleanup_is_interrupted() -> Result<()> {
+        let tools = fixture_tools()?;
+        for remove_intent in [true, false] {
+            let root = tempfile::tempdir()?;
+            let jobs = root.path().join("spool/jobs");
+            fs::create_dir_all(&jobs)?;
+            let job = encoded_session(&jobs, &tools, "libx264", 0, 2.75)?;
+            let id = job.dir.file_name().unwrap().to_str().unwrap();
+            let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
+            capture.start_export(
+                export,
+                if remove_intent {
+                    |dir| {
+                        fs::remove_file(dir.join("intent.json"))?;
+                        Err(std::io::Error::other("cleanup interrupted"))
+                    }
+                } else {
+                    |_| Err(std::io::Error::other("cleanup interrupted"))
+                },
+            );
+            capture.stop()?;
+            assert!(matches!(capture.poll().as_slice(),
+                [crate::capture::CaptureEvent::Completed { .. }, crate::capture::CaptureEvent::Error(message)]
+                if message.contains("cleanup interrupted")));
+            capture.check_update_exports(true)?;
+            let retired = fs::read_dir(&jobs)?.next().unwrap()?.path().join(id);
+            assert_eq!(retired.join("intent.json").exists(), !remove_intent);
+            assert!(retired.join("p000000002.ts").is_file());
+            drop(capture);
+            // The library scan can run first, before capture retries cleanup.
+            let library = crate::storage::Library::open(
+                root.path().to_owned(),
+                tools.join(clipp_protocol::media::executable("ffmpeg")),
+                tools.join(clipp_protocol::media::executable("ffprobe")),
+            )
+            .unwrap();
+            library.recover().unwrap();
+            assert_eq!(library.detail(id).unwrap().bookmarks_ms, [1000]);
+            assert!(!job.dir.exists());
+            let mut restart = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
+            restart.stop()?;
+            restart.check_update_exports(true)?;
+            assert!(restart.poll().is_empty());
+            assert_eq!(fs::read_dir(&jobs)?.count(), 0);
+            assert!(library.detail(id).unwrap().path.is_file());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_publication_preserves_the_uncheckpointed_partial_and_marks() -> Result<()> {
+        let tools = fixture_tools()?;
+        let root = tempfile::tempdir()?;
+        let media = root.path();
+        let mut job = encoded_session(media, &tools, "libx264", 0, 5.)?;
+        job.bookmark(4.5)?;
+        let (path, _) = export(&job.dir, &tools, media)?;
+        let partial = partial_path(&job.dir, media);
+        let sidecar = path.with_extension("bookmarks.json");
+        let complete = fs::read(&path)?;
+        let marks = fs::read(&sidecar)?;
+        fs::remove_file(&sidecar)?;
+        fs::rename(&path, &partial)?;
+        // Interrupted after FFmpeg finished, before the checkpoint write.
+        persist(&job.dir, &job.intent)?;
+        let tail = job.dir.join("p000000004.ts");
+        let good = fs::read(&tail)?;
+        fs::write(&tail, b"x")?;
+        for (dir, free) in [
+            (&tools, 0),
+            (&media.join("missing-tools"), u64::MAX),
+            (&tools, u64::MAX),
+        ] {
+            assert!(export_with_capacity(&job.dir, dir, media, free).is_err());
+            assert_eq!(fs::read(&partial)?, complete);
+            assert!(!path.exists() && !sidecar.exists());
+            let saved = read_intent(&job.dir)?;
+            assert!(saved.output.is_none());
+            assert_eq!(saved.timestamps_ms, [1000, 4500]);
+        }
+        fs::write(tail, good)?;
+        fs::write(&path, b"unrelated")?;
+        assert!(export(&job.dir, &tools, media).is_err());
+        assert_eq!(fs::read(&partial)?, complete);
+        assert_eq!(fs::read(&path)?, b"unrelated");
+        fs::remove_file(&path)?;
+        export(&job.dir, &tools, media)?;
+        assert_eq!(fs::read(&path)?, complete);
+        assert_eq!(fs::read(&sidecar)?, marks);
+        assert!(!partial.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_fragmented_recordings_require_equivalent_partial_seek_points() -> Result<()> {
+        let tools = fixture_tools()?;
+        for codec in ["libx265", "libaom-av1"] {
+            let root = tempfile::tempdir()?;
+            let media = root.path();
+            let job = encoded_session(media, &tools, codec, 0, 2.75)?;
+            let (path, _) = export(&job.dir, &tools, media)?;
+            persist(&job.dir, &job.intent)?;
+            let partial = partial_path(&job.dir, media);
+            fs::rename(&path, &partial)?;
+            let mut original = fs::read(&partial)?;
+            // A harmless metadata change forces comparison of the actual streams.
+            let game = original.windows(7).position(|p| p == b"Fixture").unwrap();
+            original[game..game + 7].copy_from_slice(b"Earlier");
+            let mut damaged = original.clone();
+            let index = damaged.windows(4).position(|p| p == b"stss").unwrap();
+            damaged[index..index + 4].copy_from_slice(b"free");
+            fs::write(&partial, &damaged)?;
+            assert!(export(&job.dir, &tools, media).is_err());
+            assert_eq!(fs::read(&partial)?, damaged);
+            assert!(!path.exists());
+            fs::write(&partial, &original)?;
+            export(&job.dir, &tools, media)?;
+            assert_eq!(fs::read(path)?, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_publication_preserves_the_checkpointed_partial_and_marks() -> Result<()> {
+        let tools = fixture_tools()?;
+        let root = tempfile::tempdir()?;
+        let media = root.path();
+        let mut job = encoded_session(media, &tools, "libx264", 0, 5.)?;
+        job.bookmark(4.5)?;
+        let (path, _) = export(&job.dir, &tools, media)?;
+        let sidecar = path.with_extension("bookmarks.json");
+        let partial = partial_path(&job.dir, media);
+        let complete = fs::read(&path)?;
+        let marks = fs::read(&sidecar)?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&marks)?["timestamps_ms"],
+            serde_json::json!([1000, 4500])
+        );
+        fs::remove_file(&sidecar)?;
+        fs::rename(&path, &partial)?;
+        fs::write(job.dir.join("p000000004.ts"), b"x")?;
+        fs::write(&path, b"unrelated")?;
+        assert!(export(&job.dir, &tools, media).is_err());
+        assert_eq!(fs::read(&partial)?, complete);
+        assert_eq!(fs::read(&path)?, b"unrelated");
+        fs::remove_file(&path)?;
+        fs::write(&partial, b"unexpected")?;
+        assert!(export(&job.dir, &tools, media).is_err());
+        assert_eq!(fs::read(&partial)?, b"unexpected");
+        fs::remove_file(&partial)?;
+        // A shorter remux must not replace the only evidence of the original.
+        assert!(export(&job.dir, &tools, media).is_err());
+        assert!(!path.exists());
+        fs::write(&partial, &complete)?;
+        export(&job.dir, &media.join("missing-tools"), media)?;
+        assert_eq!(fs::read(&path)?, complete);
+        assert_eq!(fs::read(sidecar)?, marks);
+        assert!(!partial.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn competing_bookmarks_cannot_consume_the_journal_on_restart() -> Result<()> {
+        let tools = fixture_tools()?;
+        let root = tempfile::tempdir()?;
+        let media = &root.path().join("media");
+        let jobs = root.path().join("spool/jobs");
+        fs::create_dir_all(&jobs)?;
+        fs::create_dir(media)?;
+        let job = encoded_session(&jobs, &tools, "libx264", 0, 2.75)?;
+        let (path, _) = export(&job.dir, &tools, media)?;
+        let sidecar = path.with_extension("bookmarks.json");
+        let intent = job.dir.join("intent.json");
+        // Restore the state after MP4 publication but before confirming the marks.
+        let mut pending: serde_json::Value = serde_json::from_slice(&fs::read(&intent)?)?;
+        pending
+            .as_object_mut()
+            .unwrap()
+            .remove("bookmarks_published");
+        fs::write(&intent, serde_json::to_vec(&pending)?)?;
+        for conflict in [b"".as_slice(), br#"{"timestamps_ms":[33]}"#] {
+            fs::write(&sidecar, conflict)?;
+            let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
+            capture.stop()?;
+            assert!(capture.check_update_exports(true).is_err());
+            assert_eq!(fs::read(&sidecar)?, conflict);
+            assert_eq!(read_intent(&job.dir)?.timestamps_ms, [1000]);
+        }
+        fs::remove_file(&sidecar)?;
+        export(&job.dir, &tools, media)?;
+        assert_eq!(fs::read(&sidecar)?, br#"{"timestamps_ms":[1000]}"#);
+        // The confirmation survived, but the library would drop some or all marks.
+        let empty = br#"{"timestamps_ms":[]}"#;
+        let mut oversized = empty.to_vec();
+        oversized.resize(90_000, b' ');
+        let excessive = serde_json::to_vec(&serde_json::json!({"timestamps_ms":vec![1; 4097]}))?;
+        for damaged in [
+            b"{".as_slice(),
+            b"[[]]",
+            br#"{"timestamps_ms":[-1]}"#,
+            br#"{"timestamps_ms":[1000,9000]}"#,
+            &oversized,
+            &excessive,
+        ] {
+            fs::write(&sidecar, damaged)?;
+            let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
+            capture.stop()?;
+            assert!(capture.check_update_exports(true).is_err());
+            assert_eq!(fs::read(&sidecar)?, damaged);
+            assert_eq!(read_intent(&job.dir)?.timestamps_ms, [1000]);
+        }
+        fs::write(&sidecar, empty)?;
+        export(&job.dir, &tools, media)?;
+        assert_eq!(fs::read(&sidecar)?, empty);
+        fs::write(&sidecar, br#"{"timestamps_ms":[33]}"#)?;
+        let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools)?;
+        capture.stop()?;
+        capture.check_update_exports(true)?;
+        assert!(!job.dir.exists());
+        assert_eq!(fs::read(sidecar)?, br#"{"timestamps_ms":[33]}"#);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_budget_spares_a_competing_recording_until_capture_verifies_it() -> Result<()> {
+        let tools = fixture_tools()?;
+        let root = tempfile::tempdir()?;
+        let media = root.path().join("media");
+        let jobs = root.path().join("spool/jobs");
+        fs::create_dir_all(&jobs)?;
+        let library = crate::storage::Library::open(
+            root.path().to_owned(),
+            tools.join(clipp_protocol::media::executable("ffmpeg")),
+            tools.join(clipp_protocol::media::executable("ffprobe")),
+        )
+        .unwrap();
+        let job = encoded_session(&jobs, &tools, "libx264", 0, 2.75)?;
+        let (path, _) = export(&job.dir, &tools, &media)?;
+        let original = fs::read(&path)?;
+        let sidecar = path.with_extension("bookmarks.json");
+        let marks = fs::read(&sidecar)?;
+        let other = encoded_session(&jobs, &tools, "libx264", 0, 1.)?;
+        let (replacement, _) = export(&other.dir, &tools, &media)?;
+        let competing = fs::read(&replacement)?;
+        fs::write(&path, &competing)?;
+        fs::write(&sidecar, br#"{"timestamps_ms":[33]}"#)?;
+        // The verified job was retired but its pins still need cleanup.
+        let retired = retire(&other.dir)?;
+        let newest = replacement.file_stem().unwrap().to_str().unwrap();
+        let id = path.file_stem().unwrap().to_str().unwrap();
+        // A crash can leave a complete MP4 under an unclaimed work name.
+        let (_, work) = tempfile::NamedTempFile::new_in(&media)?.keep()?;
+        fs::write(&work, &original)?;
+        // The library scan can run before capture recovery. Simulate a full
+        // budget in SQLite without allocating a gigabyte of test media.
+        library.recover().unwrap();
+        assert_eq!(library.list(false, 0, 2).unwrap().len(), 1);
+        let db = rusqlite::Connection::open(root.path().join("library.sqlite3"))?;
+        assert_eq!(
+            db.execute("UPDATE clips SET bytes=1073741824 WHERE id=?1", [newest])?,
+            1
+        );
+        library.enforce_budget(1, newest).unwrap();
+        assert_eq!(fs::read(&path)?, competing);
+        assert_eq!(fs::read(&sidecar)?, br#"{"timestamps_ms":[33]}"#);
+        assert!(library.detail(id).is_err());
+        let recover = || -> Result<_> {
+            let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
+            capture.stop()?;
+            Ok(capture)
+        };
+        assert!(recover()?.check_update_exports(true).is_err());
+        assert!(!retired.exists());
+        assert!(library.detail(newest).unwrap().path.is_file());
+        assert_eq!(fs::read(&path)?, competing);
+        assert_eq!(read_intent(&job.dir)?.timestamps_ms, [1000]);
+        assert_eq!(fs::read(&work)?, original);
+        fs::write(&path, original)?;
+        fs::write(&sidecar, marks)?;
+        recover()?.check_update_exports(true)?;
+        library.recover().unwrap();
+        assert_eq!(library.detail(id).unwrap().bookmarks_ms, [1000]);
+        library.enforce_budget(1, newest).unwrap();
+        assert!(!path.exists() && !sidecar.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn remux_uses_fresh_work_and_preserves_a_replaced_partial() -> Result<()> {
+        let competing = b"\0\0\0\x10ftypisom\0\0\0\0\0\0\0\x08free\0\0\0\0mdatanother writer";
+        for reserved in [false, true] {
+            let root = tempfile::tempdir()?;
+            let media = root.path();
+            let jobs = tempfile::tempdir()?;
+            let job = Job::create(jobs.path(), "Clip", id(), 0, Some(3.), None)?;
+            let path = media
+                .join(job.dir.file_name().unwrap())
+                .with_extension("mp4");
+            let partial = partial_path(&job.dir, media);
+            if reserved {
+                fs::File::create_new(&partial)?;
+            }
+            let attempt = |race: bool| -> Result<()> {
+                let mut intent = read_intent(&job.dir)?;
+                publication::finish(&job.dir, media, &path, &mut intent, false, |_, work| {
+                    assert_eq!(work.parent(), Some(media));
+                    assert!(work.is_file() && work.extension().is_none());
+                    fs::write(work, b"recording")?;
+                    if race {
+                        fs::write(&partial, competing)?;
+                    }
+                    Ok(Recording {
+                        seconds: 3.,
+                        frames: None,
+                        start: None,
+                    })
+                })
+            };
+            assert!(attempt(true).is_err());
+            assert_eq!(fs::read(&partial)?, competing);
+            assert!(!path.exists() && read_intent(&job.dir)?.output.is_none());
+            attempt(false)?;
+            cleanup_retired(&retire(&job.dir)?, |dir| fs::remove_dir_all(dir))?;
+            assert!(!job.dir.exists() && !partial.exists());
+            assert_eq!(fs::read(&path)?, b"recording");
+            assert_eq!(displaced_partial(media)?, competing);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn publication_conflicts_leave_the_recording_and_saved_marks_alone() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let media = root.path();
+        let jobs = tempfile::tempdir()?;
+        let mut job = Job::create(jobs.path(), "Session", id(), 0, Some(3.), None)?;
+        job.bookmark(1.)?;
+        let path = media
+            .join(job.dir.file_name().unwrap())
+            .with_extension("mp4");
+        let sidecar = path.with_extension("bookmarks.json");
+        let checkpoint = job.dir.join("intent.new");
+        fs::create_dir(&checkpoint)?;
+        for race in [false, true] {
+            let mut intent = read_intent(&job.dir)?;
+            let result =
+                publication::finish(&job.dir, media, &path, &mut intent, true, |_, temp| {
+                    // The second attempt remuxes a reference for the saved partial.
+                    assert_eq!(temp.parent(), Some(media));
+                    assert!(temp.is_file() && temp.extension().is_none());
+                    fs::write(temp, b"completed export")?;
+                    if race {
+                        fs::write(&path, b"competing file")?;
+                    }
+                    Ok(Recording {
+                        seconds: 3.,
+                        frames: None,
+                        start: None,
+                    })
+                });
+            assert!(result.is_err());
+            assert!(!sidecar.exists());
+            let saved = read_intent(&job.dir)?;
+            assert_eq!(saved.timestamps_ms, [1000]);
+            assert_eq!(saved.output.is_some(), race);
+            if race {
+                assert_eq!(fs::read(&path)?, b"competing file");
+            } else {
+                assert!(!path.exists());
+                fs::remove_dir(&checkpoint)?;
+                assert_eq!(
+                    fs::read(partial_path(&job.dir, media))?,
+                    b"completed export"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_retry_preserves_pins_and_marks_when_only_the_seek_index_is_damaged() -> Result<()> {
+        let tools = fixture_tools()?;
+        let root = tempfile::tempdir()?;
+        let media = root.path().join("media");
+        let jobs = root.path().join("spool/jobs");
+        fs::create_dir_all(&jobs)?;
+        fs::create_dir(&media)?;
+        let mut job = encoded_session(&jobs, &tools, "libx264", 0, 5.)?;
+        job.bookmark(4.5)?;
+        let (path, _) = export(&job.dir, &tools, &media)?;
+        persist(&job.dir, &job.intent)?;
+        let sidecar = path.with_extension("bookmarks.json");
+        fs::remove_file(&sidecar)?;
+
+        // Change only the container index, leaving all 150 samples intact.
+        let original = fs::read(&path)?;
+        let index = original
+            .windows(4)
+            .position(|b| b == b"stss")
+            .context("Missing fixture stss")?;
+        let entries = index + 12;
+        let mut missing = original.clone();
+        missing[index..index + 4].copy_from_slice(b"free");
+        let mut shifted = original.clone();
+        let mut zero_based = original.clone();
+        for (i, sample) in [1u32, 31, 61, 91, 121].into_iter().enumerate() {
+            let pos = entries + 4 * i;
+            assert_eq!(original[pos..pos + 4], sample.to_be_bytes());
+            zero_based[pos..pos + 4].copy_from_slice(&(sample - 1).to_be_bytes());
+        }
+        shifted[entries + 16..entries + 20].copy_from_slice(&122u32.to_be_bytes());
+        let recover = || -> Result<_> {
+            let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
+            capture.stop()?;
+            Ok(capture)
+        };
+        for damaged in [missing, shifted, zero_based] {
+            fs::write(&path, &damaged)?;
+            assert!(recover()?.check_update_exports(true).is_err());
+            assert_eq!(fs::read(&path)?, damaged);
+            assert!(!sidecar.exists());
+            assert!(job.dir.join("p000000004.ts").is_file());
+            assert_eq!(read_intent(&job.dir)?.timestamps_ms, [1000, 4500]);
+        }
+        fs::write(&path, &original)?;
+        recover()?.check_update_exports(true)?;
+        assert!(!job.dir.exists());
+        assert_eq!(fs::read(sidecar)?, br#"{"timestamps_ms":[1000,4500]}"#);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_retry_checks_packets_and_restores_missing_marks() -> Result<()> {
+        let tools = fixture_tools()?;
+        let root = tempfile::tempdir()?;
+        let media = root.path();
+        let job = encoded_session(media, &tools, "libx264", 0, 2.75)?;
+        let (path, _) = export(&job.dir, &tools, media)?;
+        let sidecar = path.with_extension("bookmarks.json");
+        let marks = fs::read(&sidecar)?;
+        fs::remove_file(&sidecar)?;
+        // A pre-checkpoint recorder could have used a different MP4 muxer.
+        persist(&job.dir, &job.intent)?;
+        fs::rename(&path, job.dir.join("original.mp4"))?;
+        fixture(
+            &tools,
+            &job,
+            "-i original.mp4 -map 0 -c copy -metadata title=old old.mp4",
+        )?;
+        let original = fs::read(job.dir.join("old.mp4"))?;
+        assert_ne!(original, fs::read(job.dir.join("original.mp4"))?);
+        fs::write(&path, &original)?;
+        assert!(export_with_capacity(&job.dir, &tools, media, 0).is_err());
+        assert!(!sidecar.exists());
+        export(&job.dir, &tools, media)?;
+        assert_eq!(fs::read(&path)?, original);
+        assert_eq!(fs::read(&sidecar)?, marks);
+        fs::remove_file(&sidecar)?;
+        fixture(&tools, &job, "-i original.mp4 -an -c copy silent.mp4")?;
+        let mut damaged = original;
+        damaged[4096..4608].fill(0);
+        for conflict in [damaged, fs::read(job.dir.join("silent.mp4"))?] {
+            fs::write(&path, &conflict)?;
+            assert!(export(&job.dir, &tools, media).is_err());
+            assert_eq!(fs::read(&path)?, conflict);
+            assert!(!sidecar.exists());
+            assert_eq!(read_intent(&job.dir)?.timestamps_ms, [1000]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn existing_recording_retry_detects_changed_video_payload_with_intact_index() -> Result<()> {
+        let tools = fixture_tools()?;
+        let root = tempfile::tempdir()?;
+        let media = root.path();
+        let job = Job::create(media, "Session", id(), 7, Some(9.75), None)?;
+        fixture(
+            &tools,
+            &job,
+            "-f lavfi -i testsrc2=s=64x48:r=12:d=3 -threads 1 -c:v libx264 -bf 0 -g 12 \
+             -f hls -hls_time 1 -start_number 7 -hls_segment_filename p%09d.ts fixture.m3u8",
+        )?;
+        let (path, _) = export(&job.dir, &tools, media)?;
+        let mut damaged = fs::read(&path)?;
+        let offset = 4096.min(damaged.len() - 512);
+        damaged[offset..offset + 512].fill(0);
+        fs::write(&path, &damaged)?;
+        assert!(export(&job.dir, &tools, media).is_err());
+        assert_eq!(fs::read(path)?, damaged);
+        Ok(())
+    }
+
+    #[test]
+    fn existing_recording_retry_accepts_fractional_cuts_with_audio() -> Result<()> {
+        let tools = fixture_tools()?;
+        for codec in ["libx264", "libx265", "libaom-av1"] {
+            let root = tempfile::tempdir()?;
+            let media = root.path();
+            let job = encoded_session(media, &tools, codec, 0, 2.010)?;
+            let (path, kind) = export(&job.dir, &tools, media)?;
+            let original = fs::read(&path)?;
+            // Cleanup can be interrupted after removing some of the pins.
+            let run = media.join(&job.intent.run);
+            let segments = Segments::on_disk(&job.dir)?;
+            let last = segments.part(2);
+            if codec == "libx265" {
+                // A live run can still contain the tail when cleanup stops.
+                fs::create_dir(&run)?;
+                fs::copy(job.dir.join(INIT), run.join(INIT))?;
+                fs::rename(job.dir.join(&last), run.join(&last))?;
+            }
+            fs::remove_file(job.dir.join(segments.part(0)))?;
+            let mut retry = Job::load(job.dir)?;
+            retry.recover(&run)?;
+            assert!(retry.ready());
+            assert!(retry.dir.join(&last).is_file());
+            assert_eq!(
+                export_with_capacity(&retry.dir, &media.join("missing-tools"), media, 0)?,
+                (path.clone(), kind)
+            );
+            assert_eq!(fs::read(&path)?, original);
+            fs::remove_file(&path)?;
+            assert!(export(&retry.dir, &tools, media).is_err());
+            assert!(!path.exists());
+            assert_eq!(read_intent(&retry.dir)?.end, Some(2.010));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn existing_recording_retry_checks_the_video_and_preserves_conflicts() -> Result<()> {
+        let tools = fixture_tools()?;
+        let root = tempfile::tempdir()?;
+        let media = root.path();
+        let job = encoded_session(media, &tools, "libx264", 7, 2.75)?;
+        let (path, kind) = export(&job.dir, &tools, media)?;
+        let intact = fs::read(&path)?;
+        let bookmarks = path.with_extension("bookmarks.json");
+        let marks = fs::read(&bookmarks)?;
+        fs::remove_file(&bookmarks)?;
+        export(&job.dir, &tools, media)?;
+        assert_eq!(fs::read(&bookmarks)?, marks);
+        // An older recorder could leave a matching sidecar before publishing the MP4.
+        fs::remove_file(&path)?;
+        export(&job.dir, &tools, media)?;
+        assert_eq!(fs::read(&path)?, intact);
+        let edited = br#"{"timestamps_ms":[31]}"#;
+        fs::write(&bookmarks, edited)?;
+        let retry = || export(&job.dir, &tools, media);
+        assert_eq!(
+            export_with_capacity(&job.dir, &media.join("missing-tools"), media, 0)?.0,
+            path
+        );
+        assert_eq!(fs::read(&path)?, intact);
+        assert_eq!(retry()?, (path.clone(), kind));
+        assert_eq!(fs::read(&path)?, intact);
+        assert_eq!(fs::read(&bookmarks)?, edited);
+
+        fs::write(job.dir.join("original.mp4"), &intact)?;
+        fixture(&tools, &job, "-i original.mp4 -an -c copy silent.mp4")?;
+        fixture(&tools, &job, "-i original.mp4 -t 1 -c copy short.mp4")?;
+        fixture(
+            &tools,
+            &job,
+            "-i original.mp4 -c:v mpeg4 -threads 1 wrong.mp4",
+        )?;
+        fixture(
+            &tools,
+            &job,
+            "-f lavfi -i color=blue:s=128x72:r=30:d=2.2 -c:v libx264 -threads 1 other.mp4",
+        )?;
+        for (case, conflict) in [
+            ("different recording", fs::read(job.dir.join("other.mp4"))?),
+            ("missing audio", fs::read(job.dir.join("silent.mp4"))?),
+            ("malformed", b"invalid MP4".to_vec()),
+            ("short", fs::read(job.dir.join("short.mp4"))?),
+            ("wrong codec", fs::read(job.dir.join("wrong.mp4"))?),
+            ("last byte", intact[..intact.len() - 1].to_vec()),
+            ("truncated", intact[..intact.len() / 2].to_vec()),
+        ] {
+            fs::write(&path, &conflict)?;
+            assert!(retry().is_err(), "accepted {case}");
+            assert_eq!(fs::read(&path)?, conflict);
+            assert_eq!(fs::read(&bookmarks)?, edited);
+            assert!(job.dir.join("p000000009.ts").is_file());
+        }
+        fs::remove_file(&path)?;
+        assert!(retry().is_err());
+        assert_eq!(fs::read(&bookmarks)?, edited);
+        assert!(!path.exists());
+        Ok(())
+    }
+
     #[test]
     fn generated_ids_are_private_path_components() {
         assert!(valid_id(&id()));
@@ -515,6 +1612,8 @@ mod tests {
             start: 0,
             end: Some(2.),
             timestamps_ms: vec![0; 4097],
+            output: None,
+            bookmarks_published: false,
         };
         fs::write(path, serde_json::to_vec(&intent)?)?;
         assert!(read_intent(&dir).is_err());
@@ -530,7 +1629,7 @@ mod tests {
         fs::write(run.join(INIT), b"decoder configuration")?;
         fs::write(run.join(Segments::Fragmented.part(8)), b"fragment")?;
         fs::write(run.join("p000000009.m4s.tmp"), b"in progress")?;
-        assert_eq!(segment_end(&run)?, 9);
+        assert_eq!(segment_end(&run, Segments::on_disk(&run)?)?, 9);
         let mut job = Job::create(parent.path(), "Clip", id(), 8, Some(8.5), None)?;
         job.pin(&run, 9)?;
         fs::remove_dir_all(&run)?;
@@ -546,6 +1645,69 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn encoder_holds_the_run_lease_until_it_drains() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let run = root.path();
+        let mut child = media_command(&fixture_tools()?.join("ffmpeg"))
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pixel_format",
+                "gray",
+                "-video_size",
+                "2x2",
+                "-i",
+                "pipe:0",
+                "-f",
+                "null",
+                "-",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(writer_lease(run)?)
+            .spawn()?;
+        let lease = fs::File::open(run.join("writer.lock"))?;
+        assert!(matches!(
+            lease.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        child.stdin.take().unwrap().write_all(&[0; 4])?;
+        wait_for_writer(run)?;
+        assert!(child.wait()?.success());
+        Ok(())
+    }
+
+    #[test]
+    fn late_run_segment_respects_the_original_stop_request() -> Result<()> {
+        for (requested, expected) in [(None, 5.), (Some(4.5), 4.5), (Some(3.75), 3.75)] {
+            let parent = tempfile::tempdir()?;
+            let run = parent.path().join("input");
+            fs::create_dir(&run)?;
+            let mut job = Job::create(parent.path(), "Session", id(), 0, requested, None)?;
+            let segments = Segments::Transport;
+            for n in 0..4 {
+                fs::write(job.dir.join(segments.part(n)), b"pinned")?;
+            }
+            let closed = segment_end(&job.dir, segments)?.max(segment_end(&run, segments)?);
+            if expected > 4. {
+                // A failed second pass must not make the provisional cutoff durable.
+                fs::write(run.join(segments.part(4)), b"")?;
+                assert!(job.finish_recovery(&run, closed, segments, true).is_err());
+                job = Job::load(job.dir)?;
+                assert_eq!(job.intent.end, requested);
+            }
+            fs::write(run.join(segments.part(4)), b"late")?;
+            job.finish_recovery(&run, closed, segments, true)?;
+            assert!(job.ready());
+            assert_eq!(read_intent(&job.dir)?.end, Some(expected));
+            assert_eq!(job.dir.join(segments.part(4)).exists(), expected > 4.);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn recovery_restores_a_pin_lost_after_the_initial_scan() -> Result<()> {
         let parent = tempfile::tempdir()?;
         let run = parent.path().join("input");
@@ -554,9 +1716,10 @@ mod tests {
         let part = "p000000007.ts";
         fs::write(run.join(part), b"surviving source")?;
         fs::write(job.dir.join(part), b"initial pin")?;
-        let closed = segment_end(&job.dir)?.max(segment_end(&run)?);
+        let segments = Segments::Transport;
+        let closed = segment_end(&job.dir, segments)?.max(segment_end(&run, segments)?);
         fs::remove_file(job.dir.join(part))?;
-        job.finish_recovery(&run, closed)?;
+        job.finish_recovery(&run, closed, segments, true)?;
         fs::remove_dir_all(run)?;
         assert!(job.ready());
         assert_eq!(fs::read(job.dir.join(part))?, b"surviving source");
@@ -618,7 +1781,7 @@ mod tests {
         job.pin(&run, 5)?;
         fs::remove_dir_all(run)?;
         let err = export_with_capacity(&job.dir, &parent, &parent, 1).unwrap_err();
-        assert!(err.to_string().contains("Insufficient free space"));
+        assert!(format!("{err:#}").contains("Insufficient free space"));
         assert_eq!(
             fs::read(job.dir.join(Segments::Transport.part(4)))?,
             b"encoded segment"

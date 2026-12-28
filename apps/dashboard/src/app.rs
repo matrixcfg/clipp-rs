@@ -7,6 +7,8 @@ mod presets;
 mod previews;
 mod recorder;
 mod resize;
+#[cfg(test)]
+mod settings_tests;
 mod updates;
 
 use crate::{
@@ -41,6 +43,7 @@ struct App {
     checked_on_launch: bool,
     last_event: String,
     browse: Browse,
+    browse_token: u64,
     page: Page,
     thumbnails: crate::features::library::Thumbnails,
     details: crate::features::library::Loader,
@@ -48,9 +51,12 @@ struct App {
     pending_favorites: std::collections::HashMap<String, (usize, bool)>,
     sources: Sources,
     sources_checked: Option<std::time::Instant>,
+    preset_microphone: recorder::PresetDevice,
+    preset_system_audio: recorder::PresetDevice,
     presets: Vec<clipp_protocol::GamePreset>,
     preset_editor: Option<presets::Editor>,
-    pending_presets: usize,
+    pending_presets: std::collections::HashMap<String, presets::Pending>,
+    preset_name_drafts: std::collections::HashMap<String, SharedString>,
     history: History,
     pending_clip: Option<String>,
     next_detail: u64,
@@ -59,6 +65,7 @@ struct App {
     editor: Option<editor::Session>,
     render: editor::Output,
     player: Option<Player>,
+    editor_retry: editor::Retry,
     last_audible_volume: u8,
     player_timer: Timer,
     preview: Option<crate::platform::preview::Preview>,
@@ -179,7 +186,7 @@ fn run_window(
             ready.set(true);
             match frame::InstanceWindow::attach(&ui, marker) {
                 Ok(window) => instance = Some(window),
-                Err(error) => ui.set_message(error.to_string().into()),
+                Err(error) => message(&ui, error.to_string()),
             }
         }
         #[cfg(target_os = "linux")]
@@ -254,6 +261,7 @@ fn bind_dashboard(
         checked_on_launch: false,
         last_event: String::new(),
         browse: Browse::default(),
+        browse_token: 0,
         page: Page::default(),
         thumbnails: Default::default(),
         details: Default::default(),
@@ -261,9 +269,12 @@ fn bind_dashboard(
         pending_favorites: Default::default(),
         sources: Sources::default(),
         sources_checked: None,
+        preset_microphone: Default::default(),
+        preset_system_audio: Default::default(),
         presets: Vec::new(),
         preset_editor: None,
-        pending_presets: 0,
+        pending_presets: Default::default(),
+        preset_name_drafts: Default::default(),
         history: History::new(),
         pending_clip,
         next_detail: 0,
@@ -272,6 +283,7 @@ fn bind_dashboard(
         editor: None,
         render: Default::default(),
         player: None,
+        editor_retry: Default::default(),
         last_audible_volume: 100,
         audible_preview: None,
         media: None,
@@ -293,7 +305,7 @@ impl App {
     fn connect(&self, ui: &Dashboard) {
         if self.send(ui, Job::Connect) {
             ui.set_connecting(true);
-            ui.set_message(Default::default());
+            message(ui, "");
         }
     }
 
@@ -311,7 +323,10 @@ impl App {
     }
 }
 
-fn message(ui: &Dashboard, text: impl Into<SharedString>) {
+pub(crate) fn message(ui: &Dashboard, text: impl Into<SharedString>) {
+    // Count posts synchronously. A reconnect can clear and restore the same
+    // text before Slint delivers a property change notification.
+    ui.set_message_revision(ui.get_message_revision().wrapping_add(1));
     ui.set_message(text.into());
 }
 

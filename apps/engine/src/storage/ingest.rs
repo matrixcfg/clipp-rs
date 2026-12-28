@@ -23,21 +23,30 @@ impl Library {
         let mut digest = Sha256::new();
         checked(io::copy(&mut locked_source, &mut digest))?;
         let digest: [u8; 32] = digest.finalize().into();
-        let duplicate: Option<(bool, i64)> = checked(
+        let duplicate: Option<(bool, i64, String)> = checked(
             self.db
                 .query_row(
-                    "SELECT ready, trashed FROM clips WHERE source_sha256=?1",
+                    "SELECT ready, trashed, id FROM clips WHERE source_sha256=?1",
                     [&digest[..]],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional(),
         )?;
         match duplicate {
-            Some((true, 0)) => return Ok(false),
-            Some((_, 1)) => {
+            Some((true, 0, _)) => return Ok(false),
+            Some((_, 1, _)) => {
                 return Err("This video is already in Trash. Restore it to re-add it.".into());
             }
-            Some((_, 2)) => return Err("This video is pending permanent deletion.".into()),
+            Some((_, 2, _)) => return Err("This video is pending permanent deletion.".into()),
+            Some((false, 0, id)) => {
+                if self
+                    .recover_pending(&self.managed_dir("media")?, &id, &Default::default())
+                    .map_err(|e| format!("This import is still pending library recovery. {e}"))?
+                {
+                    return Ok(true);
+                }
+                return Err("The pending import's files are missing.".into());
+            }
             Some(_) => return Err("This import is pending library recovery.".into()),
             None => (),
         }
@@ -50,7 +59,7 @@ impl Library {
             .file_stem()
             .unwrap_or(OsStr::new("Imported video"))
             .to_string_lossy();
-        let result = (|| {
+        let result: Result<Clip, String> = (|| {
             let mp4 = source
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
@@ -84,32 +93,17 @@ impl Library {
                 trashed: false,
                 bookmarks_ms: Vec::new(),
             };
-            self.publish_video(&clip, &filename, &staging, Some(&digest))?;
-            Ok(true)
+            Ok(clip)
         })();
-        drop(locked_source);
         if result.is_err() {
-            let _ = fs::remove_file(staging);
+            let _ = fs::remove_file(&staging);
         }
-        result
-    }
-
-    pub(super) fn publish_video(
-        &self,
-        clip: &Clip,
-        filename: &str,
-        staging: &Path,
-        digest: Option<&[u8]>,
-    ) -> Result<(), String> {
-        self.insert(clip, filename, false, digest)?;
-        if let Err(error) = publish_new(staging, &clip.path) {
-            checked(
-                self.db
-                    .execute("DELETE FROM clips WHERE id=?1 AND ready=0", [&clip.id]),
-            )?;
-            return Err(error.to_string());
-        }
-        self.finish_publish(&clip.id, &clip.path)
+        // Once inserted, recovery owns the staging file even on failure.
+        let clip = result?;
+        let verified = self.journal(&clip, &filename, &staging, Some(&digest))?;
+        drop(locked_source);
+        self.publish(&clip, &staging, &verified)?;
+        Ok(true)
     }
 
     pub fn ingest_recording(&self, path: &Path, kind: &str) -> Result<(), String> {
@@ -125,6 +119,8 @@ impl Library {
         if kind != genre {
             return Err("Recording filename and kind disagree".into());
         }
+        // A startup scan can find a competing MP4 before capture verifies it.
+        self.ensure_recording_released(id)?;
         let path = self.root.join("media").join(filename);
         if self.has_clip(id)? {
             self.try_thumbnail(id, &path);
@@ -161,7 +157,7 @@ impl Library {
             bookmarks_ms: Vec::new(),
         };
         self.try_thumbnail(&clip.id, &clip.path);
-        self.insert(&clip, filename, true, None)?;
+        self.insert(&clip, filename, None, None)?;
         Ok(())
     }
 

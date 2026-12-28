@@ -862,6 +862,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "rustix 1.1.6",
+ "same-file",
  "semver",
  "serde",
  "serde_json",

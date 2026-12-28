@@ -96,7 +96,9 @@ impl Encoder {
             .current_dir(dir)
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
-            .stdout(Stdio::null())
+            // Progress goes to stderr. Keep the run lease on FFmpeg's unused
+            // stdout so it survives an engine crash until the last HLS rename.
+            .stdout(crate::capture::spool::writer_lease(dir)?)
             .spawn()
             .context("Start FFmpeg encoder")?;
         drop(cmd);

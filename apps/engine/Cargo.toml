@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 rusqlite = { version = "0.41.1", features = ["bundled","functions"] }
 sha2 = "0.10"
+same-file = "1"
 png = "0.18"
 base64 = "0.22"
 minisign-verify = "0.3"

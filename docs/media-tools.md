@@ -104,9 +104,40 @@ During warm-up only available footage can be saved.
 **Save.** Record the intent on disk. Hard-link completed segments before
 pruning, falling back to copy and rename. One worker remuxes continuous
 timestamps to MP4 with stream copy, checks the codec and verifies duration
-with ffprobe. Publish `Session-<id>.bookmarks.json` before the MP4.
+with ffprobe. It saves the finished file's size and SHA-256 digest in the
+intent before publishing the MP4, then publishes and confirms the session
+bookmarks. Neither step replaces an existing file.
 
-**Restart.** Windows job objects stop child encoders on exit. Recover requested
-exports and sessions through the last complete segment. The unfinished GOP
-can be lost. Unsaved replay history expires. Failed exports keep their intent
-and segments for retry on the next launch.
+**Restart.** Windows job objects stop child encoders on exit. On Linux,
+recovery waits up to four seconds for a previous encoder to drain. It
+rechecks the last complete segment before committing the recovered range,
+respecting any requested stop time. The unfinished GOP can be lost. Unsaved
+replay history expires. Failed exports keep their intent and segments for
+retry. If a pinned segment differs from the original, recovery keeps both.
+
+FFmpeg writes exports and verification copies to temporary files in
+`media`, where the engine checks free space. Only a completed, probed
+export gets the stable `.partial` name. A crash can leave a temporary
+file behind. Startup neither indexes nor deletes these files.
+
+Recovery retries interrupted writes from the pins and verifies a completed
+partial against the saved digest. Older versions could leave an empty
+reservation or an unfinalized MP4 at that name. After a successful remux,
+recovery can set aside a partial with an open-ended media header and no
+saved digest. The header cannot identify the writer, so recovery keeps
+nonempty backups in a private directory beside the recording.
+
+If the recorder stopped before saving the digest, or the job predates
+checkpoints, recovery remuxes a separate reference MP4. It compares
+streams, packets and video seek points, keeping the existing file and
+segments if it cannot verify a match. This needs space for another copy.
+
+Verified recordings can recover missing bookmarks without remuxing.
+Recovery keeps the journal if an existing bookmark file conflicts with
+an unconfirmed save or if the library cannot read all the saved marks.
+It preserves valid edits made after publication. The library waits for
+the capture job to finish before indexing a newly discovered recording.
+Once publication is verified, the worker moves the whole job out of the
+active queue before removing its pins. If cleanup stops partway through,
+the library can still index the recording and startup can finish cleanup
+using a separate receipt.

@@ -319,6 +319,7 @@ impl App {
         if !self.load_browse(ui, browse.clone()) {
             return;
         }
+        self.close_editor(ui);
         crate::platform::frame::leave_player_fullscreen(ui);
         self.show_browse(ui);
         let position = fullscreen.as_ref().map(|start| start.position);
