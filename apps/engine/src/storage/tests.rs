@@ -157,19 +157,75 @@ fn unmarked_sessions_require_known_empty_bookmarks() {
         }
     }
 
-    let page = browse("unmarked_sessions", &[], 0, 10);
-    assert_eq!(page.total, 3);
+    assert_unmarked_sessions(&catalog, &["Session-1", "Session-2", "Session-3"]);
+    let page = browse("unmarked_sessions", &["Arena".into()], 1, 1);
+    assert_eq!(page.total, 2);
+    assert_eq!(page.clips.len(), 1);
+    assert_eq!(page.clips[0].id, "Session-2");
+}
+
+#[test]
+fn unmarked_sessions_exclude_an_unavailable_media_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = bookmark_catalog(dir.path());
+    let media = dir.path().join("media");
+    let offline = dir.path().join("offline");
+    let sidecar = media.join("Session-a.bookmarks.json");
+    fs::write(&sidecar, r#"{"timestamps_ms":[5]}"#).unwrap();
+    assert_eq!(catalog.detail("Session-a").unwrap().bookmarks_ms, [5]);
+
+    fs::rename(&media, &offline).unwrap();
+    assert!(catalog.detail("Session-a").unwrap().bookmarks_ms.is_empty());
+    assert_unmarked_sessions(&catalog, &[]);
+
+    fs::rename(&offline, &media).unwrap();
+    assert_eq!(catalog.detail("Session-a").unwrap().bookmarks_ms, [5]);
+    assert_unmarked_sessions(&catalog, &[]);
+    fs::remove_file(sidecar).unwrap();
+    assert_unmarked_sessions(&catalog, &["Session-a"]);
+}
+
+#[test]
+fn unmarked_sessions_require_a_bookmark_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = bookmark_catalog(dir.path());
+    let sidecar = dir.path().join("media/Session-a.bookmarks.json");
+    fs::write(&sidecar, "[[5]]").unwrap();
+    assert_eq!(catalog.detail("Session-a").unwrap().bookmarks_ms, [5]);
+    assert_unmarked_sessions(&catalog, &[]);
+    fs::write(&sidecar, r#"  {"timestamps_ms":[]}"#).unwrap();
+    assert_unmarked_sessions(&catalog, &["Session-a"]);
+
+    fs::write(&sidecar, "[[]]").unwrap();
+    assert!(catalog.detail("Session-a").unwrap().bookmarks_ms.is_empty());
+    assert_unmarked_sessions(&catalog, &[]);
+}
+
+fn bookmark_catalog(root: &Path) -> Library {
+    let lib = Library::open(root.into(), PathBuf::new(), PathBuf::new()).unwrap();
+    lib.db
+        .execute(
+            "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready)
+             VALUES('Session-a','Test','Session-a.mp4','session',10,1,1,1)",
+            [],
+        )
+        .unwrap();
+    Library::open_catalog(root.into()).unwrap()
+}
+
+#[track_caller]
+fn assert_unmarked_sessions(catalog: &Library, expected: &[&str]) {
+    let page = catalog
+        .browse(false, 0, 10, "", ("unmarked_sessions", &[]), (true, false))
+        .unwrap();
+    assert_eq!(page.total, expected.len() as u64);
     assert_eq!(
         page.clips
             .iter()
             .map(|clip| clip.id.as_str())
             .collect::<Vec<_>>(),
-        ["Session-1", "Session-2", "Session-3"]
+        expected
     );
-    let page = browse("unmarked_sessions", &["Arena".into()], 1, 1);
-    assert_eq!(page.total, 2);
-    assert_eq!(page.clips.len(), 1);
-    assert_eq!(page.clips[0].id, "Session-2");
 }
 
 #[test]

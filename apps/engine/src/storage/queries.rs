@@ -231,15 +231,23 @@ fn read_bookmarks(video: &Path, duration_ms: u64) -> io::Result<Vec<u64>> {
     const LIMIT: usize = MAX_RETURNED_BOOKMARKS * 21 + 1024;
     let path = video.with_extension("bookmarks.json");
     let file = File::open(&path);
-    // Only a missing entry means no bookmarks. Opening a dangling link also returns NotFound.
+    // A dangling link or an unavailable media directory can also return NotFound.
     let missing = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
-    if file.as_ref().is_err_and(missing) && path.symlink_metadata().as_ref().is_err_and(missing) {
+    if file.as_ref().is_err_and(missing)
+        && path.symlink_metadata().as_ref().is_err_and(missing)
+        && path.parent().is_some_and(Path::is_dir)
+    {
         return Ok(Vec::new());
     }
     let bytes = read_limited(file?, LIMIT)?;
     let Bookmarks { mut timestamps_ms } = serde_json::from_slice(&bytes)?;
     timestamps_ms.retain(|&time| time <= duration_ms);
     timestamps_ms.truncate(MAX_RETURNED_BOOKMARKS);
+    // Serde accepts positional arrays too. Preserve usable marks for playback,
+    // but only an object with timestamps_ms can establish an empty list.
+    if timestamps_ms.is_empty() && !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     Ok(timestamps_ms)
 }
 
