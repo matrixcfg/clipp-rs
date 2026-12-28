@@ -89,9 +89,10 @@ grants, display restore tokens, window replay and source loss using a test
 pattern. Check the real permission dialog separately on your desktop.
 
 For a reproducible headless setup, use PipeWire 1.6.2 and WirePlumber 0.5.13
-(Ubuntu 26.04). On Debian 13 with PipeWire 1.4.2, the synthetic video source
-can exit when the recorder disconnects, breaking the next grant. Ubuntu 24.04's
-WirePlumber lacks the required policy profile.
+(Ubuntu 26.04). The test starts a new video source for each grant. On Debian
+13 with PipeWire 1.4.2, the previous source can report that its buffers were
+removed when the recorder disconnects. Ubuntu 24.04's WirePlumber lacks the
+required policy profile.
 
 ```sh
 cargo build --locked -p clipp-engine

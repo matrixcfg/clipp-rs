@@ -38,8 +38,8 @@ def wait_for(check, reason, timeout=12):
 
 
 @contextmanager
-def process(*args):
-    child = sp.Popen(args)
+def process(*args, env=None):
+    child = sp.Popen(args, env=env)
     try:
         yield child
     finally:
@@ -128,11 +128,11 @@ def check_cursor_modes(portal):
     print("Cursor requests respect the modes advertised by the desktop")
 
 
-def video_node():
-    for obj in json.loads(sp.check_output(["pw-dump"], timeout=4)):
+def video_node(name, env):
+    for obj in json.loads(sp.check_output(["pw-dump"], timeout=4, env=env)):
         if obj["type"] == "PipeWire:Interface:Node":
             props = obj["info"]["props"]
-            if props.get("node.name") == "fixture-video":
+            if props.get("node.name") == name:
                 return obj["id"], props["object.serial"]
 
 
@@ -174,12 +174,12 @@ def check_rejections(portal):
         assert portal.opened == 0
     portal.revoke = False
     # A stale serial must not select the only available video source.
-    serial = portal.serial
-    portal.serial += 10000
+    portal.stale_serial = True
     start(reject=True)
     stopped(portal)
     assert portal.opened == 1
-    portal.serial = serial
+    assert portal.video.poll() is None, "Stale grant had no live source to reject"
+    portal.stale_serial = False
     print("Cancelled, mismatched, unconfirmed, revoked and stale sources rejected")
 
 
@@ -213,7 +213,7 @@ def check_cancelled_startup(portal):
     print("Normal quit preserves replay, cancelling at startup keeps it off on the next launch")
 
 
-def check_selection(portal, video):
+def check_selection(portal):
     portal.kind = DISPLAY
     previous = None
     for _ in range(2):
@@ -251,7 +251,8 @@ def check_selection(portal, video):
     stream = json.loads(probe)["streams"][0]
     assert (stream["width"], stream["height"]) == (640, 360) and float(stream["duration"]) > 0.9
     check_live_replay_length(portal)
-    video.terminate()
+    assert portal.video.poll() is None, "Window source exited before disconnect"
+    portal.video.terminate()
     stopped(portal)
     print("Display restore, window selection, replay and PipeWire disconnect passed")
 
@@ -289,16 +290,31 @@ with ExitStack() as stack:
     wait_for(lambda: (runtime / "pipewire-0").is_socket(), "Private PipeWire server did not start")
     # The policy profile links virtual nodes without enumerating hardware.
     policy = stack.enter_context(process("wireplumber", "--profile=policy"))
-    video = stack.enter_context(process(
-        "gst-launch-1.0", "-q", "videotestsrc", "is-live=true", "pattern=ball", "!",
-        "video/x-raw,format=BGRx,width=640,height=360,framerate=30/1", "!",
-        "pipewiresink", "mode=provide", "stream-properties=props,node.name=fixture-video,media.class=Video/Source",
-    ))
-    portal = ScreenCast(runtime, *wait_for(video_node, "Missing synthetic PipeWire video source"))
-    assert policy.poll() is None, "WirePlumber needs the policy profile"
+    source = stack.enter_context(ExitStack())
+    # These tools only need the private PipeWire socket. A synchronous D-Bus
+    # query back to the portal during Start would wait on the caller itself.
+    video_env = os.environ.copy()
+    video_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+
+    def video_source(request):
+        # Older pipewiresink exits when the last consumer disconnects. Give each
+        # grant its own node, even if the previous one is still disappearing.
+        source.close()
+        name = f"fixture-video-{request}"
+        video = source.enter_context(process(
+            "gst-launch-1.0", "-q", "videotestsrc", "is-live=true", "pattern=ball", "!",
+            "video/x-raw,format=BGRx,width=640,height=360,framerate=30/1", "!",
+            "pipewiresink", "mode=provide", f"stream-properties=props,node.name={name},media.class=Video/Source",
+            env=video_env,
+        ))
+        node, serial = wait_for(lambda: video_node(name, video_env), "Missing synthetic PipeWire video source")
+        assert policy.poll() is None, "WirePlumber needs the policy profile"
+        return video, node, serial
+
+    portal = ScreenCast(runtime, video_source)
     with recorder():
         check_rejections(portal)
         check_cancelled_restart(portal)
     check_cancelled_startup(portal)
     with recorder():
-        check_selection(portal, video)
+        check_selection(portal)
