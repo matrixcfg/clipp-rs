@@ -1,10 +1,12 @@
 use super::{
     Library, checked,
-    files::{delete_managed, unique_suffix, valid_media_name},
+    files::{VerifiedMedia, delete_managed, unique_suffix, valid_media_name},
     ingest::epoch_millis,
 };
 use clipp_protocol::Clip;
 use std::{
+    cell::OnceCell,
+    collections::HashMap,
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -49,28 +51,48 @@ fn no_staged_screenshots(media: &Path) -> bool {
     true
 }
 
+// Share one lazy directory scan within a recovery, eviction or Trash batch.
+// Each actual entry is checked against the verified file before removal.
+pub(super) type Stages = OnceCell<Result<HashMap<String, Vec<PathBuf>>, String>>;
+
+fn scan_stages(media: &Path) -> Result<HashMap<String, Vec<PathBuf>>, String> {
+    let mut stages = HashMap::<String, Vec<PathBuf>>::new();
+    #[cfg(windows)]
+    if no_staged_screenshots(media) {
+        return Ok(stages);
+    }
+    for entry in checked(fs::read_dir(media))? {
+        let entry = checked(entry)?;
+        if let Some((stem, ext)) = entry.file_name().to_str().and_then(|s| s.rsplit_once('.'))
+            && (ext.eq_ignore_ascii_case("part") || ext.eq_ignore_ascii_case("part2"))
+        {
+            stages
+                .entry(stem.to_ascii_lowercase())
+                .or_default()
+                .push(entry.path());
+        }
+    }
+    Ok(stages)
+}
+
 impl Library {
-    // Startup recognizes either case of the hex token. Reconcile the actual
-    // directory entries before marking a screenshot ready or forgetting it.
-    pub(super) fn screenshot_stages(&self, media: &Path, id: &str) -> Result<Vec<PathBuf>, String> {
-        #[cfg(windows)]
-        if no_staged_screenshots(media) {
+    pub(super) fn screenshot_stages(
+        &self,
+        media: &Path,
+        id: &str,
+        cache: &Stages,
+    ) -> Result<Vec<PathBuf>, String> {
+        let stages = cache
+            .get_or_init(|| scan_stages(media))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let Some(paths) = stages.get(&id.to_ascii_lowercase()) else {
             return Ok(Vec::new());
-        }
-        let mut stages = Vec::new();
-        for entry in checked(fs::read_dir(media))? {
-            let entry = checked(entry)?;
-            if let Some((stem, ext)) = entry.file_name().to_str().and_then(|s| s.rsplit_once('.'))
-                && stem.eq_ignore_ascii_case(id)
-                && (ext.eq_ignore_ascii_case("part") || ext.eq_ignore_ascii_case("part2"))
-            {
-                stages.push(entry.path());
-            }
-        }
-        if !stages.is_empty() && self.stage_owners(id)? != 1 {
+        };
+        if self.stage_owners(id)? != 1 {
             return Err("Ambiguous screenshot stage ownership".into());
         }
-        Ok(stages)
+        Ok(paths.clone())
     }
 
     pub(crate) fn save_screenshot(
@@ -78,11 +100,15 @@ impl Library {
         staging: &Path,
         game: Option<String>,
     ) -> Result<(), String> {
-        let clip = self.journal_screenshot(staging, game)?;
-        self.publish(&clip, staging)
+        let (clip, output) = self.journal_screenshot(staging, game)?;
+        self.publish(&clip, staging, &output)
     }
 
-    fn journal_screenshot(&self, staging: &Path, game: Option<String>) -> Result<Clip, String> {
+    fn journal_screenshot(
+        &self,
+        staging: &Path,
+        game: Option<String>,
+    ) -> Result<(Clip, VerifiedMedia), String> {
         let id = staging
             .file_stem()
             .and_then(|id| id.to_str())
@@ -120,8 +146,8 @@ impl Library {
             game,
             game_icon: None,
         };
-        self.insert(&clip, &filename, Some(staging), None)?;
-        Ok(clip)
+        let output = self.journal(&clip, &filename, staging, None)?;
+        Ok((clip, output))
     }
 
     pub(super) fn recover_screenshot_staging(&self) -> Result<(), String> {
@@ -344,13 +370,102 @@ mod tests {
     }
 
     fn test_png() -> Vec<u8> {
+        png_with_pixel(42)
+    }
+
+    fn png_with_pixel(pixel: u8) -> Vec<u8> {
         let mut png = Vec::new();
         png::Encoder::new(&mut png, 1, 1)
             .write_header()
             .unwrap()
-            .write_image_data(&[42])
+            .write_image_data(&[pixel])
             .unwrap();
         png
+    }
+
+    // Replace the directory entry after hashing, while SQLite is waiting for
+    // the catalog writer. Keep the original so the operation can be retried.
+    fn replace_during_write(lib: &mut Library, path: &Path) {
+        let writer = Library::open_catalog(lib.root.clone()).unwrap();
+        writer.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let path = path.to_owned();
+        let replacement = png_with_pixel(43);
+        assert_eq!(fs::read(&path).unwrap().len(), replacement.len());
+        lib.db
+            .busy_handler(Some(move |attempt| {
+                assert_eq!(attempt, 0);
+                fs::rename(&path, path.with_added_extension("old")).unwrap();
+                fs::write(&path, &replacement).unwrap();
+                writer.db.execute_batch("COMMIT").unwrap();
+                true
+            }))
+            .unwrap();
+    }
+
+    #[test]
+    fn replaced_stage_stays_pending_across_a_busy_journal_write() {
+        for legacy in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+            let path = dir.path().join("media/Screenshot-a.png");
+            let stage = path.with_extension(if legacy { "part" } else { "part2" });
+            fs::write(&stage, test_png()).unwrap();
+            fs::write(lib.thumbnail_path("Screenshot-a"), b"jpg").unwrap();
+            if legacy {
+                lib.db.execute(
+                    "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready)
+                     VALUES('Screenshot-a','Test','Screenshot-a.png','screenshot',0,1,?1,0)",
+                    [test_png().len() as i64],
+                ).unwrap();
+            }
+            replace_during_write(&mut lib, &stage);
+            if legacy {
+                lib.recover().unwrap();
+            } else {
+                assert!(lib.save_screenshot(&stage, None).is_err());
+            }
+            assert!(lib.has_clip("Screenshot-a").unwrap() && lib.detail("Screenshot-a").is_err());
+            assert!(!path.exists());
+            assert_eq!(fs::read(&stage).unwrap(), png_with_pixel(43));
+            fs::remove_file(&stage).unwrap();
+            fs::rename(stage.with_added_extension("old"), &stage).unwrap();
+            lib.recover().unwrap();
+            assert!(lib.detail("Screenshot-a").is_ok());
+            assert_eq!(fs::read(path).unwrap(), test_png());
+        }
+    }
+
+    #[test]
+    fn replaced_final_survives_a_busy_purge_or_readiness_write() {
+        for purge in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+            let stage = dir.path().join("media/Screenshot-a.part2");
+            let path = stage.with_extension("png");
+            fs::write(&stage, test_png()).unwrap();
+            fs::write(lib.thumbnail_path("Screenshot-a"), b"jpg").unwrap();
+            if purge {
+                lib.save_screenshot(&stage, None).unwrap();
+                lib.trash("Screenshot-a").unwrap();
+            } else {
+                lib.journal_screenshot(&stage, None).unwrap();
+                fs::hard_link(&stage, &path).unwrap();
+            }
+            replace_during_write(&mut lib, &path);
+            if purge {
+                assert!(lib.purge("Screenshot-a").is_err());
+            } else {
+                lib.recover().unwrap();
+                assert!(lib.detail("Screenshot-a").is_err());
+            }
+            assert!(lib.has_clip("Screenshot-a").unwrap());
+            assert_eq!(fs::read(&path).unwrap(), png_with_pixel(43));
+            fs::remove_file(&path).unwrap();
+            fs::rename(path.with_added_extension("old"), &path).unwrap();
+            lib.recover().unwrap();
+            assert_eq!(lib.has_clip("Screenshot-a").unwrap(), !purge);
+            assert_eq!(path.exists(), !purge);
+        }
     }
 
     #[test]
@@ -395,7 +510,7 @@ mod tests {
         let staging = stage(dir.path());
         let png = test_png();
         fs::write(&staging, &png).unwrap();
-        let clip = lib.journal_screenshot(&staging, None).unwrap();
+        let (clip, _) = lib.journal_screenshot(&staging, None).unwrap();
         fs::write(lib.thumbnail_path(&clip.id), b"jpg").unwrap();
         drop(lib);
         let other = vec![0; png.len()];
@@ -424,7 +539,7 @@ mod tests {
         let staging = stage(dir.path());
         let png = test_png();
         fs::write(&staging, &png).unwrap();
-        let clip = lib.journal_screenshot(&staging, None).unwrap();
+        let (clip, _) = lib.journal_screenshot(&staging, None).unwrap();
         fs::write(lib.thumbnail_path(&clip.id), b"jpg").unwrap();
         // The link succeeded but the process died before unlinking the stage.
         fs::hard_link(&staging, &clip.path).unwrap();
@@ -469,7 +584,7 @@ mod tests {
         let alias = media.join("Screenshot-A.part2");
         let png = test_png();
         fs::write(&stage, &png).unwrap();
-        let clip = lib.journal_screenshot(&stage, None).unwrap();
+        let (clip, _) = lib.journal_screenshot(&stage, None).unwrap();
         fs::write(lib.thumbnail_path(&clip.id), b"jpg").unwrap();
         fs::write(&clip.path, &png).unwrap();
         fs::rename(&stage, media.join("moving")).unwrap();

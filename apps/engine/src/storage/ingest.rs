@@ -40,7 +40,7 @@ impl Library {
             Some((_, 2, _)) => return Err("This video is pending permanent deletion.".into()),
             Some((false, 0, id)) => {
                 if self
-                    .recover_pending(&self.managed_dir("media")?, &id)
+                    .recover_pending(&self.managed_dir("media")?, &id, &Default::default())
                     .map_err(|e| format!("This import is still pending library recovery. {e}"))?
                 {
                     return Ok(true);
@@ -59,7 +59,7 @@ impl Library {
             .file_stem()
             .unwrap_or(OsStr::new("Imported video"))
             .to_string_lossy();
-        let result: Result<Clip, String> = (|| {
+        let result: Result<_, String> = (|| {
             let mp4 = source
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
@@ -93,15 +93,16 @@ impl Library {
                 trashed: false,
                 bookmarks_ms: Vec::new(),
             };
-            self.insert(&clip, &filename, Some(&staging), Some(&digest))?;
-            Ok(clip)
+            let verified = self.journal(&clip, &filename, &staging, Some(&digest))?;
+            Ok((clip, verified))
         })();
         drop(locked_source);
         if result.is_err() {
             let _ = fs::remove_file(&staging);
         }
         // Once inserted, recovery owns the staging file even on failure.
-        self.publish(&result?, &staging)?;
+        let (clip, verified) = result?;
+        self.publish(&clip, &staging, &verified)?;
         Ok(true)
     }
 

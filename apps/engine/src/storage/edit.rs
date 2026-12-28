@@ -116,14 +116,15 @@ impl Library {
                         game_icon: None,
                         bookmarks_ms: marks,
                     };
-                    if let Err(error) = self.insert(&clip, &filename, Some(&staging), None) {
-                        if !clip.path.exists() && !clip.bookmarks_ms.is_empty() {
-                            let _ = fs::remove_file(sidecar);
-                        }
-                        return Err(error);
-                    }
+                    let output =
+                        self.journal(&clip, &filename, &staging, None)
+                            .inspect_err(|_| {
+                                if !clip.path.exists() && !clip.bookmarks_ms.is_empty() {
+                                    let _ = fs::remove_file(sidecar);
+                                }
+                            })?;
                     journaled = true;
-                    self.publish(&clip, &staging)?;
+                    self.publish(&clip, &staging, &output)?;
                     Ok(RenderState::Saved(clip.id))
                 }
                 EditOutput::Export { .. } => {

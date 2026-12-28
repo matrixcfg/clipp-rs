@@ -12,8 +12,9 @@ pub(crate) use files::publish_new;
 
 use anyhow::Context;
 use clipp_protocol::Clip;
-use files::{delete_managed, media_digest, media_exists, remove_staging_alias, valid_media_name};
+use files::{VerifiedMedia, delete_managed, valid_media_name};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use screenshot::Stages;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -73,7 +74,9 @@ impl Library {
                 DELETE FROM favorites WHERE clip_id=old.id;
              END;
              CREATE INDEX IF NOT EXISTS clips_listing
-             ON clips (trashed, ready, created_ms DESC, id DESC);",
+             ON clips (trashed, ready, created_ms DESC, id DESC);
+             CREATE INDEX IF NOT EXISTS clips_stage_id ON clips(id COLLATE NOCASE);
+             CREATE INDEX IF NOT EXISTS clips_stage_name ON clips(filename COLLATE NOCASE);",
         ))?;
         for (name, definition) in [
             ("source_sha256", "BLOB"),
@@ -161,26 +164,26 @@ impl Library {
     pub fn enforce_budget(&self, gib: u32, newest: &str) -> Result<u64, String> {
         // Report deferred saves, but never evict a recording to pay for one.
         let (mut used, pending) = self.library_bytes()?;
-        while gib > 0 && used > u64::from(gib) * (1 << 30) {
-            // Recovery retries reserved deletions separately. An unverifiable
-            // old reservation must not block every other eviction.
-            let item: Option<String> = checked(
-                self.db
-                    .query_row(
-                        "SELECT id FROM clips
-                 WHERE ready=1 AND trashed<2 AND id!=?1 AND kind IN ('clip','session','screenshot')
-                   AND NOT EXISTS (SELECT 1 FROM favorites WHERE clip_id=clips.id)
-                 ORDER BY trashed DESC,created_ms,id LIMIT 1",
-                        [newest],
-                        |r| r.get(0),
-                    )
-                    .optional(),
+        let limit = u64::from(gib) * (1 << 30);
+        if gib > 0 && used > limit {
+            // Take one bounded pass, finishing interrupted deletions before
+            // choosing new victims. Never retry a changed file in this pass.
+            let ids = self.item_ids(
+                "SELECT id FROM clips
+                 WHERE ready=1 AND id!=?1 AND (trashed=2 OR (
+                   trashed IN(0,1) AND kind IN ('clip','session','screenshot')
+                   AND NOT EXISTS (SELECT 1 FROM favorites WHERE clip_id=clips.id)))
+                 ORDER BY trashed DESC,created_ms,id",
+                [newest],
             )?;
-            let Some(id) = item else {
-                break;
-            };
-            if let Some(size) = self.purge_item(&id, true)? {
-                used = used.saturating_sub(size);
+            let cache = Stages::new();
+            for id in ids {
+                if let Some(size) = self.purge_item(&id, true, &cache)? {
+                    used = used.saturating_sub(size);
+                    if used <= limit {
+                        break;
+                    }
+                }
             }
         }
         Ok(used.saturating_add(pending))
@@ -236,12 +239,14 @@ impl Library {
 
     pub fn trash_batch(&self, action: clipp_protocol::TrashAction) -> Result<String, String> {
         use clipp_protocol::TrashAction;
-        type Operation = fn(&Library, &str) -> Result<(), String>;
+        type Operation<'a> = &'a dyn Fn(&str) -> Result<(), String>;
+        let cache = Stages::new();
+        let delete = |id: &str| self.purge_with(id, &cache);
         let reversible = matches!(action, TrashAction::Move(_) | TrashAction::Restore(_));
         let (ids, operation, success): (_, Operation, _) = match action {
-            TrashAction::Move(ids) => (ids, Self::trash, "Moved to Trash"),
-            TrashAction::Restore(ids) => (ids, Self::restore, "Restored from Trash"),
-            TrashAction::Delete(ids) => (ids, Self::purge, "Deleted from Trash"),
+            TrashAction::Move(ids) => (ids, &|id| self.trash(id), "Moved to Trash"),
+            TrashAction::Restore(ids) => (ids, &|id| self.restore(id), "Restored from Trash"),
+            TrashAction::Delete(ids) => (ids, &delete, "Deleted from Trash"),
             TrashAction::Empty => {
                 let mut query = checked(
                     self.db
@@ -249,7 +254,7 @@ impl Library {
                 )?;
                 let rows = checked(query.query_map([], |row| row.get::<_, String>(0)))?;
                 let ids = checked(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-                (ids, Self::purge, "Deleted from Trash")
+                (ids, &delete, "Deleted from Trash")
             }
         };
         let mut failures = 0;
@@ -269,7 +274,7 @@ impl Library {
             {
                 attempted.reserve(chunk.len());
                 for id in chunk {
-                    attempted.push(operation(self, id));
+                    attempted.push(operation(id));
                     if tx.is_autocommit() {
                         break;
                     }
@@ -285,7 +290,7 @@ impl Library {
             for id in chunk {
                 match attempted.next() {
                     Some(Err(error)) => record(Err(error)),
-                    _ => record(operation(self, id)),
+                    _ => record(operation(id)),
                 }
             }
         }
@@ -304,14 +309,19 @@ impl Library {
     }
 
     pub fn purge(&self, id: &str) -> Result<(), String> {
-        self.purge_item(id, false)?
+        self.purge_with(id, &Stages::new())
+    }
+
+    fn purge_with(&self, id: &str, cache: &Stages) -> Result<(), String> {
+        self.purge_item(id, false, cache)?
             .ok_or("Clip changed before deletion")?;
         Ok(())
     }
 
-    // Return the size actually removed, or None if the reservation lost a race.
-    fn purge_item(&self, id: &str, evict: bool) -> Result<Option<u64>, String> {
-        let (filename, bytes, trashed, mut digest) = checked(
+    // Skip known conflicts during eviction. Propagate I/O failures so a lock
+    // or partial deletion never causes us to remove a second, healthy file.
+    fn purge_item(&self, id: &str, evict: bool, cache: &Stages) -> Result<Option<u64>, String> {
+        let (filename, bytes, trashed, digest) = checked(
             self.db
                 .query_row(
                     "SELECT filename,bytes,trashed,media_sha256 FROM clips
@@ -337,38 +347,37 @@ impl Library {
         let thumb = self.managed_dir("thumbnails")?.join(format!("{id}.jpg"));
         let staged =
             id.starts_with("Screenshot-") || id.starts_with("Import-") || id.starts_with("Edit-");
-        let remove_media = !staged || checked(media_exists(&media, bytes))?;
-        if staged && remove_media {
-            // Legacy ready rows can pin the file on the initial request, never
-            // on a retry after the original may already have been deleted.
-            if trashed == 2 && digest.is_none() {
-                return Err("Cannot verify the original file for a pending deletion".into());
+        let verified = if staged {
+            match VerifiedMedia::for_deletion(&media, bytes, digest, trashed == 2) {
+                Err(e) if evict && e.kind() == std::io::ErrorKind::InvalidData => return Ok(None),
+                result => checked(result)?,
             }
-            let actual = checked(media_digest(&media, bytes))?;
-            if digest.is_some_and(|expected| actual != expected) {
-                return Err("Library media changed before deletion".into());
-            }
-            digest = Some(actual);
-        }
+        } else {
+            None
+        };
+        let digest = digest.or_else(|| verified.as_ref().map(|output| output.digest));
         // Reserve only after verification, committing the fingerprint and
         // checking for a newly added favorite in the same statement.
         if checked(self.db.execute(
             "UPDATE clips SET trashed=2,media_sha256=?2
-             WHERE id=?1 AND ready=1 AND trashed=?3 AND (NOT ?4 OR
-                 (trashed<2 AND NOT EXISTS (SELECT 1 FROM favorites WHERE clip_id=?1)))",
+             WHERE id=?1 AND ready=1 AND trashed=?3 AND (NOT ?4 OR trashed=2 OR
+                 NOT EXISTS (SELECT 1 FROM favorites WHERE clip_id=?1))",
             params![id, digest, trashed, evict],
         ))? == 0
         {
             return Ok(None);
         }
-        if id.starts_with("Screenshot-") {
-            for stage in self.screenshot_stages(&dir, id)? {
-                checked(remove_staging_alias(&stage, &media))?;
+        if staged {
+            for stage in self.staging_paths(&dir, id, bytes, cache)? {
+                let output = verified
+                    .as_ref()
+                    .ok_or("Cannot verify the remaining stage")?;
+                checked(output.remove_alias(&stage, &media))?;
             }
-        } else if staged {
-            checked(remove_staging_alias(&media.with_extension("part"), &media))?;
         }
-        if remove_media {
+        if let Some(output) = verified {
+            checked(output.delete(&media))?;
+        } else if !staged {
             checked(delete_managed(&media))?;
         }
         checked(delete_managed(&thumb))?;
@@ -405,18 +414,25 @@ impl Library {
         Ok(())
     }
 
+    fn journal(
+        &self,
+        clip: &Clip,
+        filename: &str,
+        staging: &Path,
+        digest: Option<&[u8]>,
+    ) -> Result<VerifiedMedia, String> {
+        let output = checked(VerifiedMedia::open(staging, clip.bytes))?;
+        self.insert(clip, filename, Some(&output.digest), digest)?;
+        Ok(output)
+    }
+
     fn insert(
         &self,
         clip: &Clip,
         filename: &str,
-        staging: Option<&Path>,
+        output: Option<&[u8; 32]>,
         digest: Option<&[u8]>,
     ) -> Result<(), String> {
-        let output = checked(
-            staging
-                .map(|path| media_digest(path, clip.bytes))
-                .transpose(),
-        )?;
         checked(self.db.execute(
             "INSERT INTO clips (id, title, filename, kind, duration_ms, created_ms, bytes, ready, source_sha256, game, media_sha256)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -428,7 +444,7 @@ impl Library {
                 checked(i64::try_from(clip.duration_ms))?,
                 checked(i64::try_from(clip.created_ms))?,
                 checked(i64::try_from(clip.bytes))?,
-                staging.is_none(),
+                output.is_none(),
                 digest,
                 clip.game,
                 output,
@@ -437,25 +453,20 @@ impl Library {
         Ok(())
     }
 
-    fn publish(&self, clip: &Clip, staging: &Path) -> Result<(), String> {
-        checked(media_exists(staging, clip.bytes))
-            .and_then(|present| {
-                if !present {
-                    return Err("The staging file is missing".into());
-                }
-                checked(files::publish_staged(staging, &clip.path))
-            })
-            .and_then(|()| self.finish_publish(&clip.id, &clip.path))
+    fn publish(&self, clip: &Clip, staging: &Path, output: &VerifiedMedia) -> Result<(), String> {
+        checked(output.publish(staging, &clip.path))
+            .and_then(|()| self.finish_publish(&clip.id, &clip.path, output))
             .map_err(|error| format!("Save pending. The next library scan will retry it. {error}"))
     }
 
-    fn finish_publish(&self, id: &str, path: &Path) -> Result<(), String> {
+    fn finish_publish(&self, id: &str, path: &Path, output: &VerifiedMedia) -> Result<(), String> {
         self.try_thumbnail(id, path);
-        checked(
-            self.db
-                .execute("UPDATE clips SET ready=1 WHERE id=?1", [id]),
-        )?;
-        Ok(())
+        // A catalog writer can delay this update. Check the final entry while
+        // we still have the option to roll back the readiness change.
+        let tx = checked(self.db.unchecked_transaction())?;
+        checked(tx.execute("UPDATE clips SET ready=1 WHERE id=?1", [id]))?;
+        checked(output.verify(path))?;
+        checked(tx.commit())
     }
 
     fn has_clip(&self, id: &str) -> Result<bool, String> {

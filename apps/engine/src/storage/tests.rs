@@ -169,7 +169,7 @@ fn pending_import_and_trash_survive_restart() {
     };
     let staging = clip.path.with_extension("part");
     fs::write(&staging, b"mp4").unwrap();
-    lib.insert(&clip, filename, Some(&staging), None).unwrap();
+    lib.journal(&clip, filename, &staging, None).unwrap();
     assert!(lib.list(false, 0, 10).unwrap().is_empty());
     fs::write(lib.thumbnail_path(&clip.id), b"jpg").unwrap();
     drop(lib);
@@ -262,7 +262,9 @@ fn recovery_retries_blocked_stages_without_adopting_another_file() {
     lib.db
         .execute(
             "UPDATE clips SET media_sha256=?1 WHERE id='Import-c'",
-            [super::files::media_digest(&published, 3).unwrap()],
+            [super::files::VerifiedMedia::open(&published, 3)
+                .unwrap()
+                .digest],
         )
         .unwrap();
     drop(lib);
@@ -365,9 +367,19 @@ fn malformed_journal_ids_and_oversized_pending_totals_allow_recovery() {
     for id in ["Edit-a", "Edit-c", "Edit-d", "Import-e"] {
         fs::write(media.join(format!("{id}.part")), b"mp4").unwrap();
     }
+    lib.db
+        .execute(
+            "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready)
+         VALUES('Edit-f','Empty','Edit-f.mp4','clip',1,1,0,0)",
+            [],
+        )
+        .unwrap();
+    fs::write(media.join("Edit-f.part"), []).unwrap();
     fs::write(lib.thumbnail_path("Import-e"), b"jpg").unwrap();
     lib.recover().unwrap();
     assert!(lib.detail("Import-e").is_ok());
+    assert!(lib.has_clip("Edit-f").unwrap() && lib.detail("Edit-f").is_err());
+    assert!(media.join("Edit-f.part").is_file());
     assert_eq!(fs::read(media.join("Edit-a.part")).unwrap(), b"mp4");
     assert_eq!(lib.used_bytes().unwrap(), u64::MAX);
     assert_eq!(lib.enforce_budget(1, "Import-e").unwrap(), u64::MAX);
@@ -605,7 +617,10 @@ fn storage_limit_removes_trash_first_and_protects_favorites_and_imports() {
     }
     lib.favorite("Clip-a", true).unwrap();
     // A favorite can be added after a candidate was chosen for eviction.
-    assert_eq!(lib.purge_item("Clip-a", true).unwrap(), None);
+    assert_eq!(
+        lib.purge_item("Clip-a", true, &Default::default()).unwrap(),
+        None
+    );
     lib.trash("Clip-d").unwrap();
     assert_eq!(lib.enforce_budget(0, "Clip-a").unwrap(), 4 * size as u64);
     assert_eq!(lib.enforce_budget(1, "Session-c").unwrap(), 3 * size as u64);
@@ -632,16 +647,65 @@ fn unverifiable_deletions_do_not_block_other_budget_evictions() {
             "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready,trashed)
          VALUES('Screenshot-a','Old','Screenshot-a.png','screenshot',0,1,5,1,2),
                ('Clip-b','Older','Clip-b.mp4','clip',1,2,1,1,0),
-               ('Clip-c','Latest','Clip-c.mp4','clip',1,3,(1<<30)-5,1,0);",
+               ('Screenshot-d','Changed','Screenshot-d.png','screenshot',0,1,5,1,0),
+               ('Screenshot-e','Resized','Screenshot-e.png','screenshot',0,1,5,1,0),
+               ('Clip-c','Latest','Clip-c.mp4','clip',1,3,(1<<30)-15,1,0);
+         UPDATE clips SET media_sha256=zeroblob(32) WHERE id IN ('Screenshot-d','Screenshot-e');",
         )
         .unwrap();
     let legacy = dir.path().join("media/Screenshot-a.png");
     fs::write(&legacy, b"saved").unwrap();
+    let replaced = legacy.with_file_name("Screenshot-d.png");
+    let resized = legacy.with_file_name("Screenshot-e.png");
+    fs::write(&replaced, b"other").unwrap();
+    fs::write(&resized, b"longer").unwrap();
     lib.recover().unwrap();
     assert_eq!(lib.enforce_budget(1, "Clip-c").unwrap(), 1 << 30);
     assert_eq!(fs::read(legacy).unwrap(), b"saved");
+    assert_eq!(fs::read(replaced).unwrap(), b"other");
+    assert_eq!(fs::read(resized).unwrap(), b"longer");
     assert!(lib.has_clip("Screenshot-a").unwrap());
     assert!(!lib.has_clip("Clip-b").unwrap());
+}
+
+#[cfg(windows)]
+#[test]
+fn budget_retries_locked_media_and_thumbnail_before_evicting_another_clip() {
+    for (lock_thumbnail, manual) in [(false, false), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+        lib.db
+            .execute_batch(
+                "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready)
+             VALUES('Screenshot-a','Old','Screenshot-a.png','screenshot',0,1,5,1),
+                   ('Clip-b','Healthy','Clip-b.mp4','clip',1,2,5,1),
+                   ('Clip-c','Latest','Clip-c.mp4','clip',1,3,(1<<30)-5,1);",
+            )
+            .unwrap();
+        let path = dir.path().join("media/Screenshot-a.png");
+        let thumb = lib.thumbnail_path("Screenshot-a");
+        let healthy = dir.path().join("media/Clip-b.mp4");
+        for file in [&path, &thumb, &healthy] {
+            fs::write(file, b"saved").unwrap();
+        }
+        let lock =
+            super::files::open_import_source(if lock_thumbnail { &thumb } else { &path }).unwrap();
+        if manual {
+            // An explicit purge can be interrupted even for a favorite.
+            lib.favorite("Screenshot-a", true).unwrap();
+            lib.trash("Screenshot-a").unwrap();
+            assert!(lib.purge("Screenshot-a").is_err());
+        } else {
+            assert!(lib.enforce_budget(1, "Clip-c").is_err());
+        }
+        assert!(lib.enforce_budget(1, "Clip-c").is_err());
+        assert_eq!(path.exists(), !lock_thumbnail);
+        assert!(lib.has_clip("Screenshot-a").unwrap());
+        drop(lock);
+        assert_eq!(lib.enforce_budget(1, "Clip-c").unwrap(), 1 << 30);
+        assert!(!lib.has_clip("Screenshot-a").unwrap() && !path.exists() && !thumb.exists());
+        assert_eq!(fs::read(healthy).unwrap(), b"saved");
+    }
 }
 
 #[cfg(windows)]

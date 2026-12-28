@@ -1,11 +1,13 @@
 use super::{
     Library, checked,
-    files::{
-        delete_managed, media_digest, media_exists, publish_staged, recording_name,
-        remove_staging_alias, valid_media_name,
-    },
+    files::{VerifiedMedia, delete_managed, media_exists, recording_name, valid_media_name},
+    screenshot::Stages,
 };
-use std::{collections::HashMap, fs, io, path::Path};
+use std::{
+    collections::HashMap,
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 impl Library {
     // Managed IDs are ASCII. A case-only rename must not turn a journaled
@@ -20,9 +22,32 @@ impl Library {
         ))
     }
 
+    pub(super) fn staging_paths(
+        &self,
+        media: &Path,
+        id: &str,
+        bytes: u64,
+        cache: &Stages,
+    ) -> Result<Vec<PathBuf>, String> {
+        if id.starts_with("Screenshot-") {
+            return self.screenshot_stages(media, id, cache);
+        }
+        let stage = media.join(format!("{id}.part"));
+        if checked(media_exists(&stage, bytes))? {
+            Ok(vec![stage])
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
     // False means both names were definitely absent. Defer forgetting the
     // row until the directory scan has also ruled out case-only renames.
-    pub(super) fn recover_pending(&self, media: &Path, id: &str) -> Result<bool, String> {
+    pub(super) fn recover_pending(
+        &self,
+        media: &Path,
+        id: &str,
+        cache: &Stages,
+    ) -> Result<bool, String> {
         let (filename, bytes, digest) = checked(self.db.query_row(
             "SELECT filename,bytes,media_sha256 FROM clips WHERE id=?1 AND ready=0 AND trashed=0",
             [id],
@@ -38,15 +63,7 @@ impl Library {
             return Err("An unfinished library item has an invalid media filename".into());
         }
         let path = media.join(&filename);
-        let stages = if id.starts_with("Screenshot-") {
-            self.screenshot_stages(media, id)?
-        } else {
-            let stage = path.with_extension("part");
-            checked(media_exists(&stage, bytes))?
-                .then_some(stage)
-                .into_iter()
-                .collect()
-        };
+        let stages = self.staging_paths(media, id, bytes, cache)?;
         let published = checked(media_exists(&path, bytes))?;
         let source = match stages.as_slice() {
             [] if !published => return Ok(false),
@@ -54,9 +71,9 @@ impl Library {
             [stage] if digest.is_some() || stage == &path.with_extension("part") => stage,
             _ => return Err("Cannot identify a unique stage for this unfinished save".into()),
         };
-        let actual = checked(media_digest(source, bytes))?;
+        let output = checked(VerifiedMedia::open(source, bytes))?;
         if let Some(expected) = digest {
-            if actual != expected {
+            if output.digest != expected {
                 return Err("Unfinished library media has changed".into());
             }
         } else {
@@ -64,24 +81,28 @@ impl Library {
             // the first rename so even a crash here can be retried safely.
             checked(self.db.execute(
                 "UPDATE clips SET media_sha256=?2 WHERE id=?1",
-                rusqlite::params![id, actual],
+                rusqlite::params![id, output.digest],
             ))?;
         }
         if !published {
-            checked(publish_staged(source, &path))?;
+            checked(output.publish(source, &path))?;
         } else {
             for stage in &stages {
-                checked(remove_staging_alias(stage, &path))?;
+                checked(output.remove_alias(stage, &path))?;
             }
         }
         // FFmpeg treats the '?' in Windows verbatim paths as a pattern.
-        self.finish_publish(id, &self.root.join("media").join(filename))?;
+        self.finish_publish(id, &self.root.join("media").join(filename), &output)?;
         Ok(true)
     }
 
-    fn recovery_ids(&self, sql: &str) -> Result<Vec<String>, String> {
+    pub(super) fn item_ids(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<String>, String> {
         let mut query = checked(self.db.prepare(sql))?;
-        let mut rows = checked(query.query([]))?;
+        let mut rows = checked(query.query(params))?;
         let mut ids = Vec::new();
         while let Some(row) = checked(rows.next())? {
             // Skip an unreadable ID without suppressing database I/O errors.
@@ -95,14 +116,15 @@ impl Library {
     pub fn recover(&self) -> Result<(), String> {
         self.clean_share_cache();
         let media = self.managed_dir("media")?;
-        for id in self.recovery_ids("SELECT id FROM clips WHERE trashed=2")? {
-            if let Err(error) = self.purge(&id) {
+        let cache = Stages::new();
+        for id in self.item_ids("SELECT id FROM clips WHERE trashed=2", [])? {
+            if let Err(error) = self.purge_with(&id, &cache) {
                 eprintln!("Could not finish permanent deletion for {id}: {error}");
             }
         }
         let mut missing = HashMap::new();
-        for id in self.recovery_ids("SELECT id FROM clips WHERE ready=0")? {
-            match self.recover_pending(&media, &id) {
+        for id in self.item_ids("SELECT id FROM clips WHERE ready=0", [])? {
+            match self.recover_pending(&media, &id, &cache) {
                 Ok(true) => (),
                 Ok(false) => {
                     missing.insert(id.to_ascii_lowercase(), id);

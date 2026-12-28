@@ -113,56 +113,135 @@ pub(super) fn media_exists(path: &Path, bytes: u64) -> io::Result<bool> {
         return Ok(false);
     };
     if meta.len() != bytes {
-        return Err(io::Error::other("Library media changed size"));
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "Library media changed size",
+        ));
     }
     Ok(true)
 }
 
-// Fingerprint the actual output, which may have been remuxed or encoded.
-// Only staged library saves need this evidence, never recordings or exports.
-pub(super) fn media_digest(path: &Path, bytes: u64) -> io::Result<[u8; 32]> {
-    let mut options = File::options();
-    options.read(true);
+// Pin the file we hashed across database waits. A path can name a different
+// file by the time the journal write completes, even if its length matches.
+pub(super) struct VerifiedMedia {
+    file: File,
     #[cfg(unix)]
-    {
-        use rustix::fs::OFlags;
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-        };
-        options
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .share_mode(FILE_SHARE_READ);
-    }
-    let mut file = options.open(path)?;
-    let meta = file.metadata()?;
-    check_media_file(&meta)?;
-    let mut hash = Sha256::new();
-    if meta.len() != bytes || io::copy(&mut file, &mut hash)? != bytes {
-        return Err(io::Error::other("Library media changed size"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if !media_file(path)?.is_some_and(|current| {
-            (
-                current.dev(),
-                current.ino(),
-                current.mtime(),
-                current.mtime_nsec(),
-            ) == (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec())
-        }) {
-            return Err(io::Error::other(
-                "Library media changed during verification",
+    metadata: fs::Metadata,
+    pub digest: [u8; 32],
+}
+
+impl VerifiedMedia {
+    pub(super) fn open(path: &Path, bytes: u64) -> io::Result<Self> {
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use rustix::fs::OFlags;
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            };
+            options
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+        }
+        let mut file = options.open(path)?;
+        let meta = file.metadata()?;
+        check_media_file(&meta)?;
+        let mut hash = Sha256::new();
+        if bytes == 0 || meta.len() != bytes || io::copy(&mut file, &mut hash)? != bytes {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "Library media is empty or changed size",
             ));
         }
+        Ok(Self {
+            file,
+            #[cfg(unix)]
+            metadata: meta,
+            digest: hash.finalize().into(),
+        })
     }
-    Ok(hash.finalize().into())
+
+    pub(super) fn verify(&self, path: &Path) -> io::Result<()> {
+        #[cfg(windows)]
+        let unchanged = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            };
+            let current = File::options()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?;
+            identity(&current)? == identity(&self.file)?
+        };
+        #[cfg(unix)]
+        let unchanged = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = &self.metadata;
+            let current = self.file.metadata()?;
+            (current.len(), current.mtime(), current.mtime_nsec())
+                == (meta.len(), meta.mtime(), meta.mtime_nsec())
+                && media_file(path)?
+                    .is_some_and(|entry| (entry.dev(), entry.ino()) == (meta.dev(), meta.ino()))
+        };
+        if !unchanged {
+            return Err(io::Error::other("Library media changed after verification"));
+        }
+        Ok(())
+    }
+
+    // A legacy ready item can pin its file on the initial request, never on a
+    // retry after the original file may already have been deleted.
+    pub(super) fn for_deletion(
+        path: &Path,
+        bytes: u64,
+        digest: Option<[u8; 32]>,
+        retry: bool,
+    ) -> io::Result<Option<Self>> {
+        if !media_exists(path, bytes)? {
+            return Ok(None);
+        }
+        if retry && digest.is_none() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "Cannot verify a pending deletion",
+            ));
+        }
+        let output = Self::open(path, bytes)?;
+        if digest.is_some_and(|expected| output.digest != expected) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "Library media changed before deletion",
+            ));
+        }
+        Ok(Some(output))
+    }
+
+    pub(super) fn delete(&self, path: &Path) -> io::Result<()> {
+        delete_entry(path, None, Some(self))
+    }
+
+    pub(super) fn remove_alias(&self, staging: &Path, media: &Path) -> io::Result<()> {
+        delete_entry(staging, Some(media), Some(self))
+    }
+
+    pub(super) fn publish(&self, staging: &Path, media: &Path) -> io::Result<()> {
+        self.verify(staging)?;
+        #[cfg(windows)]
+        return publish_new(staging, media);
+        #[cfg(unix)]
+        publish_or_link(rename_exclusive(staging, media), || {
+            fs::hard_link(staging, media)?;
+            self.remove_alias(staging, media)
+        })
+    }
 }
 
 fn media_file(path: &Path) -> io::Result<Option<fs::Metadata>> {
@@ -181,62 +260,57 @@ fn check_media_file(meta: &fs::Metadata) -> io::Result<()> {
         use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::other("Unexpected media reparse point"));
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "Unexpected media reparse point",
+            ));
         }
     }
     if !meta.is_file() {
-        return Err(io::Error::other("Expected a regular media file"));
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "Expected a regular media file",
+        ));
     }
     Ok(())
 }
 
 pub(super) fn delete_managed(path: &Path) -> io::Result<()> {
-    delete_entry(path, None)
-}
-
-// Before marking a save ready or purging it, finish any interrupted Unix
-// link/unlink. A different .part must neither be deleted nor lose its row.
-pub(super) fn remove_staging_alias(staging: &Path, media: &Path) -> io::Result<()> {
-    delete_entry(staging, Some(media))
-}
-
-// Unlike an external export, a journaled save can retry either half of the
-// publication. Keep the row pending until the staging name is gone.
-pub(super) fn publish_staged(staging: &Path, media: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    return publish_new(staging, media);
-    #[cfg(unix)]
-    publish_or_link(rename_exclusive(staging, media), || {
-        fs::hard_link(staging, media)?;
-        remove_staging_alias(staging, media)
-    })
+    delete_entry(path, None, None)
 }
 
 #[cfg(windows)]
-fn delete_entry(path: &Path, alias_of: Option<&Path>) -> io::Result<()> {
+fn identity(file: &File) -> io::Result<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    check_media_file(&file.metadata()?)?;
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: The file stays open and the output buffer matches FileIdInfo.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            size_of_val(&info) as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+}
+
+#[cfg(windows)]
+fn delete_entry(
+    path: &Path,
+    alias_of: Option<&Path>,
+    verified: Option<&VerifiedMedia>,
+) -> io::Result<()> {
     use std::{
         ffi::OsString,
         os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
     };
     use windows_sys::Win32::Storage::FileSystem::*;
-
-    fn identity(file: &File) -> io::Result<(u64, [u8; 16])> {
-        check_media_file(&file.metadata()?)?;
-        let mut info = FILE_ID_INFO::default();
-        // SAFETY: The file stays open and the output buffer matches FileIdInfo.
-        if unsafe {
-            GetFileInformationByHandleEx(
-                file.as_raw_handle(),
-                FileIdInfo,
-                (&mut info as *mut FILE_ID_INFO).cast(),
-                size_of_val(&info) as u32,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok((info.VolumeSerialNumber, info.FileId.Identifier))
-    }
 
     let file = match File::options()
         .access_mode(DELETE | FILE_READ_ATTRIBUTES)
@@ -245,9 +319,14 @@ fn delete_entry(path: &Path, alias_of: Option<&Path>) -> io::Result<()> {
         .open(path)
     {
         Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound && verified.is_none() => return Ok(()),
         Err(error) => return Err(error),
     };
+    if let Some(expected) = verified
+        && identity(&file)? != identity(&expected.file)?
+    {
+        return Err(io::Error::other("Library media changed before deletion"));
+    }
     if let Some(media) = alias_of {
         let target = File::options()
             .access_mode(FILE_READ_ATTRIBUTES)
@@ -292,20 +371,25 @@ fn delete_entry(path: &Path, alias_of: Option<&Path>) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn delete_entry(path: &Path, alias_of: Option<&Path>) -> io::Result<()> {
+fn delete_entry(
+    path: &Path,
+    alias_of: Option<&Path>,
+    verified: Option<&VerifiedMedia>,
+) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     if let Some(media) = alias_of {
-        let Some(stage) = media_file(path)? else {
-            return Ok(());
-        };
+        let stage = media_file(path)?.ok_or(ErrorKind::NotFound)?;
         if !media_file(media)?
             .is_some_and(|file| (stage.dev(), stage.ino()) == (file.dev(), file.ino()))
         {
             return Err(io::Error::other("Conflicting staged media"));
         }
     }
+    if let Some(expected) = verified {
+        expected.verify(path)?;
+    }
     match fs::remove_file(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound && verified.is_none() => Ok(()),
         result => result,
     }
 }
@@ -374,7 +458,12 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"saved");
         fs::remove_file(&target).unwrap();
         fs::create_dir(&target).unwrap();
-        assert!(publish_staged(&stage, &target).is_err());
+        assert!(
+            VerifiedMedia::open(&stage, 4)
+                .unwrap()
+                .publish(&stage, &target)
+                .is_err()
+        );
         fs::remove_dir(&target).unwrap();
         std::os::unix::fs::symlink("missing", &target).unwrap();
         assert!(publish_new(&stage, &target).is_err());
