@@ -115,11 +115,14 @@ respecting any requested stop time. The unfinished GOP can be lost. Unsaved
 replay history expires. Failed exports keep their intent and segments for
 retry. If a pinned segment differs from the original, recovery keeps both.
 
-An interruption before the final rename can leave a complete `.partial`
-file. Recovery verifies it against the saved digest before publication.
-An empty regular file can remain if the recorder stopped just after
-reserving the name. Recovery moves that entry aside, checks it is still
-empty and remuxes into a newly reserved file.
+FFmpeg writes inside the capture job. Only a completed, probed MP4
+gets the stable `.partial` name. Recovery retries an interrupted write
+from the pins and verifies a completed partial against the saved digest.
+Older versions could leave an empty reservation or an unfinalized MP4
+at that name. Recovery replaces these only after a successful remux.
+For nonempty files this requires the original open-ended media header
+and no saved digest.
+
 If the recorder stopped before saving the digest, or the job predates
 checkpoints, recovery remuxes a separate reference MP4. It compares
 streams, packets and video seek points, keeping the existing file and

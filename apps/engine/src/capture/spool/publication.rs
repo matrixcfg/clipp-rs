@@ -1,7 +1,7 @@
 mod seek;
 
 use super::{
-    Intent, Recording, Segments, id, move_new, optional_metadata, partial_path, persist,
+    Intent, Recording, Segments, create_private_dir, id, optional_metadata, partial_path, persist,
     probe_recording, same_contents,
 };
 use anyhow::{Context, Result, ensure};
@@ -9,7 +9,11 @@ use clipp_protocol::media::{executable, file_input, media_command, run_media};
 use same_file::Handle;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{fs, io, path::Path, time::Duration};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tempfile::{NamedTempFile, TempPath};
 
 #[derive(Serialize, Deserialize)]
@@ -83,24 +87,76 @@ fn verify_legacy(
     Ok(last_timestamp(video.seconds))
 }
 
-// Never pass an existing file to FFmpeg for writing. Move a zero-byte
-// reservation aside first, then check the moved entry in case it changed.
-fn existing_partial(path: &Path) -> Result<bool> {
-    let Some(meta) = optional_metadata(path)? else {
-        return Ok(false);
-    };
-    ensure!(meta.is_file(), "Invalid recording partial");
-    if meta.len() != 0 {
+// On Windows tempfile also clears the temporary file attribute.
+#[cfg(windows)]
+fn publish(temp: TempPath, path: &Path) -> io::Result<()> {
+    temp.persist_noclobber(path).map_err(Into::into)
+}
+
+#[cfg(unix)]
+fn publish(mut temp: TempPath, path: &Path) -> io::Result<()> {
+    crate::storage::publish_new(&temp, path)?;
+    temp.disable_cleanup(true);
+    Ok(())
+}
+
+// Older FFmpeg exports wrote directly to the partial. Until finalization
+// they have exactly ftyp, an 8-byte free box, then an open-ended mdat.
+// A probe failure alone says nothing about whether a file can be replaced.
+fn unfinished(mut file: &fs::File, bytes: u64, checkpointed: bool) -> Result<bool> {
+    use io::{Read, Seek, SeekFrom};
+    if bytes == 0 {
         return Ok(true);
     }
-    let empty = path.with_extension(format!("empty-{}", id()));
-    move_new(path, &empty)?;
-    if !fs::symlink_metadata(&empty).is_ok_and(|m| m.is_file() && m.len() == 0) {
-        move_new(&empty, path)?;
-        anyhow::bail!("Recording partial changed during recovery");
+    if checkpointed || bytes < 32 {
+        return Ok(false);
     }
-    fs::remove_file(empty)?;
-    Ok(false)
+    let mut header = [0; 8];
+    file.read_exact(&mut header)?;
+    let size = u64::from(u32::from_be_bytes(header[..4].try_into()?));
+    if &header[4..] != b"ftyp" || size < 16 || size + 16 > bytes {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(size))?;
+    let mut boxes = [0; 16];
+    file.read_exact(&mut boxes)?;
+    Ok(&boxes == b"\0\0\0\x08free\0\0\0\0mdat")
+}
+
+// Keep a displaced entry outside job cleanup until publication succeeds.
+// Check the same open file after moving it and again before removal.
+struct Interrupted {
+    dir: PathBuf,
+    file: Handle,
+    meta: fs::Metadata,
+}
+
+impl Interrupted {
+    fn unchanged(&self) -> Result<()> {
+        let current = open_final(&self.dir.join("previous"))?;
+        let now = current.as_file().metadata()?;
+        ensure!(
+            self.file == current
+                && now.len() == self.meta.len()
+                && now.modified()? == self.meta.modified()?
+                && unfinished(current.as_file(), now.len(), false)?,
+            "Recording partial changed during recovery"
+        );
+        Ok(())
+    }
+
+    fn replace(&self, partial: &Path, temp: TempPath) -> Result<()> {
+        create_private_dir(&self.dir)?;
+        let old = self.dir.join("previous");
+        fs::rename(partial, &old)?;
+        if let Err(error) = self.unchanged().and_then(|_| Ok(publish(temp, partial)?)) {
+            // A competing winner owns the public name. Never sweep the backup.
+            crate::storage::publish_new(&old, partial)?;
+            fs::remove_dir(&self.dir)?;
+            return Err(error);
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn finish(
@@ -112,29 +168,39 @@ pub(super) fn finish(
     remux: impl Fn(&Intent, &Path) -> Result<Recording>,
 ) -> Result<()> {
     let media = path.parent().context("Missing media directory")?;
-    let mut staged = None;
+    let staged = optional_metadata(path)?
+        .is_none()
+        .then(|| partial_path(job, media));
     let mut generated = None;
-    if optional_metadata(path)?.is_none() {
-        let partial = partial_path(job, media);
-        // A crash can leave the only complete MP4 here even before the
-        // checkpoint. Only arm cleanup for a file created by this attempt.
-        let temp = if existing_partial(&partial)? {
-            let mut temp = TempPath::try_from_path(partial)?;
-            temp.disable_cleanup(true);
-            temp
-        } else {
-            fs::File::create_new(&partial)?;
-            let mut temp = TempPath::try_from_path(partial)?;
-            generated = Some(remux(intent, &temp)?);
-            if intent.output.is_none() {
-                temp.disable_cleanup(true);
+    let mut displaced = None;
+    if let Some(partial) = &staged {
+        let needs_remux = if let Some(meta) = optional_metadata(partial)? {
+            ensure!(meta.is_file(), "Invalid recording partial");
+            let file = Handle::from_path(partial)?;
+            if unfinished(file.as_file(), meta.len(), intent.output.is_some())? {
+                displaced = Some(Interrupted {
+                    dir: partial.with_extension(format!("interrupted-{}", id())),
+                    file,
+                    meta,
+                });
             }
-            temp
+            displaced.is_some()
+        } else {
+            true
         };
-        staged = Some(temp);
+        if needs_remux {
+            // Only a successfully remuxed and probed file gets a stable name.
+            // An interrupted write stays in the job until its pins are retired.
+            let temp = NamedTempFile::new_in(job)?.into_temp_path();
+            generated = Some((remux(intent, &temp)?, temp));
+        }
     }
 
-    let source = staged.as_deref().unwrap_or(path);
+    let source = generated
+        .as_ref()
+        .map(|(_, work)| &**work)
+        .or(staged.as_deref())
+        .unwrap_or(path);
     let meta = fs::symlink_metadata(source)?;
     ensure!(meta.is_file() && meta.len() > 0, "Invalid recording");
     let file = if staged.is_some() {
@@ -145,7 +211,7 @@ pub(super) fn finish(
     let last_ms = if let Some(output) = &intent.output {
         output.verify(file.as_file())?;
         output.last_ms
-    } else if let Some(recording) = generated {
+    } else if let Some((recording, _)) = &generated {
         last_timestamp(recording.seconds)
     } else {
         // Never reuse the partial name for a comparison. The reference
@@ -154,8 +220,14 @@ pub(super) fn finish(
         let expected = remux(intent, &reference)?;
         verify_legacy(job, tools, source, &meta, (reference, expected))?
     };
-    if let Some(temp) = &mut staged {
-        temp.disable_cleanup(true);
+    if let Some(partial) = &staged {
+        if let Some((_, temp)) = generated {
+            if let Some(old) = &displaced {
+                old.replace(partial, temp)?;
+            } else {
+                publish(temp, partial)?;
+            }
+        }
         if intent.output.is_none() {
             intent.output = Some(Output {
                 bytes: meta.len(),
@@ -179,8 +251,8 @@ pub(super) fn finish(
         intent.bookmarks_published = false;
         persist(job, intent)?;
     }
-    if let Some(temp) = staged {
-        temp.persist_noclobber(path)?;
+    if let Some(partial) = staged {
+        crate::storage::publish_new(&partial, path)?;
     }
     let verify = || -> Result<Handle> {
         let current = open_final(path)?;
@@ -196,6 +268,13 @@ pub(super) fn finish(
         marks.publish(&sidecar, || verify().map(drop))?;
         intent.bookmarks_published = true;
         persist(job, intent)?;
+    }
+    if let Some(old) = displaced
+        && old.unchanged().is_ok()
+    {
+        drop(old.file);
+        let _ = fs::remove_file(old.dir.join("previous"));
+        let _ = fs::remove_dir(old.dir);
     }
     Ok(())
 }
@@ -256,7 +335,11 @@ impl Bookmarks {
         let ours = self
             .temp
             .take()
-            .map(|temp| temp.persist_noclobber(path))
+            .map(|temp| {
+                let (file, temp) = temp.into_parts();
+                publish(temp, path)?;
+                Ok::<_, io::Error>(file)
+            })
             .transpose()?;
         self.check(path)?;
         if let Err(error) = verify_video() {

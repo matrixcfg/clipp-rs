@@ -113,14 +113,13 @@ pub(super) fn managed_job(name: &str) -> bool {
         .is_some_and(valid_id)
 }
 
-// Neither an empty reservation nor an entire job may replace another entry.
-#[cfg(windows)]
-use crate::storage::publish_new as move_new;
-
-#[cfg(target_os = "linux")]
-fn move_new(source: &Path, target: &Path) -> std::io::Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    renameat_with(CWD, source, CWD, target, RenameFlags::NOREPLACE).map_err(Into::into)
+// Only a freshly created private directory has a known-empty destination
+// for an ordinary rename, even when RENAME_NOREPLACE is unavailable.
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(false).create(path)
 }
 
 pub(super) const RETIRED: &str = ".retired-";
@@ -138,14 +137,14 @@ pub(super) fn retire(job: &Path) -> Result<PathBuf> {
         "Invalid recording directory"
     );
     let root = job.with_file_name(format!("{RETIRED}{}", id()));
-    fs::create_dir(&root)?;
+    create_private_dir(&root)?;
     let receipt = root.join("published");
     let mut file = fs::File::create_new(&receipt)?;
     let result = file
         .write_all(name.as_bytes())
         .and_then(|_| file.sync_all());
     drop(file);
-    if let Err(error) = result.and_then(|_| move_new(job, &root.join(name))) {
+    if let Err(error) = result.and_then(|_| fs::rename(job, root.join(name))) {
         // A failed move never authorizes deleting a competing directory.
         let _ = fs::remove_file(receipt);
         let _ = fs::remove_dir(root);
@@ -824,16 +823,14 @@ mod tests {
         fs::create_dir(&active)?;
         fs::write(active.join("intent.json"), b"{")?;
         fs::write(invalid.join("intent.json"), b"{")?;
-        let partial = root.path().join("empty");
-        let other = root.path().join("taken");
-        fs::File::create_new(&partial)?;
-        fs::write(&other, b"preserve")?;
-        assert!(move_new(&partial, &other).is_err());
-        assert!(partial.exists());
-        assert_eq!(fs::read(other)?, b"preserve");
+        assert!(create_private_dir(&unrelated).is_err());
         let empty = jobs.join("empty");
-        fs::create_dir(&empty)?;
-        assert!(move_new(&active, &empty).is_err());
+        create_private_dir(&empty)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(empty.metadata()?.permissions().mode() & 0o777, 0o700);
+        }
         for marker in [None, Some("../Session-a-b-c"), Some("Clip-d-e-f")] {
             if let Some(contents) = marker {
                 fs::write(unrelated.join("published"), contents)?;
@@ -879,6 +876,67 @@ mod tests {
         capture.check_update_exports(true)?;
         assert_eq!(fs::metadata(empty)?.len(), 0);
         assert!(!job.dir.exists() && !partial.exists());
+        let video = probe_recording(&tools, &path, Segments::Transport, 2.75)?;
+        assert!((video.seconds - 2.75).abs() < 0.1);
+        assert_eq!(
+            fs::read(path.with_extension("bookmarks.json"))?,
+            br#"{"timestamps_ms":[1000]}"#
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
+    fn restart_recovers_intact_pins_after_an_interrupted_remux() -> Result<()> {
+        let tools = fixture_tools()?;
+        let root = tempfile::tempdir()?;
+        let media = root.path().join("media");
+        let jobs = root.path().join("spool/jobs");
+        fs::create_dir_all(&jobs)?;
+        fs::create_dir(&media)?;
+        let job = encoded_session(&jobs, &tools, "libx264", 0, 2.75)?;
+        let partial = partial_path(&job.dir, &media);
+        // Stop an older export after it wrote media but before MP4 finalization.
+        let mut writer = media_command(&tools.join(clipp_protocol::media::executable("ffmpeg")))
+            .current_dir(&job.dir)
+            .args(["-nostdin", "-v", "error", "-re", "-i", "fixture.m3u8"])
+            .args([
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                "-flush_packets",
+                "1",
+                "-f",
+                "mp4",
+            ])
+            .arg(&partial)
+            .spawn()?;
+        for _ in 0..500 {
+            if writer.try_wait()?.is_some()
+                || fs::File::open(&partial)
+                    .and_then(|f| f.metadata())
+                    .is_ok_and(|m| m.len() > 512)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        writer.kill()?;
+        assert!(!writer.wait()?.success());
+        let interrupted = fs::read(&partial)?;
+        assert!(interrupted.len() > 512);
+        assert!(export_with_capacity(&job.dir, &tools, &media, 0).is_err());
+        assert_eq!(fs::read(&partial)?, interrupted);
+        assert!(read_intent(&job.dir)?.output.is_none());
+        let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
+        capture.stop()?;
+        capture.check_update_exports(true)?;
+        assert!(!job.dir.exists() && !partial.exists());
+        assert_eq!(fs::read_dir(&media)?.count(), 2);
+        let path = media
+            .join(job.dir.file_name().unwrap())
+            .with_extension("mp4");
         let video = probe_recording(&tools, &path, Segments::Transport, 2.75)?;
         assert!((video.seconds - 2.75).abs() < 0.1);
         assert_eq!(
@@ -1174,6 +1232,38 @@ mod tests {
         assert_eq!(library.detail(id).unwrap().bookmarks_ms, [1000]);
         library.enforce_budget(1, newest).unwrap();
         assert!(!path.exists() && !sidecar.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn remux_uses_fresh_work_and_preserves_a_replaced_partial() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let media = root.path();
+        let mut job = Job::create(media, "Clip", id(), 0, Some(3.), None)?;
+        let path = media
+            .join(job.dir.file_name().unwrap())
+            .with_extension("mp4");
+        let partial = partial_path(&job.dir, media);
+        for reserved in [false, true] {
+            if reserved {
+                fs::File::create_new(&partial)?;
+            }
+            let result =
+                publication::finish(&job.dir, media, &path, &mut job.intent, false, |_, work| {
+                    assert!(work.starts_with(&job.dir));
+                    fs::write(work, b"recording")?;
+                    fs::write(&partial, b"another writer")?;
+                    Ok(Recording {
+                        seconds: 3.,
+                        frames: None,
+                        start: None,
+                    })
+                });
+            assert!(result.is_err());
+            assert_eq!(fs::read(&partial)?, b"another writer");
+            assert!(!path.exists() && read_intent(&job.dir)?.output.is_none());
+            fs::remove_file(&partial)?;
+        }
         Ok(())
     }
 
