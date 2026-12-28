@@ -33,6 +33,16 @@ fn clock(seconds: f32) -> SharedString {
     format!("{}:{:02}", n / 60, n % 60).into()
 }
 
+fn reset_playback(ui: &Dashboard) {
+    ui.set_playback_ready(false);
+    ui.set_playback_error(Default::default());
+    ui.set_playing(false);
+    ui.set_muted(true);
+    ui.set_play_position(0.);
+    ui.set_clip_duration(0.);
+    ui.set_time_label("0:00 / 0:00".into());
+}
+
 fn desktop_only(ui: &Dashboard) {
     ui.set_message("This action needs the Windows app.".into());
 }
@@ -142,9 +152,10 @@ impl Preview {
             let store = self.0.global::<Store>();
             store.set_preview_id(Default::default());
             store.set_preview_frame(Default::default());
-        } else {
-            self.0.set_playing(false);
-            self.0.set_playback_ready(false);
+        } else if self.0.get_playback_ready() {
+            reset_playback(&self.0);
+            self.0
+                .set_playback_error("This sample video could not be played.".into());
         }
     }
 

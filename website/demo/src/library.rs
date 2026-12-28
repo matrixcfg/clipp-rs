@@ -129,7 +129,7 @@ impl Library {
         ui.global::<Store>().set_preview_frame(Image::default());
         ui.global::<Store>().set_player_fullscreen(false);
         ui.set_player_open(false);
-        ui.set_playback_ready(false);
+        reset_playback(&ui);
         ui.set_can_go_back(false);
     }
 
@@ -294,6 +294,17 @@ pub fn connect(ui: &Dashboard) {
         store.set_preview_has_audio(true);
         hover(&current);
     });
+    let weak = ui.as_weak();
+    store.on_retry_playback(move || {
+        let ui = weak.unwrap();
+        let store = ui.global::<Store>();
+        if ui.get_player_open()
+            && !store.get_selected_screenshot()
+            && !ui.get_playback_error().is_empty()
+        {
+            ui.invoke_open_clip(store.get_selected_clip().id, store.get_player_fullscreen());
+        }
+    });
     let lib = library.clone();
     ui.on_open_clip(move |id, fullscreen| {
         let items = lib.items.borrow();
@@ -303,6 +314,7 @@ pub fn connect(ui: &Dashboard) {
         let ui = lib.ui.unwrap();
         let store = ui.global::<Store>();
         let image = item.card.duration.is_empty();
+        reset_playback(&ui);
         store.set_preview_id(Default::default());
         store.set_preview_frame(Image::default());
         store.set_selected_clip(item.card.clone());
@@ -312,11 +324,11 @@ pub fn connect(ui: &Dashboard) {
         ui.set_can_go_back(true);
         ui.set_player_open(true);
         store.set_player_fullscreen(fullscreen);
-        ui.set_playback_ready(!image);
         ui.set_message(Default::default());
         if image {
             stop();
         } else {
+            ui.set_playback_ready(true);
             play(&id);
         }
     });

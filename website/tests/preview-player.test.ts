@@ -98,6 +98,28 @@ test('late failures cannot stop a replacement or a reopened copy of the same sam
   assert.equal(video.loop, false);
 });
 
+test('retrying the failed sample ignores the original play promise and animation frame', async (t) => {
+  const { player, video, controls, frames } = setup(t);
+  const pending = Promise.withResolvers<void>();
+  video.play.mock.mockImplementationOnce(() => pending.promise);
+  player.play('clip');
+  video.error = { code: 2 };
+  video.onerror!();
+  assert.equal(controls.failed.mock.callCount(), 1);
+
+  video.error = null;
+  player.play('clip');
+  pending.reject(new DOMException('', 'NotSupportedError'));
+  await Promise.resolve();
+  for (const frame of frames) frame(0);
+  t.mock.timers.tick(100);
+  assert.equal(video.play.mock.callCount(), 2);
+  assert.equal(controls.failed.mock.callCount(), 1);
+  assert.equal(controls.layout.mock.callCount(), 1);
+  assert.equal(controls.sync.mock.callCount(), 1);
+  assert.equal(video.hidden, false);
+});
+
 test('closing the player invalidates a pending manual play request', async (t) => {
   const { player, video, controls } = setup(t);
   player.play('clip');
