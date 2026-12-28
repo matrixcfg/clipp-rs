@@ -15,6 +15,11 @@ pub(super) struct Desktop {
 }
 
 impl Detector {
+    pub fn end_run(&mut self) {
+        self.desktop = Desktop::default();
+        self.reset_presence = true;
+    }
+
     pub(super) fn sample_source(&mut self, selector: Selector) -> Option<PathBuf> {
         if self.desktop.sharing != Some(selector) {
             self.desktop = Desktop::default();
@@ -32,6 +37,11 @@ impl Detector {
                 sharing: display,
                 ..Default::default()
             };
+        }
+        // A restart can resolve the same cached key before Discord sees an
+        // idle tick. Deliver the end of the old run once, even in that case.
+        if std::mem::take(&mut self.reset_presence) {
+            return None;
         }
         let (source, _, path) = self.sample.as_ref()?;
         if Some(*source) != selector {
@@ -52,18 +62,23 @@ impl Detector {
         if let (Some(process), Some(path)) = (&self.desktop.foreground, path)
             && let Some(game) = self.game(Some(path))
         {
-            // Metadata lookup is asynchronous. Never publish a stale result.
-            if process.executable().as_ref() != Some(path) {
-                self.desktop.foreground = None;
-                self.desktop.game = None;
-                return None;
-            }
-            let key = game.key.clone();
-            self.desktop.game = Some(PresenceGame {
-                process: self.desktop.foreground.take()?,
-                path: path.clone(),
-                key,
+            // The pinned process was verified after the foreground sample.
+            // Avoid resolving its Wine command line and path twice this tick.
+            let current = self.desktop.game.as_ref().is_some_and(|active| {
+                active.process.pid == process.pid && active.path == *path && active.key == game.key
             });
+            // Metadata lookup is asynchronous. A stale candidate cannot
+            // displace the game we just verified independently.
+            if current || process.executable().as_ref() != Some(path) {
+                self.desktop.foreground = None;
+            } else {
+                let key = game.key.clone();
+                self.desktop.game = Some(PresenceGame {
+                    process: self.desktop.foreground.take()?,
+                    path: path.clone(),
+                    key,
+                });
+            }
         }
         self.desktop.game.as_ref().map(|g| &g.key)
     }
@@ -82,7 +97,7 @@ mod tests {
     use std::{
         env,
         io::Read,
-        process::{self, Command, Stdio},
+        process::{self, Child, Command, Stdio},
         time::Instant,
     };
 
@@ -117,14 +132,10 @@ mod tests {
         key
     }
 
-    #[test]
-    fn display_presence_survives_focus_loss_but_not_process_exit() {
-        const CHILD: &str = "CLIPP_TEST_X11_GAME";
-        if env::var_os(CHILD).is_some() {
-            let _ = std::io::stdin().read(&mut [0]);
-            return;
-        }
-        let mut child = Command::new(env::current_exe().unwrap())
+    const CHILD: &str = "CLIPP_TEST_X11_GAME";
+
+    fn game_child() -> Child {
+        Command::new(env::current_exe().unwrap())
             .args([
                 "--exact",
                 "capture::games::tracking::linux::tests::display_presence_survives_focus_loss_but_not_process_exit",
@@ -133,7 +144,16 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
-            .unwrap();
+            .unwrap()
+    }
+
+    #[test]
+    fn display_presence_survives_focus_loss_but_not_process_exit() {
+        if env::var_os(CHILD).is_some() {
+            let _ = std::io::stdin().read(&mut [0]);
+            return;
+        }
+        let mut child = game_child();
         let mut d = Detector::new(PathBuf::new());
         let target = Some(display(1));
         assert!(d.presence_key(target).is_none());
@@ -152,6 +172,41 @@ mod tests {
         sample_game(&mut d, process::id(), "pilot");
         assert!(d.presence_key(target).is_none());
         assert_eq!(d.presence_key(target), Some(&key));
+    }
+
+    #[test]
+    fn an_exited_candidate_cannot_displace_a_verified_live_game() {
+        let mut d = Detector::new(PathBuf::new());
+        let target = Some(display(1));
+        assert!(d.presence_key(target).is_none());
+        let first = sample_game(&mut d, process::id(), "pilot");
+        assert_eq!(d.presence_key(target), Some(&first));
+
+        let mut other = game_child();
+        sample_game(&mut d, other.id(), "racer");
+        let pending = d.cache.pop_back().unwrap();
+        assert_eq!(d.presence_key(target), Some(&first));
+        assert!(other.wait().unwrap().success());
+        d.cache.push_back(pending);
+        assert_eq!(d.presence_key(target), Some(&first));
+        assert_eq!(d.presence_key(target), Some(&first));
+    }
+
+    #[test]
+    fn immediate_switch_to_a_cached_window_breaks_the_game_timer() {
+        let mut d = Detector::new(PathBuf::new());
+        let target = Some(display(1));
+        assert!(d.presence_key(target).is_none());
+        let game = sample_game(&mut d, process::id(), "pilot");
+        assert_eq!(d.presence_key(target), Some(&game));
+
+        // The controller stops and starts in a single command. Discord never
+        // observes an idle capture between these two runs.
+        d.end_run();
+        let window = Selector::Window(Ticket { xid: 5, id: 8 });
+        d.sample = Some((window, Instant::now(), Some(env::current_exe().unwrap())));
+        assert!(d.presence_key(Some(window)).is_none());
+        assert_eq!(d.presence_key(Some(window)), Some(&game));
     }
 
     #[test]

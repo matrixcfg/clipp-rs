@@ -351,7 +351,7 @@ impl Capture {
         };
         // A source switch can start the next run before the next Discord update.
         #[cfg(target_os = "linux")]
-        self.detector.presence_key(None);
+        self.detector.end_run();
         run.scan();
         let requested_end = run.position();
         let stop = run.encoder.finish();

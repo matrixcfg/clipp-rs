@@ -220,15 +220,19 @@ impl Desktop {
 
 // A directory descriptor stays bound to this process even after Linux reuses
 // the PID. Both the initial sample and later Discord checks use that descriptor.
-pub(in crate::capture) struct WindowProcess(File);
+pub(in crate::capture) struct WindowProcess {
+    directory: File,
+    pub pid: u32,
+}
 
 impl WindowProcess {
     pub(in crate::capture) fn open(pid: u32) -> Option<Self> {
-        File::open(format!("/proc/{pid}")).ok().map(Self)
+        let directory = File::open(format!("/proc/{pid}")).ok()?;
+        Some(Self { directory, pid })
     }
 
     pub(in crate::capture) fn executable(&self) -> Option<PathBuf> {
-        let link = readlinkat(&self.0, "exe", Vec::new()).ok()?;
+        let link = readlinkat(&self.directory, "exe", Vec::new()).ok()?;
         let exe = PathBuf::from(OsString::from_vec(link.into_bytes()));
         let name = exe.file_name()?.to_str()?;
         if matches!(
@@ -240,7 +244,7 @@ impl WindowProcess {
             use std::io::Read;
             let mut args = Vec::new();
             let cmdline = openat(
-                &self.0,
+                &self.directory,
                 "cmdline",
                 OFlags::RDONLY | OFlags::CLOEXEC,
                 Mode::empty(),

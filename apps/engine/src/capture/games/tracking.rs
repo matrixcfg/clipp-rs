@@ -28,6 +28,8 @@ pub(in crate::capture) struct Detector {
     desktop: windows::Desktop,
     #[cfg(target_os = "linux")]
     desktop: linux::Desktop,
+    #[cfg(target_os = "linux")]
+    reset_presence: bool,
     cache: VecDeque<(PathBuf, Instant, Option<Game>)>,
     sample: Option<(Selector, Instant, Option<PathBuf>)>,
 }
@@ -41,6 +43,8 @@ impl Detector {
             discard_lookup: false,
             revision: 0,
             desktop: Default::default(),
+            #[cfg(target_os = "linux")]
+            reset_presence: false,
             cache: VecDeque::new(),
             sample: None,
         }
