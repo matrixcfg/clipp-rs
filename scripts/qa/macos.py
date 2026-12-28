@@ -98,10 +98,8 @@ def exercise(bin_dir, home):
     env = dict(os.environ, HOME=str(home), CLIPP_SCOPE=scope)
     library = home / "Library/Application Support/clipp-rs-tests" / scope
     runtime = Path(f"/tmp/clipp-rs-{os.getuid()}-{scope}")
-    runtime.mkdir(mode=0o700)
     engine = bin_dir / "clipp-engine"
     dashboard = bin_dir / "clipp-dashboard"
-    missing, game = prepare(home, library, bin_dir / "ffmpeg")
 
     def command(op, **payload):
         result = sp.run([engine, "--command", json.dumps(dict(op=op, **payload))],
@@ -127,9 +125,11 @@ def exercise(bin_dir, home):
             raise RuntimeError(state["failed"])
         return state if state == "exported" or "saved" in state else None
 
-    recorder = None
-    app = sp.Popen([dashboard, "--software-rendering"], env=env)
+    app = recorder = None
+    runtime.mkdir(mode=0o700)
     try:
+        missing, game = prepare(home, library, bin_dir / "ffmpeg")
+        app = sp.Popen([dashboard, "--software-rendering"], env=env)
         status = wait(ready, "Dashboard or recorder did not start", 60)
         pid = status["pid"]
         assert Path(status["capture"]["library_folder"]).samefile(library)
@@ -317,7 +317,7 @@ def exercise(bin_dir, home):
                 command("quit")
             except (RuntimeError, ValueError, sp.SubprocessError):
                 pass
-        if app.poll() is None:
+        if app is not None and app.poll() is None:
             app.terminate()
             app.wait(timeout=10)
         if recorder and recorder.poll() is None:

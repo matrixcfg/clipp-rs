@@ -117,6 +117,10 @@ updates and Discord. Choose **Settings → General → Quit clipp-rs** when done
 Keep the dashboard and recorder together. Do not start a development build
 against an existing library.
 
+Run `python3 -B -m unittest scripts.tests.test_macos_package` to check package
+notices, update keys and QA cleanup with temporary files and stand-in tools.
+This check needs Bash and Python 3 and skips signing and desktop launches.
+
 On a **disposable graphical Mac** run the native and packaged checks. The
 window test shares one of two generated windows owned by the test. The menu
 test invokes the recorder's own items without registering global shortcuts.

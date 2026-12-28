@@ -20,13 +20,26 @@ esac
 output=${1:-dist/macos}
 prepared=target/macos/prepared.app
 product=target/macos/clipp-rs.app
+# Preserve the relative links in NOTICE.md alongside the original flat resources.
+notice_files=(
+    assets/logo-notice.txt assets/fonts/OFL.txt assets/icons/LICENSE
+    docs/media-tools.md packaging/macos/FFmpeg.txt packaging/windows/NSIS-COPYING.txt
+)
 if [[ $step == --verify ]]; then
     version=$(node scripts/release.mjs version)
     test "$(plutil -extract ClippVersion raw -o - "$product/Contents/Info.plist")" = "$version"
     codesign --verify --deep --strict --verbose=2 "$product"
     hdiutil verify "$output/clipp-rs-$version-macos-$arch.dmg"
     bin="$product/Contents/MacOS"
-    test "$("$bin/clipp-engine" --update-public-key)" = "$(node scripts/release.mjs public-key)"
+    embedded_key=$("$bin/clipp-engine" --update-public-key)
+    expected_key=$(node scripts/release.mjs public-key)
+    if [[ ! $embedded_key =~ [^[:space:]] || $embedded_key != "$expected_key" ]]; then
+        echo "Missing or mismatched update public key" >&2
+        exit 1
+    fi
+    for file in NOTICE.md "${notice_files[@]}"; do
+        cmp "$file" "$product/Contents/Resources/$file"
+    done
     CLIPP_SCOPE=package-check "$bin/clipp-engine" --check-application
     exit 0
 fi
@@ -68,6 +81,10 @@ if [[ $step == --prepare ]]; then
     iconutil -c icns -o "$resources/clipp.icns" "$icons"
 
     install -m644 LICENSE.md NOTICE.md assets/fonts/OFL.txt assets/logo-notice.txt "$resources/"
+    for file in "${notice_files[@]}"; do
+        mkdir -p "$resources/${file%/*}"
+        install -m644 "$file" "$resources/$file"
+    done
     bash scripts/fetch-media-macos.sh --resources "$resources"
     for tool in clipp-engine clipp-dashboard; do
         install -m755 "${CARGO_TARGET_DIR:-target}/release/$tool" "$bin/$tool"
