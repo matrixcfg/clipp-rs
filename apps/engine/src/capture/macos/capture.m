@@ -140,7 +140,9 @@ int64_t clipp_capture_now(void) {
     config.width = [_settings[@"width"] unsignedIntegerValue];
     config.height = [_settings[@"height"] unsignedIntegerValue];
     config.minimumFrameInterval = CMTimeMake(1, [_settings[@"fps"] intValue]);
-    config.queueDepth = 3;
+    // Leave room for another delivery alongside the current, pending and
+    // latest surfaces when VideoToolbox is catching up.
+    config.queueDepth = [_settings[@"hardware"] boolValue] ? 4 : 3;
     config.scalesToFit = YES;
     config.preservesAspectRatio = YES;
     config.ignoreShadowsSingleWindow = YES;
@@ -228,7 +230,10 @@ int clipp_capture_write(void *context, int fd, char *error) {
         if (failure) return clipp_failure(error, failure);
         CLVideoFrame frame = [screen snapshot];
         if (!frame.image) return clipp_failure(error, @"The selected source stopped providing frames");
-        int result = [screen.writer writeFrame:frame to:fd error:error];
+        // Release an unselected snapshot before the encoder or pipe can block.
+        CMTime pts = kCMTimeInvalid;
+        frame = [screen.writer selectFrame:frame at:&pts];
+        int result = [screen.writer writeFrame:frame at:pts to:fd error:error];
         // Positive values are errno. Only a writer failure (-2) can retry
         // the first frame with a different encoder on this same source.
         return result < 0 ? -2 : result;

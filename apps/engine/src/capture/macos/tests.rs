@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn clipp_png_fixture(fd: i32) -> bool;
     fn clipp_frame_status_fixture(context: *mut std::ffi::c_void) -> bool;
     fn clipp_video_timing_fixture(blocked: bool) -> bool;
+    fn clipp_sustained_lag_fixture() -> bool;
 }
 
 #[test]
@@ -40,6 +41,12 @@ fn delayed_video_worker_never_backdates_a_new_scene() {
 fn blocked_video_write_repeats_the_last_eligible_scene() {
     // SAFETY: the fixture simulates a stall without blocking or opening a stream.
     assert!(unsafe { clipp_video_timing_fixture(true) });
+}
+
+#[test]
+fn sustained_video_lag_advances_without_backdating() {
+    // SAFETY: synthetic host times and surface identities only.
+    assert!(unsafe { clipp_sustained_lag_fixture() });
 }
 
 #[test]

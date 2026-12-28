@@ -165,18 +165,24 @@ This keeps the strict `status.settings` schema readable by older dashboards.
 2. **Capture.** [ScreenCaptureKit](../apps/engine/src/capture/macos/capture.m)
    resolves the chosen display or a desktop-independent window and retains
    the latest pixel buffer. A static surface can reuse its last frame.
+   Streams that can use VideoToolbox allow up to four surfaces so capture can
+   continue while the writer holds a current and a future frame.
    Stopped, blank and suspended streams end capture. A one-shot screenshot
    uses the same filter with SCScreenshotManager and ImageIO.
 3. **Encode.** [VideoToolbox](../apps/engine/src/capture/macos/encoding.m)
    consumes NV12 surfaces directly. HDR uses a 10-bit conversion surface.
    The hardware session emits ordered H.264 or HEVC access units and forces a
-   keyframe each second. FFmpeg assigns timestamps and muxes the segments.
+   keyframe each second. The writer selects by publication time. If it falls
+   behind, it keeps one future frame until eligible and can skip intermediate
+   updates. FFmpeg assigns timestamps and muxes the segments.
    Automatic mode can retry an encoder failure using raw video and software
    encoding on the same input. A lost source ends the run.
 4. **Mix.** [Audio](../apps/engine/src/capture/macos/audio.m) uses the
    selected microphone and either system sound or individual application
    filters. Changing application owners replaces the matching audio tap.
-   The host clock aligns both PCM tracks to the first video frame.
+   Both PCM tracks start at the hardware worker's initial snapshot. Software
+   encoding starts PCM at the first raw write because FFmpeg timestamps raw
+   frames on arrival.
    [Unix audio](../apps/engine/src/capture/unix/audio.rs) supplies the mix,
    optional separate AAC tracks and microphone filters to the same muxer.
 

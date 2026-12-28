@@ -71,7 +71,7 @@ fn feed(
     stop: Receiver<()>,
 ) -> Result<()> {
     #[cfg(target_os = "macos")]
-    let origin = input.start_clock();
+    let origin = input.start_clock(compressed);
     #[cfg(not(target_os = "macos"))]
     let origin = Instant::now();
     let mut index = 0u64;

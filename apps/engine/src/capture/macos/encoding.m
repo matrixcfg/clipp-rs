@@ -84,6 +84,7 @@ typedef struct {
     CMTime origin;
     int64_t index;
     CLVideoFrame held;
+    CLVideoFrame pending;
 } CLVideoClock;
 
 static CLVideoClock video_clock(CMTime origin, CLVideoFrame first) {
@@ -95,11 +96,20 @@ static CLVideoClock video_clock(CMTime origin, CLVideoFrame first) {
 static CLVideoFrame next_frame(CLVideoClock *clock, CLVideoFrame latest, int32_t fps, CMTime *pts) {
     *pts = CMTimeMake(clock->index++, fps);
     CMTime published = CMTimeSubtract(latest.published, clock->origin);
-    CLVideoFrame current = CMTimeCompare(published, *pts) <= 0 ? latest : clock->held;
-    // Keep only the newest surface already eligible for the next slot.
-    // This also handles a stream publishing just after every deadline.
-    if (CMTimeCompare(published, CMTimeMake(clock->index, fps)) <= 0) clock->held = latest;
-    return current;
+    if (CMTimeCompare(published, *pts) <= 0) {
+        clock->held = latest;
+        clock->pending = (CLVideoFrame){0};
+    } else {
+        // If every new delivery is several slots ahead, keep one future
+        // frame until its turn. Replacing it on each write can freeze video.
+        if (clock->pending.image &&
+            CMTimeCompare(CMTimeSubtract(clock->pending.published, clock->origin), *pts) <= 0) {
+            clock->held = clock->pending;
+            clock->pending = (CLVideoFrame){0};
+        }
+        if (!clock->pending.image) clock->pending = latest;
+    }
+    return clock->held;
 }
 
 @implementation CLVideoWriter {
@@ -211,14 +221,13 @@ static CLVideoFrame next_frame(CLVideoClock *clock, CLVideoFrame latest, int32_t
     if (_session) _clock = video_clock(origin, frame);
 }
 
-- (int)writeFrame:(CLVideoFrame)frame to:(int)fd error:(char *)error {
-    CMTime pts = kCMTimeInvalid;
-    if (_session) {
-        frame = next_frame(&_clock, frame, _fps, &pts);
-        if (!frame.image) return clipp_failure(error, @"Missing previous video frame");
-    }
-    // The next slot may already hold a different surface. Keep this one
-    // alive for the entire synchronous use of the borrowed pixel buffer.
+- (CLVideoFrame)selectFrame:(CLVideoFrame)latest at:(CMTime *)pts {
+    return _session ? next_frame(&_clock, latest, _fps, pts) : latest;
+}
+
+- (int)writeFrame:(CLVideoFrame)frame at:(CMTime)pts to:(int)fd error:(char *)error {
+    if (!frame.image) return clipp_failure(error, @"Missing previous video frame");
+    // Keep the borrowed pixel buffer alive throughout the synchronous write.
     __attribute__((objc_precise_lifetime)) id surface = frame.image;
     CVPixelBufferRef image = (__bridge CVPixelBufferRef)surface;
     if (CVPixelBufferGetWidth(image) != (size_t)_width ||
@@ -309,5 +318,29 @@ bool clipp_first_frame_fixture(int64_t start, int64_t change) {
             }
         }
         return true;
+    }
+}
+
+bool clipp_sustained_lag_fixture(void) {
+    @autoreleasepool {
+        CLVideoFrame first = { [NSObject new], 1, CMTimeMake(0, 10) };
+        CLVideoClock clock = video_clock(first.published, first);
+        CMTime pts;
+        next_frame(&clock, first, 10, &pts);
+        // Every write sees a newer surface three slots ahead. At slot four
+        // the first deferred update must appear, followed by continued motion.
+        int64_t previous = 0;
+        for (int i = 1; i <= 19; ++i) {
+            CLVideoFrame latest = { [NSObject new], (uint64_t)i + 4, CMTimeMake(i + 3, 10) };
+            CLVideoFrame frame = next_frame(&clock, latest, 10, &pts);
+            int64_t shown = frame.published.value;
+            if (!frame.image || pts.value != i || frame.sequence != (uint64_t)shown + 1 ||
+                shown < previous || shown > i || (i >= 4 && i - shown >= 3)) return false;
+            previous = shown;
+        }
+        // Once caught up, immediately prefer an eligible live update.
+        CLVideoFrame live = { [NSObject new], 24, CMTimeMake(23, 10) };
+        for (int i = 20; i < 23; ++i) next_frame(&clock, live, 10, &pts);
+        return next_frame(&clock, live, 10, &pts).image == live.image;
     }
 }

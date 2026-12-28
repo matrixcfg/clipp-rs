@@ -69,6 +69,7 @@ fn options(s: &Settings, game: Option<&Path>) -> Result<CString> {
     let values = json!({
         "width": s.width, "height": s.height, "fps": s.fps, "bitrate": s.bitrate_kbps * 1000,
         "codec": encoding.format.codec(), "hdr": encoding.format.hdr(), "fast": encoding.performance,
+        "hardware": super::encoding::candidates(s).contains(&"videotoolbox"),
         "cursor": s.recording_options.unwrap_or_default().capture_cursor,
         "system": s.desktop_audio == "default",
         "applications": prefs.filter(|_| apps).map(|p| &p.applications),
@@ -130,20 +131,19 @@ impl Input {
         Ok(())
     }
 
-    pub(in crate::capture) fn start_clock(&self) -> super::audio::VideoEpoch {
+    pub(in crate::capture) fn start_clock(&self, compressed: bool) -> super::audio::VideoEpoch {
         let _writer = self.writer.lock().unwrap();
         // SAFETY: the guard gives us exclusive access to the configured writer.
         let origin = unsafe { clipp_capture_start(self.context()) };
-        self.clock.start(origin)
+        self.clock.start(origin, compressed)
     }
 
-    pub(in crate::capture) fn write_frame(
-        &self,
-        pipe: &mut ChildStdin,
-        _first: bool,
-    ) -> Result<()> {
+    pub(in crate::capture) fn write_frame(&self, pipe: &mut ChildStdin, first: bool) -> Result<()> {
         let _writer = self.writer.lock().unwrap();
         let mut error = [0; 512];
+        if first {
+            self.clock.first_write(super::audio::now);
+        }
         // SAFETY: the descriptor is exclusively borrowed for this synchronous write.
         match unsafe { clipp_capture_write(self.context(), pipe.as_raw_fd(), error.as_mut_ptr()) } {
             0 => Ok(()),

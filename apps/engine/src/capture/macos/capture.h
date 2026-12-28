@@ -42,7 +42,8 @@ typedef struct {
 - (instancetype)initWithSettings:(NSDictionary *)settings hardware:(BOOL)hardware
                            error:(char *)error;
 - (void)startAt:(CMTime)origin frame:(CLVideoFrame)frame;
-- (int)writeFrame:(CLVideoFrame)frame to:(int)fd error:(char *)error;
+- (CLVideoFrame)selectFrame:(CLVideoFrame)latest at:(CMTime *)pts;
+- (int)writeFrame:(CLVideoFrame)frame at:(CMTime)pts to:(int)fd error:(char *)error;
 @end
 
 @interface CLCaptureAudio : NSObject <SCStreamOutput>
