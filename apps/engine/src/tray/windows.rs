@@ -86,10 +86,50 @@ fn native(chord: Chord) -> (u32, u32) {
     };
     (mods, key)
 }
-fn hotkey_action(keys: &Keys, id: WPARAM, chord: LPARAM) -> u32 {
-    // A provisional registration can leave a message queued after rollback.
-    let slot = id.wrapping_sub(1);
-    let Some(Some(binding)) = keys.get(slot) else {
+
+#[derive(Clone, Copy)]
+struct Hotkeys {
+    keys: Keys,
+    id_block: usize,
+    changes_since_drain: usize,
+}
+
+impl Hotkeys {
+    fn new(keys: Keys) -> Self {
+        Self {
+            keys,
+            id_block: 0,
+            changes_since_drain: 0,
+        }
+    }
+
+    fn id(&self, slot: usize) -> i32 {
+        (self.id_block * self.keys.len() + slot + 1) as i32
+    }
+
+    fn edit(&self, keys: Keys) -> Option<(Self, Self)> {
+        // Reserve distinct application IDs for both the attempt and any rollback.
+        // Until the queue empties, even a failed registration can have messages in it.
+        let blocks = 0xbfff / self.keys.len();
+        if self.changes_since_drain + 2 >= blocks {
+            return None;
+        }
+        let advance = |n, keys| Self {
+            keys,
+            id_block: (self.id_block + n) % blocks,
+            changes_since_drain: self.changes_since_drain + n,
+        };
+        Some((advance(1, keys), advance(2, self.keys)))
+    }
+
+    fn queue_drained(&mut self) {
+        self.changes_since_drain = 0;
+    }
+}
+
+fn hotkey_action(active: &Hotkeys, id: WPARAM, chord: LPARAM) -> u32 {
+    let slot = id.wrapping_sub(active.id(0) as usize);
+    let Some(Some(binding)) = active.keys.get(slot) else {
         return 0;
     };
     let (mods, key) = native(*binding);
@@ -100,17 +140,17 @@ fn hotkey_action(keys: &Keys, id: WPARAM, chord: LPARAM) -> u32 {
     }
     [2, 3, 5, 6, 7, 8][slot]
 }
-fn replace(hwnd: HWND, keys: Keys) -> Result<()> {
-    for i in 1..=keys.len() as i32 {
-        unsafe { UnregisterHotKey(hwnd, i) };
+fn replace(hwnd: HWND, old: Hotkeys, new: Hotkeys) -> Result<()> {
+    for i in 0..old.keys.len() {
+        unsafe { UnregisterHotKey(hwnd, old.id(i)) };
     }
-    for (i, key) in keys.into_iter().enumerate() {
+    for (i, key) in new.keys.into_iter().enumerate() {
         if let Some((mods, k)) = key.map(native)
-            && unsafe { RegisterHotKey(hwnd, i as i32 + 1, mods, k) } == 0
+            && unsafe { RegisterHotKey(hwnd, new.id(i), mods, k) } == 0
         {
             for j in 0..i {
                 unsafe {
-                    UnregisterHotKey(hwnd, j as i32 + 1);
+                    UnregisterHotKey(hwnd, new.id(j));
                 }
             }
             let action = [
@@ -257,7 +297,7 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
             Shell_NotifyIconW(NIM_SETVERSION, &data);
             let _watch = observed.watch_on_message_thread(hwnd);
             let _ = ready.send(Ok(hwnd as isize));
-            let mut keys = Keys::default();
+            let mut active = Hotkeys::new(Keys::default());
             let mut msg = MSG::default();
             loop {
                 match pending.next() {
@@ -266,7 +306,9 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
                         break;
                     }
                     Some(Command::Bind(edit)) => {
-                        if let Some(error) = edit.apply(&mut keys, |new| replace(hwnd, new)) {
+                        if let Some(error) =
+                            edit.apply(&mut active, |old, new| replace(hwnd, old, new))
+                        {
                             let _ = events.try_send(Event::Notice(error));
                         }
                     }
@@ -299,11 +341,12 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
                 }
                 // Keep hotkeys and window lifetime callbacks moving during bursts of commands.
                 if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
+                    active.queue_drained();
                     continue;
                 }
                 let action = match msg.message {
                     WM_QUIT => break,
-                    WM_HOTKEY => hotkey_action(&keys, msg.wParam, msg.lParam),
+                    WM_HOTKEY => hotkey_action(&active, msg.wParam, msg.lParam),
                     WM_COMMAND => msg.wParam as u32 & 0xffff,
                     SHOW_MENU => {
                         let state = *current.lock().unwrap();
@@ -357,15 +400,15 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
 
 #[test]
 fn function_key_maps_to_win32_registration() {
-    let keys = super::validate("F7", "Ctrl+Alt+F8", "", "").unwrap();
+    let active = Hotkeys::new(super::validate("F7", "Ctrl+Alt+F8", "", "").unwrap());
     let mods = MOD_CONTROL | MOD_ALT;
-    assert_eq!(native(keys[1].unwrap()), (mods | MOD_NOREPEAT, 119));
+    assert_eq!(native(active.keys[1].unwrap()), (mods | MOD_NOREPEAT, 119));
     let chord = (119 << 16) | mods as LPARAM;
-    assert_eq!(hotkey_action(&keys, 2, chord), 3);
-    assert_eq!(hotkey_action(&keys, 2, chord | MOD_NOREPEAT as LPARAM), 3);
-    assert_eq!(hotkey_action(&keys, 2, chord ^ MOD_ALT as LPARAM), 0);
+    assert_eq!(hotkey_action(&active, 2, chord), 3);
+    assert_eq!(hotkey_action(&active, 2, chord | MOD_NOREPEAT as LPARAM), 3);
+    assert_eq!(hotkey_action(&active, 2, chord ^ MOD_ALT as LPARAM), 0);
     for id in [0, 1, 3, 7, usize::MAX] {
-        assert_eq!(hotkey_action(&keys, id, chord), 0);
+        assert_eq!(hotkey_action(&active, id, chord), 0);
     }
 }
 
