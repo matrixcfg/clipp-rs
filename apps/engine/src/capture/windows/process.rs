@@ -55,7 +55,6 @@ pub(in crate::capture) struct Encoder {
     _guard: OwnedHandle,
     audio: Option<Audio>,
     pub progress: Arc<Mutex<Progress>>,
-    progress_interval: f64,
     origin: Instant,
     cutoff: StopClock,
     pub name: String,
@@ -99,7 +98,7 @@ impl Encoder {
         settings: &Settings,
         source: &Selector,
         name: &str,
-        initial_game: Option<std::path::PathBuf>,
+        initial_game: Option<&Path>,
     ) -> Result<Self> {
         let cutoff = StopClock::open(dir, true)?;
         let origin = Instant::now();
@@ -114,12 +113,11 @@ impl Encoder {
             .stdout(Stdio::null());
         let mut child = cmd.spawn().context("Launching native capture worker")?;
         let guard = supervise(&mut child)?;
-        let progress = Progress::watch(child.stderr.take().unwrap());
+        let progress = Progress::watch(child.stderr.take().unwrap(), settings.fps);
         let mut encoder = Self {
             child,
             _guard: guard,
             progress,
-            progress_interval: (1.0 / f64::from(settings.fps)).max(0.35),
             origin,
             cutoff,
             audio: None,
@@ -131,7 +129,7 @@ impl Encoder {
                 settings,
                 config.tracks,
                 origin,
-                initial_game,
+                initial_game.map(Path::to_owned),
             )?);
         }
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -151,15 +149,6 @@ impl Encoder {
         }
     }
 
-    pub fn position(&self) -> f64 {
-        self.progress
-            .lock()
-            .unwrap()
-            .position(self.progress_interval)
-    }
-    pub fn message(&self) -> String {
-        self.progress.lock().unwrap().message()
-    }
     pub fn input_error(&self) -> Option<String> {
         self.audio.as_ref()?.failure.lock().unwrap().take()
     }

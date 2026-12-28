@@ -238,7 +238,8 @@ pub(crate) fn run() -> Result<()> {
     let (events, rx) = mpsc::sync_channel(32);
     let tray = tray::spawn(events.clone())?;
     let (mut settings, source_notice) = restore_settings(&root)?;
-    let prefs = settings.preferences.clone().unwrap_or_default();
+    let defaults = clipp_protocol::Preferences::default();
+    let prefs = settings.preferences.as_ref().unwrap_or(&defaults);
     let mut storage_notice = None;
     let library_root = match prefs.library_folder.as_deref() {
         Some(folder) if folder.is_dir() => {
@@ -405,11 +406,10 @@ pub(crate) fn run() -> Result<()> {
                 engine.note(message);
             }
             action => {
-                let save = Command::Save {
-                    seconds: engine.replay_length(),
-                };
                 let result = match action {
-                    Event::Save => engine.command(save),
+                    Event::Save => engine.command(Command::Save {
+                        seconds: engine.replay_length(),
+                    }),
                     Event::AlternateReplay => engine
                         .capture
                         .save(

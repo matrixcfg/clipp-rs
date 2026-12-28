@@ -270,8 +270,9 @@ impl Engine {
             self.collect();
             let e = super::replay::restart_failed(&self.root, &mut self.settings, e);
             if state.active && self.settings.replay_enabled {
-                let (old, _) = super::effective(&self.settings, self.selected_window.as_deref());
-                let _ = self.capture.start(&old, self.selected_window.as_deref());
+                let _ = self
+                    .capture
+                    .start(&old_capture, self.selected_window.as_deref());
             }
             return Err(e);
         }
