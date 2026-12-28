@@ -69,10 +69,12 @@ It looks up the Steam ID or, on Windows, the Epic ID locally, falling back to a
 unique executable match for the current platform. Only a matched catalog entry can supply the public game name
 and artwork. The recorder keeps local paths and custom names private.
 
-For display capture, the detector retains a handle to the last recognized
-game process for Discord. It checks for exit without blocking and drops the
-handle when sharing stops or the capture target changes. Clip attribution
-and game presets continue to use the current capture sample.
+For display capture, the detector tracks the last recognized game process
+for Discord. Windows checks a process handle for exit. On macOS the detector
+verifies the PID, launch time and executable path even when the game has no
+visible windows. Stopping sharing or changing targets clears the tracked
+game. Clip attribution and game presets continue to use the current capture
+sample.
 
 The [catalog](../apps/engine/src/discord/catalog.rs) loads on demand while
 Discord is connected. Its public endpoint is undocumented. The worker keeps

@@ -14,6 +14,7 @@ pub(crate) use super::unix::available_space;
 pub(super) use super::unix::{Encoder, source_failure};
 pub(super) use encoding::{candidates, command};
 pub(super) use input::Input;
+pub(super) use target::Window;
 pub(crate) use target::{Binding, GameFinder, Selector, WindowOffers};
 
 pub(crate) fn replay_policy() -> super::ReplayPolicy {

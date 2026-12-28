@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -26,6 +28,10 @@ pub(in crate::capture) struct Detector {
     revision: u64,
     #[cfg(windows)]
     desktop: windows::Desktop,
+    #[cfg(target_os = "macos")]
+    desktop: macos::Desktop,
+    #[cfg(target_os = "macos")]
+    reset_presence: bool,
     cache: VecDeque<(PathBuf, Instant, Option<Game>)>,
     sample: Option<(Selector, Instant, Option<PathBuf>)>,
 }
@@ -38,8 +44,10 @@ impl Detector {
             presets: BTreeMap::new(),
             discard_lookup: false,
             revision: 0,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             desktop: Default::default(),
+            #[cfg(target_os = "macos")]
+            reset_presence: false,
             cache: VecDeque::new(),
             sample: None,
         }
@@ -63,7 +71,7 @@ impl Detector {
 
     fn invalidate(&mut self) {
         self.cache.clear();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             self.desktop = Default::default();
         }
