@@ -89,46 +89,54 @@ pub(super) fn finish(
     path: &Path,
     intent: &mut Intent,
     session: bool,
-    remux: impl FnOnce(&Intent) -> Result<(TempPath, Recording)>,
+    remux: impl Fn(&Intent, &Path) -> Result<Recording>,
 ) -> Result<()> {
     let media = path.parent().context("Missing media directory")?;
-    let (staged, file, meta, last_ms) = if let Some(meta) = optional_metadata(path)? {
-        ensure!(
-            meta.is_file() && meta.len() > 0,
-            "Invalid existing recording"
-        );
-        let file = open_final(path)?;
-        let last_ms = if let Some(output) = &intent.output {
-            output.verify(file.as_file())?;
-            output.last_ms
-        } else {
-            verify_legacy(job, tools, path, &meta, remux(intent)?)?
-        };
-        (None, file, meta, last_ms)
-    } else {
+    let mut staged = None;
+    let mut generated = None;
+    if optional_metadata(path)?.is_none() {
         let partial = partial_path(job, media);
-        let (mut temp, last_ms) = if let Some(output) = &intent.output {
-            // A crash between checkpoint and rename can leave the only
-            // complete recording here. Never truncate it or replace its proof.
-            let temp = if let Some(meta) = optional_metadata(&partial)? {
-                ensure!(meta.is_file(), "Invalid recording partial");
-                let mut temp = TempPath::try_from_path(partial)?;
+        // A crash can leave the only complete MP4 here even before the
+        // checkpoint. Only arm cleanup for a file created by this attempt.
+        let temp = if optional_metadata(&partial)?.is_some() {
+            let mut temp = TempPath::try_from_path(partial)?;
+            temp.disable_cleanup(true);
+            temp
+        } else {
+            fs::File::create_new(&partial)?;
+            let mut temp = TempPath::try_from_path(partial)?;
+            generated = Some(remux(intent, &temp)?);
+            if intent.output.is_none() {
                 temp.disable_cleanup(true);
-                temp
-            } else {
-                remux(intent)?.0
-            };
-            (temp, output.last_ms)
-        } else {
-            let (temp, recording) = remux(intent)?;
-            (temp, last_timestamp(recording.seconds))
+            }
+            temp
         };
-        let file = Handle::from_file(fs::File::open(&temp)?)?;
-        let meta = file.as_file().metadata()?;
-        ensure!(meta.len() > 0, "Empty recording");
-        if let Some(output) = &intent.output {
-            output.verify(file.as_file())?;
-        } else {
+        staged = Some(temp);
+    }
+
+    let source = staged.as_deref().unwrap_or(path);
+    let meta = fs::symlink_metadata(source)?;
+    ensure!(meta.is_file() && meta.len() > 0, "Invalid recording");
+    let file = if staged.is_some() {
+        Handle::from_file(fs::File::open(source)?)?
+    } else {
+        open_final(source)?
+    };
+    let last_ms = if let Some(output) = &intent.output {
+        output.verify(file.as_file())?;
+        output.last_ms
+    } else if let Some(recording) = generated {
+        last_timestamp(recording.seconds)
+    } else {
+        // Never reuse the partial name for a comparison. The reference
+        // belongs to the job and can be discarded on any failure.
+        let reference = NamedTempFile::new_in(job)?.into_temp_path();
+        let expected = remux(intent, &reference)?;
+        verify_legacy(job, tools, source, &meta, (reference, expected))?
+    };
+    if let Some(temp) = &mut staged {
+        temp.disable_cleanup(true);
+        if intent.output.is_none() {
             intent.output = Some(Output {
                 bytes: meta.len(),
                 sha256: digest(file.as_file())?,
@@ -137,9 +145,7 @@ pub(super) fn finish(
             intent.bookmarks_published = false;
             persist(job, intent)?;
         }
-        temp.disable_cleanup(true);
-        (Some(temp), file, meta, last_ms)
-    };
+    }
 
     let sidecar = path.with_extension("bookmarks.json");
     let marks = if session {
@@ -198,6 +204,7 @@ impl Bookmarks {
             );
             if confirmed {
                 // User edits are authoritative only after confirmed publication.
+                crate::storage::Library::verify_bookmarks(path, last_ms.saturating_add(1))?;
                 return Ok(None);
             }
         }

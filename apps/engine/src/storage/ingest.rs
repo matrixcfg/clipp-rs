@@ -125,6 +125,14 @@ impl Library {
         if kind != genre {
             return Err("Recording filename and kind disagree".into());
         }
+        // A startup scan can race capture recovery. Until the export job
+        // is retired, this name may belong to a conflicting MP4 and must
+        // not become eligible for budget eviction.
+        match fs::symlink_metadata(self.root.join("spool/jobs").join(id)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.to_string()),
+            Ok(_) => return Err("Recording is pending capture verification".into()),
+        }
         let path = self.root.join("media").join(filename);
         if self.has_clip(id)? {
             self.try_thumbnail(id, &path);

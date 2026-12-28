@@ -117,7 +117,13 @@ retry. If a pinned segment differs from the original, recovery keeps both.
 
 An interruption before the final rename can leave a complete `.partial`
 file. Recovery verifies it against the saved digest before publication.
-Verified recordings can recover missing bookmarks without remuxing. A
-conflict before bookmark publication is confirmed keeps the journal for
-retry. Older jobs without a digest need temporary space for a reference
-MP4 so recovery can compare their streams, packets and video seek points.
+If the recorder stopped before saving the digest, or the job predates
+checkpoints, recovery remuxes a separate reference MP4. It compares
+streams, packets and video seek points, keeping the existing file and
+segments if it cannot verify a match. This needs space for another copy.
+
+Verified recordings can recover missing bookmarks without remuxing.
+Recovery keeps the journal if an existing bookmark file conflicts with
+an unconfirmed save or if the library cannot read all the saved marks.
+It preserves valid edits made after publication. The library waits for
+the capture job to finish before indexing a newly discovered recording.

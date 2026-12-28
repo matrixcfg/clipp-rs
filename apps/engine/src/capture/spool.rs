@@ -497,7 +497,7 @@ fn export_with_capacity(
         &final_path,
         &mut spec,
         kind == "session",
-        |spec| remux(job, tools, media, free, spec, duration),
+        |spec, target| remux(job, tools, target, free, spec, duration),
     )
     .context("Cannot verify or publish recording. Saved segments are retained")?;
     Ok((final_path, kind.into()))
@@ -506,11 +506,11 @@ fn export_with_capacity(
 fn remux(
     job: &Path,
     tools: &Path,
-    media: &Path,
+    target: &Path,
     free: u64,
     spec: &Intent,
     duration: f64,
-) -> Result<(tempfile::TempPath, Recording)> {
+) -> Result<Recording> {
     let segments = Segments::on_disk(job)?;
     // Both segment formats retain one clock across cuts.
     let fragmented = segments == Segments::Fragmented;
@@ -534,24 +534,10 @@ fn remux(
     writeln!(list, "#EXT-X-ENDLIST")?;
     list.flush()?;
     drop(list);
-    let temp_path = partial_path(job, media);
-    // Only an unfinished remux without a checkpoint may be discarded.
-    let mut free = free;
-    if let Some(meta) = optional_metadata(&temp_path)? {
-        ensure!(
-            spec.output.is_none() && meta.is_file(),
-            "Conflicting recording partial"
-        );
-        fs::remove_file(&temp_path)?;
-        free = free.saturating_add(meta.len()).min(available_space(media)?);
-    }
     ensure!(
         free > bytes + (32 << 20),
         "Insufficient free space to finalize recording. Saved segments are retained"
     );
-    // Reserve the name before arming cleanup for this remux attempt.
-    fs::File::create_new(&temp_path)?;
-    let temp_path = tempfile::TempPath::try_from_path(temp_path)?;
     let mut remux = media_command(&tools.join(clipp_protocol::media::executable("ffmpeg")));
     remux.current_dir(job).args([
         "-hide_banner",
@@ -587,12 +573,11 @@ fn remux(
         "handler_name=Microphone",
     ]);
     mp4_metadata(&mut remux, spec.game.as_deref());
-    remux.args(["-f", "mp4"]).arg(&temp_path);
+    remux.args(["-f", "mp4"]).arg(target);
     // Scale the deadline for long sessions on slow local drives.
     let deadline = Duration::from_secs(60 + bytes / (1024 * 1024));
     invoke(&mut remux, "Recording remux", deadline).map_err(anyhow::Error::msg)?;
-    let recording = probe_recording(tools, &temp_path, segments, duration)?;
-    Ok((temp_path, recording))
+    probe_recording(tools, target, segments, duration)
 }
 
 struct Recording {
@@ -743,6 +728,81 @@ mod tests {
 
     #[test]
     #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
+    fn interrupted_publication_preserves_the_uncheckpointed_partial_and_marks() -> Result<()> {
+        let tools = fixture_tools()?;
+        let root = tempfile::tempdir()?;
+        let media = root.path();
+        let mut job = encoded_session(media, &tools, "libx264", 0, 5.)?;
+        job.bookmark(4.5)?;
+        let (path, _) = export(&job.dir, &tools, media)?;
+        let partial = partial_path(&job.dir, media);
+        let sidecar = path.with_extension("bookmarks.json");
+        let complete = fs::read(&path)?;
+        let marks = fs::read(&sidecar)?;
+        fs::remove_file(&sidecar)?;
+        fs::rename(&path, &partial)?;
+        // Interrupted after FFmpeg finished, before the checkpoint write.
+        persist(&job.dir, &job.intent)?;
+        let tail = job.dir.join("p000000004.ts");
+        let good = fs::read(&tail)?;
+        fs::write(&tail, b"x")?;
+        for (dir, free) in [
+            (&tools, 0),
+            (&media.join("missing-tools"), u64::MAX),
+            (&tools, u64::MAX),
+        ] {
+            assert!(export_with_capacity(&job.dir, dir, media, free).is_err());
+            assert_eq!(fs::read(&partial)?, complete);
+            assert!(!path.exists() && !sidecar.exists());
+            let saved = read_intent(&job.dir)?;
+            assert!(saved.output.is_none());
+            assert_eq!(saved.timestamps_ms, [1000, 4500]);
+        }
+        fs::write(tail, good)?;
+        fs::write(&path, b"unrelated")?;
+        assert!(export(&job.dir, &tools, media).is_err());
+        assert_eq!(fs::read(&partial)?, complete);
+        assert_eq!(fs::read(&path)?, b"unrelated");
+        fs::remove_file(&path)?;
+        export(&job.dir, &tools, media)?;
+        assert_eq!(fs::read(&path)?, complete);
+        assert_eq!(fs::read(&sidecar)?, marks);
+        assert!(!partial.exists());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
+    fn legacy_fragmented_recordings_require_equivalent_partial_seek_points() -> Result<()> {
+        let tools = fixture_tools()?;
+        for codec in ["libx265", "libaom-av1"] {
+            let root = tempfile::tempdir()?;
+            let media = root.path();
+            let job = encoded_session(media, &tools, codec, 0, 2.75)?;
+            let (path, _) = export(&job.dir, &tools, media)?;
+            persist(&job.dir, &job.intent)?;
+            let partial = partial_path(&job.dir, media);
+            fs::rename(&path, &partial)?;
+            let mut original = fs::read(&partial)?;
+            // A harmless metadata change forces comparison of the actual streams.
+            let game = original.windows(7).position(|p| p == b"Fixture").unwrap();
+            original[game..game + 7].copy_from_slice(b"Earlier");
+            let mut damaged = original.clone();
+            let index = damaged.windows(4).position(|p| p == b"stss").unwrap();
+            damaged[index..index + 4].copy_from_slice(b"free");
+            fs::write(&partial, &damaged)?;
+            assert!(export(&job.dir, &tools, media).is_err());
+            assert_eq!(fs::read(&partial)?, damaged);
+            assert!(!path.exists());
+            fs::write(&partial, &original)?;
+            export(&job.dir, &tools, media)?;
+            assert_eq!(fs::read(path)?, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
     fn interrupted_publication_preserves_the_checkpointed_partial_and_marks() -> Result<()> {
         let tools = fixture_tools()?;
         let root = tempfile::tempdir()?;
@@ -812,12 +872,91 @@ mod tests {
         fs::remove_file(&sidecar)?;
         export(&job.dir, &tools, media)?;
         assert_eq!(fs::read(&sidecar)?, br#"{"timestamps_ms":[1000]}"#);
+        // The confirmation survived, but the library would drop some or all marks.
+        let empty = br#"{"timestamps_ms":[]}"#;
+        let mut oversized = empty.to_vec();
+        oversized.resize(90_000, b' ');
+        let excessive = serde_json::to_vec(&serde_json::json!({"timestamps_ms":vec![1; 4097]}))?;
+        for damaged in [
+            b"{".as_slice(),
+            b"[[]]",
+            br#"{"timestamps_ms":[-1]}"#,
+            br#"{"timestamps_ms":[1000,9000]}"#,
+            &oversized,
+            &excessive,
+        ] {
+            fs::write(&sidecar, damaged)?;
+            let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
+            capture.stop()?;
+            assert!(capture.check_update_exports(true).is_err());
+            assert_eq!(fs::read(&sidecar)?, damaged);
+            assert_eq!(read_intent(&job.dir)?.timestamps_ms, [1000]);
+        }
+        fs::write(&sidecar, empty)?;
+        export(&job.dir, &tools, media)?;
+        assert_eq!(fs::read(&sidecar)?, empty);
         fs::write(&sidecar, br#"{"timestamps_ms":[33]}"#)?;
         let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools)?;
         capture.stop()?;
         capture.check_update_exports(true)?;
         assert!(!job.dir.exists());
         assert_eq!(fs::read(sidecar)?, br#"{"timestamps_ms":[33]}"#);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "requires scripts/fetch-media.ps1")]
+    fn startup_budget_spares_a_competing_recording_until_capture_verifies_it() -> Result<()> {
+        let tools = fixture_tools()?;
+        let root = tempfile::tempdir()?;
+        let media = root.path().join("media");
+        let jobs = root.path().join("spool/jobs");
+        fs::create_dir_all(&jobs)?;
+        let library = crate::storage::Library::open(
+            root.path().to_owned(),
+            tools.join(clipp_protocol::media::executable("ffmpeg")),
+            tools.join(clipp_protocol::media::executable("ffprobe")),
+        )
+        .unwrap();
+        let job = encoded_session(&jobs, &tools, "libx264", 0, 2.75)?;
+        let (path, _) = export(&job.dir, &tools, &media)?;
+        let original = fs::read(&path)?;
+        let sidecar = path.with_extension("bookmarks.json");
+        let marks = fs::read(&sidecar)?;
+        let other = encoded_session(&jobs, &tools, "libx264", 0, 1.)?;
+        let (replacement, _) = export(&other.dir, &tools, &media)?;
+        let competing = fs::read(&replacement)?;
+        fs::write(&path, &competing)?;
+        fs::write(&sidecar, br#"{"timestamps_ms":[33]}"#)?;
+        fs::remove_dir_all(&other.dir)?;
+        let newest = replacement.file_stem().unwrap().to_str().unwrap();
+        let id = path.file_stem().unwrap().to_str().unwrap();
+        // The library scan can run before capture recovery. Simulate a full
+        // budget in SQLite without allocating a gigabyte of test media.
+        library.recover().unwrap();
+        let db = rusqlite::Connection::open(root.path().join("library.sqlite3"))?;
+        assert_eq!(
+            db.execute("UPDATE clips SET bytes=1073741824 WHERE id=?1", [newest])?,
+            1
+        );
+        library.enforce_budget(1, newest).unwrap();
+        assert_eq!(fs::read(&path)?, competing);
+        assert_eq!(fs::read(&sidecar)?, br#"{"timestamps_ms":[33]}"#);
+        assert!(library.detail(id).is_err());
+        let recover = || -> Result<_> {
+            let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
+            capture.stop()?;
+            Ok(capture)
+        };
+        assert!(recover()?.check_update_exports(true).is_err());
+        assert_eq!(read_intent(&job.dir)?.timestamps_ms, [1000]);
+        fs::write(&path, original)?;
+        fs::write(&sidecar, marks)?;
+        recover()?.check_update_exports(true)?;
+        library.recover().unwrap();
+        assert_eq!(library.detail(id).unwrap().bookmarks_ms, [1000]);
+        library.enforce_budget(1, newest).unwrap();
+        assert!(!path.exists() && !sidecar.exists());
         Ok(())
     }
 
@@ -835,21 +974,18 @@ mod tests {
         fs::create_dir(&checkpoint)?;
         for race in [false, true] {
             let mut intent = read_intent(&job.dir)?;
-            let result = publication::finish(&job.dir, media, &path, &mut intent, true, |_| {
-                let temp = tempfile::NamedTempFile::new_in(media)?.into_temp_path();
-                fs::write(&temp, b"completed export")?;
-                if race {
-                    fs::write(&path, b"competing file")?;
-                }
-                Ok((
-                    temp,
-                    Recording {
+            let result =
+                publication::finish(&job.dir, media, &path, &mut intent, true, |_, temp| {
+                    fs::write(temp, b"completed export")?;
+                    if race {
+                        fs::write(&path, b"competing file")?;
+                    }
+                    Ok(Recording {
                         seconds: 3.,
                         frames: None,
                         start: None,
-                    },
-                ))
-            });
+                    })
+                });
             assert!(result.is_err());
             assert!(!sidecar.exists());
             let saved = read_intent(&job.dir)?;
@@ -860,6 +996,10 @@ mod tests {
             } else {
                 assert!(!path.exists());
                 fs::remove_dir(&checkpoint)?;
+                assert_eq!(
+                    fs::read(partial_path(&job.dir, media))?,
+                    b"completed export"
+                );
             }
         }
         Ok(())
@@ -1038,7 +1178,8 @@ mod tests {
         fs::remove_file(&path)?;
         export(&job.dir, &tools, media)?;
         assert_eq!(fs::read(&path)?, intact);
-        fs::write(&bookmarks, b"preserve edited bookmarks")?;
+        let edited = br#"{"timestamps_ms":[31]}"#;
+        fs::write(&bookmarks, edited)?;
         let retry = || export(&job.dir, &tools, media);
         assert_eq!(
             export_with_capacity(&job.dir, &media.join("missing-tools"), media, 0)?.0,
@@ -1047,7 +1188,7 @@ mod tests {
         assert_eq!(fs::read(&path)?, intact);
         assert_eq!(retry()?, (path.clone(), kind));
         assert_eq!(fs::read(&path)?, intact);
-        assert_eq!(fs::read(&bookmarks)?, b"preserve edited bookmarks");
+        assert_eq!(fs::read(&bookmarks)?, edited);
 
         fs::write(job.dir.join("original.mp4"), &intact)?;
         fixture(&tools, &job, "-i original.mp4 -an -c copy silent.mp4")?;
@@ -1074,12 +1215,12 @@ mod tests {
             fs::write(&path, &conflict)?;
             assert!(retry().is_err(), "accepted {case}");
             assert_eq!(fs::read(&path)?, conflict);
-            assert_eq!(fs::read(&bookmarks)?, b"preserve edited bookmarks");
+            assert_eq!(fs::read(&bookmarks)?, edited);
             assert!(job.dir.join("p000000009.ts").is_file());
         }
         fs::remove_file(&path)?;
         assert!(retry().is_err());
-        assert_eq!(fs::read(&bookmarks)?, b"preserve edited bookmarks");
+        assert_eq!(fs::read(&bookmarks)?, edited);
         assert!(!path.exists());
         Ok(())
     }

@@ -8,6 +8,23 @@ const COLUMNS: &str = "id, title, filename, kind, duration_ms, created_ms, bytes
 pub(super) const MAX_RETURNED_BOOKMARKS: usize = 4096;
 
 impl Library {
+    // Recovery must distinguish an intentional empty edit from a sidecar
+    // that the catalog would silently discard or truncate.
+    pub(crate) fn verify_bookmarks(path: &Path, duration_ms: u64) -> anyhow::Result<()> {
+        let bytes = clipp_protocol::media::read_limited(
+            File::open(path)?,
+            MAX_RETURNED_BOOKMARKS * 21 + 1024,
+        )?;
+        let Bookmarks { timestamps_ms } = serde_json::from_slice(&bytes)?;
+        anyhow::ensure!(
+            (!timestamps_ms.is_empty() || bytes.trim_ascii_start().starts_with(b"{"))
+                && timestamps_ms.len() <= MAX_RETURNED_BOOKMARKS
+                && timestamps_ms.iter().all(|&time| time <= duration_ms),
+            "Cannot read all confirmed recording bookmarks"
+        );
+        Ok(())
+    }
+
     pub(super) fn register_bookmark_filter(&self) -> Result<(), String> {
         let media = self.root.join("media");
         checked(self.db.create_scalar_function(
