@@ -122,7 +122,9 @@ save alerts, allow clipp-rs in **System Settings → Notifications**.
 To start the recorder in the background when you log in, turn on **Settings
 → General → Start recorder at sign-in**. If macOS requests approval, check
 **System Settings → General → [Login Items & Extensions](https://support.apple.com/guide/mac-help/mtusr003/mac)**.
-Turn the setting off to remove the login item.
+The switch stays on while approval is pending. The recorder can only start at
+sign-in after approval. Turn the switch off to cancel the request or remove
+the login item.
 
 ## Updates, recovery and removal
 

@@ -36,11 +36,12 @@ impl Engine {
         #[cfg(target_os = "linux")]
         {
             capture["remembered_display"] = crate::capture::display::remembered(&self.root).into();
+            if let Some(enabled) = tray::autostart::enabled() {
+                capture["start_at_login"] = enabled.into();
+            }
         }
-        #[cfg(unix)]
-        if let Some(enabled) = tray::autostart::enabled() {
-            capture["start_at_login"] = enabled.into();
-        }
+        #[cfg(target_os = "macos")]
+        tray::autostart::report(&mut capture);
         capture["library_folder"] = json!(self.library_root);
         capture["max_filter_games"] = json!(clipp_protocol::MAX_FILTER_GAMES);
         capture["library_bytes"] = json!(

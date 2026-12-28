@@ -111,7 +111,7 @@ impl App {
         let game = status.capture["game"].as_str().unwrap_or_default();
         let store = ui.global::<crate::Store>();
         store.set_remembered_display(status.capture["remembered_display"] == true);
-        let autostart = status.capture["start_at_login"].as_bool();
+        let autostart = login_item_checked(&status.capture);
         store.set_has_autostart(autostart.is_some());
         store.set_start_at_login(autostart.unwrap_or(false));
         let new_storage_warning = update_storage(&store, &status);
@@ -328,6 +328,12 @@ impl App {
     }
 }
 
+fn login_item_checked(capture: &serde_json::Value) -> Option<bool> {
+    // The switch removes a registration even while macOS still requires approval.
+    let enabled = capture["start_at_login"].as_bool()?;
+    Some(enabled || capture["start_at_login_pending"] == true)
+}
+
 fn storage_size(bytes: Option<u64>, suffix: &str) -> String {
     match bytes {
         None => String::new(),
@@ -396,7 +402,22 @@ fn needs_notice(event: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{storage_fraction, storage_size};
+    use super::{login_item_checked, storage_fraction, storage_size};
+
+    #[test]
+    fn pending_login_item_keeps_the_sign_in_switch_cancellable() {
+        use serde_json::json;
+        let mut capture = json!({});
+        assert_eq!(login_item_checked(&capture), None);
+        capture["start_at_login"] = false.into();
+        assert_eq!(login_item_checked(&capture), Some(false));
+        capture["start_at_login_pending"] = true.into();
+        assert_eq!(login_item_checked(&capture), Some(true));
+        capture["start_at_login_pending"] = false.into();
+        assert_eq!(login_item_checked(&capture), Some(false));
+        capture["start_at_login"] = true.into();
+        assert_eq!(login_item_checked(&capture), Some(true));
+    }
 
     #[test]
     fn only_explicit_capture_refresh_can_request_screen_access() -> anyhow::Result<()> {

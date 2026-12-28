@@ -252,27 +252,31 @@ bool clipp_check_application(const char *path) {
     }
 }
 
-int clipp_login_state(void) {
-    @autoreleasepool {
-        if (!packaged()) return -1;
-        return loginAgent().status == SMAppServiceStatusEnabled;
+static int loginState(SMAppService *agent) {
+    if (!agent) return -1;
+    switch (agent.status) {
+        case SMAppServiceStatusNotRegistered: return 0;
+        case SMAppServiceStatusEnabled: return 1;
+        case SMAppServiceStatusRequiresApproval: return 2;
+        default: return -1;
     }
 }
 
-int clipp_login_set(bool enabled) {
+int clipp_login_state(void) {
     @autoreleasepool {
-        if (!packaged()) return -1;
+        return packaged() ? loginState(loginAgent()) : -1;
+    }
+}
+
+bool clipp_login_set(bool enabled) {
+    @autoreleasepool {
+        if (!packaged()) return false;
         SMAppService *agent = loginAgent();
-        if (enabled) {
-            if (agent.status == SMAppServiceStatusEnabled) return 0;
-            if (agent.status == SMAppServiceStatusNotRegistered) {
-                [agent registerAndReturnError:nil];
-            }
-            if (agent.status == SMAppServiceStatusRequiresApproval) return 1;
-            return agent.status == SMAppServiceStatusEnabled ? 0 : -1;
-        }
-        if (agent.status == SMAppServiceStatusNotRegistered) return 0;
-        return [agent unregisterAndReturnError:nil] ? 0 : -1;
+        // System Settings may have changed this service since the last status read.
+        int state = loginState(agent);
+        if (state < 0) return false;
+        if (enabled == (state != 0)) return true;
+        return enabled ? [agent registerAndReturnError:nil] : [agent unregisterAndReturnError:nil];
     }
 }
 
