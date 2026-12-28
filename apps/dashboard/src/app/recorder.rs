@@ -160,7 +160,8 @@ impl App {
             "Ready to capture"
         };
         ui.set_status_title(title.into());
-        if self.settings.is_none() {
+        let initial = self.settings.is_none();
+        if initial {
             let volume = status.settings.playback_volume.unwrap_or(100);
             store.set_playback_volume(i32::from(volume));
             if volume > 0 {
@@ -169,7 +170,9 @@ impl App {
         }
         if fresh {
             message(ui, "");
-            if self.browse != Browse::default() {
+            // The worker starts on All clips but keeps its last view across disconnects.
+            // Offline navigation clears readiness without queuing a browse.
+            if self.browse != Browse::default() || (!initial && !ui.get_library_ready()) {
                 self.send(ui, Job::Browse(self.browse.clone()));
             }
             if let Some(id) = self.pending_clip.take() {

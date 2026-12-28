@@ -295,6 +295,87 @@ fn grid_anchor_preserves_group_row_and_clamps_the_last_page() {
 }
 
 #[test]
+fn reconnect_loads_the_latest_offline_view() -> anyhow::Result<()> {
+    use crate::platform::client::Update;
+    use std::sync::mpsc;
+
+    let ui = crate::test_dashboard()?;
+    let (tx, jobs) = mpsc::sync_channel(1);
+    let (updates, rx) = mpsc::channel();
+    let _app = super::bind_dashboard(&ui, None, tx, rx);
+    let send = |update| {
+        updates.send(update).unwrap();
+        ui.invoke_dispatch();
+    };
+    let status: Box<clipp_protocol::Status> = serde_json::from_value(serde_json::json!({
+        "pid": 1, "settings": {}, "capture": {}, "last_event": "",
+        "library_revision": 1, "jobs": 0
+    }))?;
+    let page = |browse| {
+        send(Update::Library {
+            browse,
+            page: Page::default(),
+        });
+    };
+    let next_browse = || {
+        let Job::Browse(browse) = jobs.try_recv().expect("expected a library request") else {
+            panic!("expected a browse job");
+        };
+        browse
+    };
+
+    // The worker already loads All clips on the first connection.
+    ui.invoke_navigate(AppPage::Sessions);
+    ui.invoke_navigate(AppPage::Clips);
+    send(Update::Status(status.clone()));
+    assert!(jobs.try_recv().is_err());
+    page(Browse::default());
+    assert!(ui.get_library_ready());
+
+    ui.invoke_navigate(AppPage::Favorites);
+    let favorites = next_browse();
+    assert_eq!(favorites.view, AppPage::Favorites);
+    page(favorites.clone());
+    assert!(ui.get_library_ready());
+
+    send(Update::Offline("offline".into()));
+    ui.invoke_navigate(AppPage::Clips);
+    assert!(!ui.get_library_ready());
+    assert!(jobs.try_recv().is_err());
+    send(Update::Status(status.clone()));
+    page(favorites);
+    assert!(!ui.get_library_ready());
+    let all = next_browse();
+    assert!(all == Browse::default());
+    page(all.clone());
+    assert!(ui.get_library_ready());
+
+    send(Update::Offline("offline".into()));
+    ui.invoke_navigate(AppPage::Favorites);
+    ui.invoke_reconnect();
+    assert!(matches!(jobs.try_recv()?, Job::Connect));
+    ui.invoke_navigate(AppPage::Sessions);
+    assert!(jobs.try_recv().is_err());
+    send(Update::Status(status.clone()));
+    let sessions = next_browse();
+    assert_eq!(sessions.view, AppPage::Sessions);
+    send(Update::Status(status));
+    assert!(jobs.try_recv().is_err());
+    ui.invoke_navigate(AppPage::Trash);
+    // A full queue must leave the last accepted view in place.
+    ui.invoke_navigate(AppPage::Games);
+    assert_eq!(ui.get_page(), AppPage::Trash);
+    let trash = next_browse();
+    assert_eq!(trash.view, AppPage::Trash);
+    page(all);
+    page(sessions);
+    assert!(!ui.get_library_ready());
+    page(trash);
+    assert!(ui.get_library_ready());
+    Ok(())
+}
+
+#[test]
 fn library_releases_distant_and_hidden_cards() -> anyhow::Result<()> {
     use std::sync::mpsc;
     let ui = crate::test_dashboard()?;
