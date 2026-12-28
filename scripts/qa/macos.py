@@ -180,9 +180,18 @@ def exercise(bin_dir, home):
                 assert "selected window" in str(error), error
             else:
                 raise AssertionError(f"{op} reopened a previous source after a failed switch")
-        command("configure", expected_target="window:0",
-                settings={"target": "window:0", "microphone": "", "desktop_audio": ""})
-        assert not command("status")["settings"]["replay_enabled"]
+        # Normalize the requested ticket only. The observed target must match exactly.
+        unarmed = {"target": "window:+00", "microphone": "", "desktop_audio": ""}
+        try:
+            command("configure", expected_target="window:+00", settings=unarmed)
+        except RuntimeError as error:
+            assert "capture source changed" in str(error), error
+        else:
+            raise AssertionError("Configure accepted a different spelling of the observed target")
+        command("configure", expected_target="window:0", settings=unarmed)
+        saved = command("status")["settings"]
+        assert saved["target"] == "window:0" and not saved["replay_enabled"]
+        assert json.loads((library / "settings.json").read_text())["target"] == "window:0"
         print("Missing sources stay paused, including after a saved Replay restart")
 
         # A second launch activates the same dashboard and cannot create
