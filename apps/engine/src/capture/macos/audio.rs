@@ -22,6 +22,7 @@ use std::{
 };
 
 unsafe extern "C" {
+    fn clipp_capture_now() -> i64;
     fn clipp_audio_choices() -> *mut c_char;
     fn clipp_audio_game(context: *mut c_void, path: *const c_char);
     fn clipp_audio_clock() -> i64;
@@ -33,7 +34,7 @@ extern "C" fn clipp_record_talk_events(key: u16) -> u32 {
     crate::tray::talk_events(key)
 }
 
-fn now() -> i64 {
+pub(super) fn now() -> i64 {
     // SAFETY: reads the CoreMedia host clock without borrowing any Rust data.
     unsafe { clipp_audio_clock() }
 }
@@ -44,6 +45,20 @@ const JITTER: i64 = RATE / 20;
 
 #[cfg(test)]
 pub(super) type FixtureAudio = [[f32; FRAMES * 2]; 2];
+
+// Keep nanosecond precision for video deadlines even though PCM uses 48 kHz.
+pub(in crate::capture) struct VideoEpoch(i64);
+
+impl VideoEpoch {
+    pub(in crate::capture) fn elapsed(&self) -> Duration {
+        // SAFETY: reads only the CoreMedia host clock, in nanoseconds.
+        self.elapsed_at(unsafe { clipp_capture_now() })
+    }
+
+    fn elapsed_at(&self, now: i64) -> Duration {
+        Duration::from_nanos((now - self.0).max(0) as u64)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Clock {
@@ -57,8 +72,22 @@ impl Clock {
         self.end.store(0, Ordering::Relaxed);
     }
 
-    pub(super) fn start(&self) {
-        self.epoch.store(now(), Ordering::Release);
+    pub(super) fn start(&self, origin_ns: i64, compressed: bool) -> VideoEpoch {
+        if compressed {
+            // VideoToolbox pins slot zero at worker startup. Round its host
+            // timestamp to the nearest PCM sample.
+            let samples = (i128::from(origin_ns) * i128::from(RATE) + 500_000_000) / 1_000_000_000;
+            self.epoch.store(samples as i64, Ordering::Release);
+        }
+        VideoEpoch(origin_ns)
+    }
+
+    pub(super) fn first_write(&self, sample_time: impl FnOnce() -> i64) {
+        // FFmpeg rebases raw video to its first arrival. Only open the PCM
+        // gate here for software, never move the pinned hardware epoch.
+        if self.epoch.load(Ordering::Relaxed) == 0 {
+            self.epoch.store(sample_time(), Ordering::Release);
+        }
     }
 
     fn next(&self, offset: i64, stopping: bool, time: i64) -> Batch {
@@ -343,11 +372,51 @@ mod tests {
     }
 
     #[test]
+    fn delayed_first_write_keeps_the_start_snapshot_audio_and_deadlines() {
+        unsafe extern "C" {
+            fn clipp_first_frame_fixture(start: i64, change: i64) -> bool;
+        }
+        let clock = Clock::default();
+        let epoch = clock.start(1_000_000_000, true);
+        clock.first_write(|| panic!("hardware time zero is already pinned"));
+        // After a 420 ms stall, the worker and PCM reader still start at 1 s.
+        assert_eq!(epoch.elapsed_at(1_420_000_000), Duration::from_millis(420));
+        assert_eq!(
+            clock.next(0, false, RATE + RATE * 420 / 1000),
+            Batch::Read {
+                start: RATE,
+                count: FRAMES
+            }
+        );
+        // SAFETY: only synthetic surfaces and host timestamps are used.
+        assert!(unsafe { clipp_first_frame_fixture(epoch.0, 1_400_000_000) });
+    }
+
+    #[test]
+    fn delayed_software_start_opens_audio_only_at_the_first_raw_write() {
+        let clock = Clock::default();
+        clock.start(1_000_000_000, true);
+        clock.reset(); // Automatic can retry on the same input.
+        let epoch = clock.start(1_000_000_000, false);
+        let resumed = RATE + RATE * 420 / 1000;
+        assert_eq!(epoch.elapsed_at(1_420_000_000), Duration::from_millis(420));
+        assert!(matches!(clock.next(0, false, resumed), Batch::Wait(_)));
+        clock.first_write(|| resumed);
+        assert_eq!(
+            clock.next(0, false, resumed + JITTER + FRAMES as i64),
+            Batch::Read {
+                start: resumed,
+                count: FRAMES
+            }
+        );
+    }
+
+    #[test]
     fn buffered_audio_uses_first_video_time_and_drains_exactly_to_stop() {
         let clock = Clock::default();
         assert!(matches!(clock.next(0, false, 1000), Batch::Wait(_)));
         assert_eq!(clock.next(0, true, 1000), Batch::Done);
-        clock.epoch.store(12_000, Ordering::Relaxed);
+        clock.start(250_000_000, true);
         assert_eq!(clock.next(0, false, 36_000), Batch::Expired);
         assert_eq!(
             clock.next(0, false, 12_000),

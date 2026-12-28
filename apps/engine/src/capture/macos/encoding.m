@@ -80,15 +80,45 @@ static int raw_planes(CVPixelBufferRef image, size_t width, size_t height,
     return status;
 }
 
+typedef struct {
+    CMTime origin;
+    int64_t index;
+    CLVideoFrame held;
+    CLVideoFrame pending;
+} CLVideoClock;
+
+static CLVideoClock video_clock(CMTime origin, CLVideoFrame first) {
+    return (CLVideoClock){ .origin = origin, .held = first };
+}
+
+// VideoToolbox must emit one access unit per slot, even if the worker was
+// delayed between writes. Use the same slot for surface selection and PTS.
+static CLVideoFrame next_frame(CLVideoClock *clock, CLVideoFrame latest, int32_t fps, CMTime *pts) {
+    *pts = CMTimeMake(clock->index++, fps);
+    CMTime published = CMTimeSubtract(latest.published, clock->origin);
+    if (CMTimeCompare(published, *pts) <= 0) {
+        clock->held = latest;
+        clock->pending = (CLVideoFrame){0};
+    } else {
+        // If every new delivery is several slots ahead, keep one future
+        // frame until its turn. Replacing it on each write can freeze video.
+        if (clock->pending.image &&
+            CMTimeCompare(CMTimeSubtract(clock->pending.published, clock->origin), *pts) <= 0) {
+            clock->held = clock->pending;
+            clock->pending = (CLVideoFrame){0};
+        }
+        if (!clock->pending.image) clock->pending = latest;
+    }
+    return clock->held;
+}
+
 @implementation CLVideoWriter {
     VTCompressionSessionRef _session;
     VTPixelTransferSessionRef _transfer;
     CVPixelBufferRef _converted;
     uint64_t _convertedSequence;
     int32_t _width, _height, _fps;
-    int64_t _index;
-    CMTime _origin;
-    id _repeat;
+    CLVideoClock _clock;
     BOOL _hdr, _hevc, _flush;
 }
 
@@ -157,13 +187,12 @@ static int raw_planes(CVPixelBufferRef image, size_t width, size_t height,
     return self;
 }
 
-- (int)encode:(CVPixelBufferRef)image to:(int)fd error:(char *)error {
-    BOOL key = _index % _fps == 0;
+- (int)encode:(CVPixelBufferRef)image at:(CMTime)pts to:(int)fd error:(char *)error {
+    BOOL key = pts.value % _fps == 0;
     NSDictionary *options = key ? @{ (__bridge id)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES } : nil;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __block id sample;
     __block OSStatus failure;
-    CMTime pts = CMTimeMake(_index++, _fps);
     OSStatus status = VTCompressionSessionEncodeFrameWithOutputHandler(
         _session, image, pts, CMTimeMake(1, _fps), (__bridge CFDictionaryRef)options,
         NULL, ^(OSStatus result, VTEncodeInfoFlags flags, CMSampleBufferRef output) {
@@ -188,10 +217,19 @@ static int raw_planes(CVPixelBufferRef image, size_t width, size_t height,
     return write_packet((__bridge CMSampleBufferRef)sample, _hevc, key, fd, error);
 }
 
-- (int)writeFrame:(CVPixelBufferRef)image sequence:(uint64_t)sequence
-               to:(int)fd error:(char *)error {
-    if (_session && !_index) _origin = CMClockGetTime(CMClockGetHostTimeClock());
-    if (_repeat) image = (__bridge CVPixelBufferRef)_repeat;
+- (void)startAt:(CMTime)origin frame:(CLVideoFrame)frame {
+    if (_session) _clock = video_clock(origin, frame);
+}
+
+- (CLVideoFrame)selectFrame:(CLVideoFrame)latest at:(CMTime *)pts {
+    return _session ? next_frame(&_clock, latest, _fps, pts) : latest;
+}
+
+- (int)writeFrame:(CLVideoFrame)frame at:(CMTime)pts to:(int)fd error:(char *)error {
+    if (!frame.image) return clipp_failure(error, @"Missing previous video frame");
+    // Keep the borrowed pixel buffer alive throughout the synchronous write.
+    __attribute__((objc_precise_lifetime)) id surface = frame.image;
+    CVPixelBufferRef image = (__bridge CVPixelBufferRef)surface;
     if (CVPixelBufferGetWidth(image) != (size_t)_width ||
         CVPixelBufferGetHeight(image) != (size_t)_height) {
         return clipp_failure(error, @"Capture dimensions changed");
@@ -212,11 +250,11 @@ static int raw_planes(CVPixelBufferRef image, size_t width, size_t height,
         }
         // Idle captures still emit frames at the recording rate. Reuse
         // the converted pixels until a new screen sample arrives.
-        if (sequence != _convertedSequence) {
+        if (frame.sequence != _convertedSequence) {
             if (VTPixelTransferSessionTransferImage(_transfer, image, _converted)) {
                 return clipp_failure(error, @"Cannot convert the HDR capture surface");
             }
-            _convertedSequence = sequence;
+            _convertedSequence = frame.sequence;
         }
         image = _converted;
     } else if (actual != (_hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange :
@@ -224,13 +262,85 @@ static int raw_planes(CVPixelBufferRef image, size_t width, size_t height,
         return clipp_failure(error, @"ScreenCaptureKit returned an unexpected pixel format");
     }
     if (!_session) return raw_planes(image, _width, _height, _hdr, fd, error);
-    int status = [self encode:image to:fd error:error];
-    // During a temporary encoder or muxer stall, fill the missed slots with
-    // the preceding frame. A newly captured scene must not be backdated into
-    // an earlier replay. Retain no extra surface at normal cadence.
-    CMTime elapsed = CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), _origin);
-    int64_t due = CMTimeConvertScale(elapsed, _fps, kCMTimeRoundingMethod_RoundTowardZero).value;
-    _repeat = due > _index ? (__bridge id)image : nil;
-    return status;
+    return [self encode:image at:pts to:fd error:error];
 }
 @end
+
+bool clipp_video_timing_fixture(bool blocked) {
+    @autoreleasepool {
+        id before = [NSObject new], after = [NSObject new];
+        CLVideoFrame first = { before, 1, CMTimeMake(990, 1000) };
+        CLVideoClock clock = video_clock(CMTimeMake(1000, 1000), first);
+        // At 10 FPS either sleep between writes 0 and 1, or start write 1
+        // on time and block in the encoder until 420 ms. Scene 3 starts at 400.
+        uint64_t prior = blocked ? 2 : 1;
+        const struct {
+            int published;
+            uint64_t latest, expected;
+        } writes[] = {
+            {-10, 1, 1},
+            {blocked ? 100 : 400, blocked ? 2 : 3, prior},
+            {400, 3, prior},
+            {400, 3, prior},
+            {400, 3, 3},
+            // Recycled surface, new sequence just after each deadline.
+            {501, 4, 3},
+            {601, 5, 4},
+            {701, 6, 5},
+        };
+        for (size_t i = 0; i < sizeof writes / sizeof writes[0]; ++i) {
+            CLVideoFrame latest = { writes[i].latest < 3 ? before : after, writes[i].latest,
+                                    CMTimeMake(1000 + writes[i].published, 1000) };
+            CMTime pts;
+            CLVideoFrame frame = next_frame(&clock, latest, 10, &pts);
+            if (pts.value != (int64_t)i || pts.timescale != 10 ||
+                frame.image != (writes[i].expected < 3 ? before : after) ||
+                frame.sequence != writes[i].expected) return false;
+        }
+        return true;
+    }
+}
+
+bool clipp_first_frame_fixture(int64_t start, int64_t change) {
+    @autoreleasepool {
+        CLVideoFrame a = { [NSObject new], 1, CMTimeMake(start, NSEC_PER_SEC) };
+        CLVideoFrame b = { [NSObject new], 2, CMTimeMake(change, NSEC_PER_SEC) };
+        // Suspend either just after reading A for the first write or before
+        // that read, when B can already have replaced the latest surface.
+        for (int replaced = 0; replaced < 2; ++replaced) {
+            CLVideoClock clock = video_clock(CMTimeMake(start, NSEC_PER_SEC), a);
+            for (int i = 0; i <= 4; ++i) {
+                CMTime pts;
+                CLVideoFrame frame = next_frame(&clock, (i || replaced) ? b : a, 10, &pts);
+                CLVideoFrame expected = i < 4 ? a : b;
+                if (pts.value != i || pts.timescale != 10 ||
+                    frame.image != expected.image || frame.sequence != expected.sequence) return false;
+            }
+        }
+        return true;
+    }
+}
+
+bool clipp_sustained_lag_fixture(void) {
+    @autoreleasepool {
+        CLVideoFrame first = { [NSObject new], 1, CMTimeMake(0, 10) };
+        CLVideoClock clock = video_clock(first.published, first);
+        CMTime pts;
+        next_frame(&clock, first, 10, &pts);
+        // Every write sees a newer surface three slots ahead. At slot four
+        // the first deferred update must appear, followed by continued motion.
+        int64_t previous = 0;
+        for (int i = 1; i <= 19; ++i) {
+            CLVideoFrame latest = { [NSObject new], (uint64_t)i + 4, CMTimeMake(i + 3, 10) };
+            CLVideoFrame frame = next_frame(&clock, latest, 10, &pts);
+            int64_t shown = frame.published.value;
+            if (!frame.image || pts.value != i || frame.sequence != (uint64_t)shown + 1 ||
+                shown < previous || shown > i || (i >= 4 && i - shown >= 3)) return false;
+            previous = shown;
+        }
+        // Once caught up, immediately prefer an eligible live update.
+        CLVideoFrame live = { [NSObject new], 24, CMTimeMake(23, 10) };
+        for (int i = 20; i < 23; ++i) next_frame(&clock, live, 10, &pts);
+        return next_frame(&clock, live, 10, &pts).image == live.image;
+    }
+}

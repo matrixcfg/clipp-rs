@@ -32,11 +32,18 @@ static inline int clipp_write_all(int fd, const uint8_t *data, size_t length) {
 
 bool clipp_filter_png(SCContentFilter *filter, int fd, char *error);
 
+typedef struct {
+    id image;
+    uint64_t sequence;
+    CMTime published;
+} CLVideoFrame;
+
 @interface CLVideoWriter : NSObject
 - (instancetype)initWithSettings:(NSDictionary *)settings hardware:(BOOL)hardware
                            error:(char *)error;
-- (int)writeFrame:(CVPixelBufferRef)image sequence:(uint64_t)sequence
-               to:(int)fd error:(char *)error;
+- (void)startAt:(CMTime)origin frame:(CLVideoFrame)frame;
+- (CLVideoFrame)selectFrame:(CLVideoFrame)latest at:(CMTime *)pts;
+- (int)writeFrame:(CLVideoFrame)frame at:(CMTime)pts to:(int)fd error:(char *)error;
 @end
 
 @interface CLCaptureAudio : NSObject <SCStreamOutput>

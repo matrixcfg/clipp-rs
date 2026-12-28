@@ -29,6 +29,26 @@ unsafe extern "C" {
     fn clipp_audio_start_fixture() -> bool;
     fn clipp_png_fixture(fd: i32) -> bool;
     fn clipp_frame_status_fixture(context: *mut std::ffi::c_void) -> bool;
+    fn clipp_video_timing_fixture(blocked: bool) -> bool;
+    fn clipp_sustained_lag_fixture() -> bool;
+}
+
+#[test]
+fn delayed_video_worker_never_backdates_a_new_scene() {
+    // SAFETY: synthetic surfaces and host times, no encoder or stream.
+    assert!(unsafe { clipp_video_timing_fixture(false) });
+}
+
+#[test]
+fn blocked_video_write_repeats_the_last_eligible_scene() {
+    // SAFETY: the fixture simulates a stall without blocking or opening a stream.
+    assert!(unsafe { clipp_video_timing_fixture(true) });
+}
+
+#[test]
+fn sustained_video_lag_advances_without_backdating() {
+    // SAFETY: synthetic host times and surface identities only.
+    assert!(unsafe { clipp_sustained_lag_fixture() });
 }
 
 #[test]
@@ -185,6 +205,28 @@ fn check_audio(tools: &Path, path: &Path, tracks: &[Value]) -> Result<()> {
     Ok(())
 }
 
+fn hardware_unavailable(error: &str) -> bool {
+    // kVTCouldNotFindVideoEncoderErr and kVTVideoEncoderNotAvailableNowErr.
+    matches!(
+        error,
+        "No VideoToolbox hardware encoder for this format (-12908)"
+            | "No VideoToolbox hardware encoder for this format (-12915)"
+    )
+}
+
+#[test]
+fn only_unavailable_hardware_can_skip_a_round_trip() {
+    let creation = |status| format!("No VideoToolbox hardware encoder for this format ({status})");
+    assert!(hardware_unavailable(&creation(-12908)));
+    assert!(hardware_unavailable(&creation(-12915)));
+    assert!(!hardware_unavailable(&creation(-12902))); // kVTParameterErr
+    assert!(!hardware_unavailable("Configuration rejected (-12908)"));
+    assert!(!hardware_unavailable(&format!(
+        "{}: failed",
+        creation(-12908)
+    )));
+}
+
 fn round_trip(format: VideoFormat, encoder: &str) -> Result<()> {
     // Run each encoder independently, but never contend for the same real-time
     // hardware or CPU budget. A failed assertion must not skip the next codec.
@@ -225,19 +267,14 @@ fn round_trip(format: VideoFormat, encoder: &str) -> Result<()> {
     let prepared = Prepared {
         video: Arc::new(video),
     };
-    if encoder == "videotoolbox"
-        && let Err(error) = prepared.video.encode(true)
-    {
-        if error
-            .to_string()
-            .starts_with("No VideoToolbox hardware encoder")
-        {
-            eprintln!("{format:?}: {error}");
+    let mut worker = match Encoder::spawn(&run, &settings, &prepared, encoder, None) {
+        Ok(worker) => worker,
+        Err(error) if encoder == "videotoolbox" && hardware_unavailable(&error.to_string()) => {
+            eprintln!("Skipping {format:?} hardware round trip. {error}");
             return Ok(());
         }
-        return Err(error);
-    }
-    let mut worker = Encoder::spawn(&run, &settings, &prepared, encoder, None)?;
+        Err(error) => return Err(error),
+    };
     let second = run.join(Segments::for_codec(format.codec()).part(1));
     let deadline = Instant::now() + Duration::from_secs(8);
     while !second.is_file() {
