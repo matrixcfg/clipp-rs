@@ -1,6 +1,8 @@
 mod copy_tick;
 mod output;
+mod retry;
 pub(super) use output::Output;
+pub(super) use retry::Retry;
 
 use super::{App, message};
 use crate::{
@@ -199,7 +201,10 @@ impl App {
             return;
         };
         let editor = ui.global::<Editor>();
-        if let (Some(info), Some(player)) = (edit.info, &mut self.player) {
+        self.editor_retry.close_editor(edit.range.cursor);
+        if ui.get_playback_ready()
+            && let (Some(info), Some(player)) = (edit.info, &mut self.player)
+        {
             let _ = player.select_audio(&info, 0, ui.get_muted());
         }
         editor.set_active(false);
@@ -212,16 +217,41 @@ impl App {
         }
     }
 
+    pub(super) fn begin_editor_retry(&mut self) {
+        if let Some(edit) = &self.editor {
+            self.editor_retry = Retry::Opening(edit.range.cursor);
+        }
+    }
+
     pub(super) fn restore_editor_playback(&mut self, ui: &Dashboard) {
-        let Some(edit) = &mut self.editor else { return };
-        edit.pending_scrub = false;
-        let cursor = edit.range.cursor;
-        self.with_player(ui, |player| {
-            player.pause()?;
-            player.seek_seconds(cursor as f64 / 1e6)
-        });
-        ui.set_playing(false);
-        self.listen(ui, ui.global::<Editor>().get_track());
+        use retry::Action;
+        let Some(player) = &mut self.player else {
+            return;
+        };
+        let cursor = self.editor.as_ref().map(|edit| edit.range.cursor);
+        let track = self
+            .editor
+            .as_ref()
+            .and_then(|edit| edit.info.as_ref())
+            .map(|info| (info, ui.global::<Editor>().get_track()));
+        let restoring = matches!(self.editor_retry, Retry::Opening(_)) && ui.get_playback_ready();
+        let result = self
+            .editor_retry
+            .tick(ui.get_playback_ready(), cursor, track, |action| {
+                match action {
+                    Action::Hold => ui.set_playing(false),
+                    Action::Pause => player.pause()?,
+                    Action::Seek(seconds) => player.seek_seconds(seconds)?,
+                    Action::RestoreMute => player.set_muted(ui.get_muted())?,
+                    Action::Select((info, index)) => Self::select_track(ui, player, info, index),
+                }
+                Ok(())
+            });
+        if let Err(error) = result {
+            self.fail_player(ui, error);
+        } else if restoring && let Some(edit) = &mut self.editor {
+            edit.pending_scrub = false;
+        }
     }
 
     pub(super) fn tick_editor(&mut self, ui: &Dashboard) {
@@ -229,7 +259,15 @@ impl App {
         let editor = ui.global::<Editor>();
         // Drafts arrive before final frames. Publish at most one image per cell per tick.
         let mut pending = [const { None }; filmstrip::CELLS];
-        for sample in edit.strip.iter().flat_map(|strip| strip.samples.try_iter()) {
+        while let Some(strip) = &edit.strip {
+            let sample = match strip.samples.try_recv() {
+                Ok(sample) => sample,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    edit.strip = None;
+                    break;
+                }
+            };
             match sample {
                 Sample::Draft(index, pixels) => pending[index] = Some(pixels),
                 Sample::Frame(index, pixels) => {
@@ -263,6 +301,9 @@ impl App {
         }
         // A replacement player starts at zero. Keep the draft's cursor until it is ready.
         if !ui.get_playback_ready() {
+            if self.player.is_none() && edit.strip.is_none() {
+                self.player_timer.stop();
+            }
             return;
         }
         // A drag can deliver hundreds of moves per second. Submit only the
@@ -422,6 +463,9 @@ impl App {
         edit.frames = frames;
         edit.received = received;
         edit.show_view(&ui.global::<Editor>());
+        if edit.strip.is_some() && !self.player_timer.running() {
+            self.player_interval(ui, 25);
+        }
     }
 
     fn preview_edit(&mut self, ui: &Dashboard, restart: bool) {
@@ -473,7 +517,18 @@ impl App {
         if let (Some(info), Some(player)) = (
             self.editor.as_ref().and_then(|e| e.info.as_ref()),
             &mut self.player,
-        ) && player
+        ) {
+            Self::select_track(ui, player, info, index);
+        }
+    }
+
+    fn select_track(
+        ui: &Dashboard,
+        player: &mut crate::platform::player::Player,
+        info: &Info,
+        index: i32,
+    ) {
+        if player
             .select_audio(info, index as usize, ui.get_muted())
             .is_err()
         {
@@ -684,7 +739,7 @@ mod tests {
         let check_draft = || {
             let app = app.borrow();
             let edit = app.editor.as_ref().unwrap();
-            assert!(editor.get_active() && editor.get_ready() && app.player_timer.running());
+            assert!(editor.get_active() && editor.get_ready());
             assert_eq!(editor.get_frames().row_count(), filmstrip::CELLS);
             assert!(!ui.get_playback_ready() && !ui.get_playing() && ui.get_muted());
             assert_eq!((edit.range.start, edit.range.end), (1_001_000, 5_005_000));
@@ -696,6 +751,8 @@ mod tests {
             assert_eq!((editor.get_quality(), editor.get_track()), (2, 1));
         };
         check_draft();
+        ui.invoke_dispatch();
+        assert!(!app.borrow().player_timer.running());
         editor.invoke_preview();
         ui.global::<Store>().invoke_retry_playback();
         assert!(!ui.get_playback_error().is_empty());

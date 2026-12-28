@@ -28,7 +28,9 @@ impl App {
         match Player::open(ui, &clip.path, &mut self.media, progress, muted, volume) {
             Ok(player) => {
                 self.player = Some(player);
-                if !editing {
+                if editing {
+                    self.begin_editor_retry();
+                } else {
                     ui.set_muted(muted);
                 }
             }
@@ -67,6 +69,7 @@ impl App {
     }
 
     fn clear_player(&mut self, ui: &Dashboard) {
+        self.editor_retry = Default::default();
         if self.player.is_some() {
             self.save_playback_volume(ui);
         }
@@ -78,7 +81,7 @@ impl App {
         ui.global::<crate::Store>().set_playback_has_audio(false);
         ui.set_playback_error("".into());
         ui.set_playing(false);
-        // The editor and its filmstrip timer belong to the clip, even on playback failure.
+        // The editor can finish collecting filmstrip samples without a player.
         if self.editor.is_some() {
             return;
         }
@@ -170,11 +173,10 @@ impl App {
         let Some(player) = &mut self.player else {
             return;
         };
-        let ready = ui.get_playback_ready();
         if let Err(error) = player.tick(ui) {
             return self.fail_player(ui, error);
         }
-        if !ready && ui.get_playback_ready() {
+        if !matches!(self.editor_retry, super::editor::Retry::Idle) {
             self.restore_editor_playback(ui);
         }
     }
