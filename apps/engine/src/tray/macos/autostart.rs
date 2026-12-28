@@ -4,6 +4,7 @@ use clipp_protocol::MACOS_LOGIN_APPROVAL_NOTICE;
 use std::{ffi::CString, os::unix::ffi::OsStrExt};
 
 const AGENT: &str = "Contents/Library/LaunchAgents/com.github.ohne-b.clipp-rs.plist";
+const REGISTRATION_UNAVAILABLE: &str = "Login startup needs the installed clipp-rs app";
 const CHANGE_FAILED: &str =
     "Could not change login startup. Check the installed app and Login Items in System Settings";
 
@@ -81,7 +82,7 @@ fn change(
 ) -> Result<()> {
     use Registration::*;
     // System Settings can change the item between the dashboard poll and this command.
-    let before = read().context("Login startup needs the installed clipp-rs app")?;
+    let before = read().context(REGISTRATION_UNAVAILABLE)?;
     let (ok, state) = if enabled == (before != Absent) {
         (true, Some(before))
     } else {
@@ -90,7 +91,7 @@ fn change(
     match (enabled, state) {
         (true, Some(Pending)) => bail!(MACOS_LOGIN_APPROVAL_NOTICE),
         (true, Some(Enabled)) | (false, Some(Absent)) if ok => {
-            if last_event == CHANGE_FAILED {
+            if last_event == REGISTRATION_UNAVAILABLE || last_event == CHANGE_FAILED {
                 last_event.clear();
             }
             Ok(())
@@ -102,7 +103,8 @@ fn change(
 #[cfg(test)]
 mod tests {
     use super::{
-        CHANGE_FAILED, MACOS_LOGIN_APPROVAL_NOTICE, Registration::*, change, report_registration,
+        CHANGE_FAILED, MACOS_LOGIN_APPROVAL_NOTICE, REGISTRATION_UNAVAILABLE, Registration::*,
+        change, report_registration,
     };
     use std::cell::Cell;
 
@@ -146,15 +148,21 @@ mod tests {
 
     #[test]
     fn successful_cancel_retry_retires_the_failure_before_reopen() {
+        check_cancel_retry(None, REGISTRATION_UNAVAILABLE);
+        check_cancel_retry(Some(Pending), CHANGE_FAILED);
+    }
+
+    fn check_cancel_retry(initial: Option<super::Registration>, expected: &str) {
+        let mut last = String::new();
+        let error = change(false, &mut last, || initial, |_| false).unwrap_err();
+        last = format!("{error:#}");
+
         let state = Cell::new(Pending);
         let read = || Some(state.get());
-        let mut last = String::new();
-        let error = change(false, &mut last, read, |_| false).unwrap_err();
-        last = format!("{error:#}");
         let mut capture = serde_json::json!({});
         report_registration(read(), &mut capture, &mut last);
         assert_eq!(capture["start_at_login_pending"], true);
-        assert_eq!(last, CHANGE_FAILED);
+        assert_eq!(last, expected);
 
         change(false, &mut last, read, |_| {
             state.set(Absent);
