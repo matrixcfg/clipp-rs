@@ -179,6 +179,8 @@ impl App {
             }
         }
         if fresh {
+            // A write can succeed even when its follow-up status was lost.
+            self.reconcile_preset_editor(&store);
             message(ui, "");
             if self.browse != Browse::default() {
                 self.send(ui, Job::Browse(self.browse.clone()));

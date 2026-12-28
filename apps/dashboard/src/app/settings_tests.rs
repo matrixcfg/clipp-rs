@@ -99,6 +99,22 @@ fn arena_status() -> Box<Status> {
     current
 }
 
+// Row 1 is clip length in Recording and frame rate in Video.
+fn pick_preset(store: &Store, group: usize, index: i32) {
+    let rows = store.get_preset_groups().row_data(group).unwrap().fields;
+    let mut row = rows.row_data(1).unwrap();
+    row.index = index;
+    rows.set_row_data(1, row);
+    store.invoke_submit_preset(false);
+}
+
+fn next_preset(jobs: &Receiver<Job>) -> GamePreset {
+    let Job::Preset(Command::SaveGamePreset { preset }) = jobs.try_recv().unwrap() else {
+        panic!("Expected a preset save")
+    };
+    *preset
+}
+
 #[test]
 fn preset_queue_rejection_restores_the_last_queued_rows() -> anyhow::Result<()> {
     let (ui, jobs, send) = dashboard()?;
@@ -133,12 +149,10 @@ fn preset_queue_rejection_restores_the_last_queued_rows() -> anyhow::Result<()> 
     focus_length();
     press(Key::DownArrow);
     press(Key::DownArrow);
-    let Job::Preset(Command::SaveGamePreset { preset }) = jobs.try_recv()? else {
-        panic!()
-    };
+    let preset = next_preset(&jobs);
     assert_eq!(preset.replay_seconds, Some(60));
     assert_eq!(length().index, 3);
-    current.game_presets = Some(vec![*preset]);
+    current.game_presets = Some(vec![preset]);
     send(Update::Status(current));
     send(Update::PresetResult(ARENA.into(), false, Ok(())));
     assert!(!store.get_preset_pending());
@@ -147,9 +161,7 @@ fn preset_queue_rejection_restores_the_last_queued_rows() -> anyhow::Result<()> 
 
     focus_length();
     press(Key::DownArrow);
-    assert!(
-        matches!(jobs.try_recv()?, Job::Preset(Command::SaveGamePreset { preset }) if preset.replay_seconds == Some(120))
-    );
+    assert_eq!(next_preset(&jobs).replay_seconds, Some(120));
     send(Update::PresetResult(
         ARENA.into(),
         false,
@@ -174,24 +186,11 @@ fn reopened_presets_keep_only_the_latest_pending_save_for_each_game() -> anyhow:
     send(Update::Status(current.clone()));
     let open = |path: &str| store.invoke_edit_preset(path.into(), "".into());
     let fields = |group| store.get_preset_groups().row_data(group).unwrap().fields;
-    let pick = |group, index| {
-        let rows = fields(group);
-        let mut row = rows.row_data(1).unwrap();
-        row.index = index;
-        rows.set_row_data(1, row);
-        store.invoke_submit_preset(false);
-    };
-    let next_save = || {
-        let Job::Preset(Command::SaveGamePreset { preset }) = jobs.try_recv().unwrap() else {
-            panic!("Expected a preset save")
-        };
-        *preset
-    };
     open(ARENA);
-    pick(0, 3); // 60 seconds
-    pick(0, 4); // queue full
+    pick_preset(&store, 0, 3); // 60 seconds
+    pick_preset(&store, 0, 4); // queue full
     store.invoke_close_preset();
-    let saved = next_save();
+    let saved = next_preset(&jobs);
     assert_eq!(saved.replay_seconds, Some(60));
     open(&ARENA.to_lowercase());
     assert_eq!(fields(0).row_data(1).unwrap().index, 3);
@@ -199,14 +198,14 @@ fn reopened_presets_keep_only_the_latest_pending_save_for_each_game() -> anyhow:
     send(Update::Status(current));
     send(Update::PresetResult(ARENA.into(), false, Ok(())));
 
-    pick(1, 1);
-    let first = next_save();
+    pick_preset(&store, 1, 1);
+    let first = next_preset(&jobs);
     assert_eq!((first.replay_seconds, first.fps), (Some(60), Some(24)));
-    pick(1, 2);
-    assert_eq!(next_save().fps, Some(30));
+    pick_preset(&store, 1, 2);
+    assert_eq!(next_preset(&jobs).fps, Some(30));
     store.invoke_close_preset();
     open(other);
-    assert_eq!(next_save().executable, std::path::Path::new(other));
+    assert_eq!(next_preset(&jobs).executable, std::path::Path::new(other));
     store.invoke_close_preset();
 
     let reject = |path: &str| {
@@ -231,6 +230,101 @@ fn reopened_presets_keep_only_the_latest_pending_save_for_each_game() -> anyhow:
     open(ARENA);
     assert_eq!(fields(1).row_data(1).unwrap().index, 0);
     assert_eq!(fields(0).row_data(1).unwrap().index, 3);
+    Ok(())
+}
+
+#[test]
+fn preset_reconnect_uses_the_saved_length_after_an_offline_failure() -> anyhow::Result<()> {
+    let (ui, jobs, send) = dashboard()?;
+    ui.show()?;
+    let store = ui.global::<Store>();
+    let mut current = arena_status();
+    send(Update::Status(current.clone()));
+    store.invoke_edit_preset(ARENA.into(), "".into());
+    pick_preset(&store, 0, 3);
+    let saved = next_preset(&jobs);
+    assert_eq!(saved.replay_seconds, Some(60));
+    pick_preset(&store, 1, 1);
+    pick_preset(&store, 1, 2); // queue full
+    assert_eq!(next_preset(&jobs).fps, Some(24));
+    store.set_preset_name("Draft".into());
+
+    // The first save succeeded, but neither post-command status could be read.
+    send(Update::Offline("Disconnected".into()));
+    send(Update::PresetResult(ARENA.into(), false, Ok(())));
+    send(Update::Offline("Disconnected".into()));
+    send(Update::PresetResult(
+        ARENA.into(),
+        false,
+        Err("Offline".into()),
+    ));
+    store.invoke_submit_preset(false); // focus loss while disconnected
+    assert!(jobs.try_recv().is_err());
+    current.game_presets = Some(vec![saved]);
+    send(Update::Status(current));
+    pick_preset(&store, 1, 2);
+    let edit = next_preset(&jobs);
+    assert_eq!((edit.replay_seconds, edit.fps), (Some(60), Some(30)));
+    assert_eq!(edit.name, "Draft");
+    store.set_preset_name("Final edit".into());
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+    let final_edit = next_preset(&jobs);
+    assert_eq!(final_edit.name, "Final edit");
+    assert_eq!(final_edit.replay_seconds, Some(60));
+    assert!(jobs.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn preset_reconnect_preserves_pending_edits_and_only_unsent_names() -> anyhow::Result<()> {
+    let (ui, jobs, send) = dashboard()?;
+    let store = ui.global::<Store>();
+    let mut current = arena_status();
+    send(Update::Status(current.clone()));
+    store.invoke_edit_preset(ARENA.into(), "".into());
+    pick_preset(&store, 0, 3);
+    let saved = next_preset(&jobs);
+    pick_preset(&store, 1, 1);
+    assert_eq!(next_preset(&jobs).fps, Some(24));
+    store.set_preset_name("New draft".into());
+    send(Update::Offline("Disconnected".into()));
+    send(Update::PresetResult(ARENA.into(), false, Ok(())));
+    current.game_presets = Some(vec![saved]);
+    send(Update::Status(current.clone()));
+    let fps = || {
+        store
+            .get_preset_groups()
+            .row_data(1)
+            .unwrap()
+            .fields
+            .row_data(1)
+            .unwrap()
+            .index
+    };
+    assert_eq!(fps(), 1);
+    let reject = || {
+        send(Update::PresetResult(
+            ARENA.into(),
+            false,
+            Err("Rejected".into()),
+        ))
+    };
+    reject();
+    assert_eq!(fps(), 0);
+    assert_eq!(store.get_preset_name(), "New draft");
+    store.invoke_submit_preset(false);
+    assert_eq!(next_preset(&jobs).name, "New draft");
+    send(Update::Offline("Disconnected".into()));
+    reject();
+    send(Update::Status(current.clone())); // unchanged since the last confirmed status
+    assert_eq!(store.get_preset_name(), "Arena");
+    send(Update::Offline("Disconnected".into()));
+    current.game_presets = Some(vec![]);
+    send(Update::Status(current));
+    assert!(store.get_preset_path().is_empty());
+    store.invoke_close_preset();
+    assert!(jobs.try_recv().is_err());
     Ok(())
 }
 

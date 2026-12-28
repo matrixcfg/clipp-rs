@@ -197,7 +197,7 @@ impl Editor {
             fields: vec![recording, quality, audio],
         }
     }
-    fn show(&self, store: &Store) {
+    fn show(&self, store: &Store, previous_name: Option<&str>) {
         let groups = ["Recording", "Video", "Audio"]
             .into_iter()
             .zip(&self.fields)
@@ -209,7 +209,10 @@ impl Editor {
             })
             .collect::<Vec<_>>();
         store.set_preset_groups(ModelRc::new(VecModel::from(groups)));
-        store.set_preset_name(self.preset.name.as_str().into());
+        // A reply may arrive while the user is still typing the next name.
+        if previous_name.is_none_or(|name| store.get_preset_name().trim() == name) {
+            store.set_preset_name(self.preset.name.as_str().into());
+        }
         store.set_preset_path(self.preset.executable.to_string_lossy().as_ref().into());
     }
     fn read(&self, store: &Store) -> GamePreset {
@@ -281,7 +284,7 @@ impl App {
             }),
             &self.sources,
         );
-        editor.show(&store);
+        editor.show(&store, None);
         self.preset_editor = Some(editor);
         if create {
             self.submit_preset(ui, false, true);
@@ -289,6 +292,10 @@ impl App {
     }
 
     pub(super) fn submit_preset(&mut self, ui: &Dashboard, remove: bool, create: bool) {
+        // A focus loss or close after disconnect must not save a stale full preset.
+        if self.settings.is_some() && !ui.get_connected() {
+            return;
+        }
         let store = ui.global::<Store>();
         let Some(editor) = &self.preset_editor else {
             return;
@@ -324,7 +331,7 @@ impl App {
                 .remember_submission(&store, preset);
             store.set_preset_pending(true);
         } else {
-            editor.show(&store);
+            editor.show(&store, None);
         }
     }
 
@@ -357,22 +364,41 @@ impl App {
         {
             return;
         }
-        if result.is_err() {
-            self.preset_editor = self
-                .presets
-                .iter()
-                .find(|p| executable_key(&p.executable) == key)
-                .map(|saved| Editor::new(saved.clone(), &self.sources));
-            if let Some(editor) = &self.preset_editor {
-                editor.show(&store);
-            }
-        } else if removed {
-            self.preset_editor = None;
+        if removed && result.is_ok() {
+            self.clear_preset_editor(&store);
+        } else if ui.get_connected() {
+            self.reconcile_preset_editor(&store);
         }
-        store.set_existing_preset(self.preset_editor.is_some());
-        if self.preset_editor.is_none() {
-            store.set_preset_path("".into());
+    }
+
+    pub(super) fn reconcile_preset_editor(&mut self, store: &Store) {
+        let Some(current) = &self.preset_editor else {
+            return;
+        };
+        let key = executable_key(&current.preset.executable);
+        if self.pending_presets.contains_key(&key) {
+            return;
         }
+        let Some(saved) = self
+            .presets
+            .iter()
+            .find(|p| executable_key(&p.executable) == key)
+        else {
+            self.clear_preset_editor(store);
+            return;
+        };
+        store.set_existing_preset(true);
+        if saved != &current.preset {
+            let editor = Editor::new(saved.clone(), &self.sources);
+            editor.show(store, Some(&current.preset.name));
+            self.preset_editor = Some(editor);
+        }
+    }
+
+    fn clear_preset_editor(&mut self, store: &Store) {
+        self.preset_editor = None;
+        store.set_existing_preset(false);
+        store.set_preset_path("".into());
     }
 }
 
@@ -410,8 +436,7 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
         if let Some(ui) = weak.upgrade() {
             let mut app = state.borrow_mut();
             app.submit_preset(&ui, false, false);
-            app.preset_editor = None;
-            ui.global::<Store>().set_preset_path("".into());
+            app.clear_preset_editor(&ui.global::<Store>());
         }
     });
     let weak = ui.as_weak();
