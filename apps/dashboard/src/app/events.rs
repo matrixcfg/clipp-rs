@@ -7,9 +7,9 @@ use crate::{
         dialogs,
     },
 };
-use clipp_protocol::{Command, TrashAction};
+use clipp_protocol::{Command, TrashAction, executable_key};
 use slint::ComponentHandle;
-use std::{cell::RefCell, ffi::OsStr, rc::Rc};
+use std::{cell::RefCell, ffi::OsStr, path::Path, rc::Rc};
 
 fn export_clip(app: &RefCell<App>, ui: &Dashboard, clip: clipp_protocol::Clip) {
     let screenshot = clip.kind == "screenshot";
@@ -30,11 +30,14 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
     use slint::{Model, ModelRc, VecModel};
     super::presets::attach(ui, app);
     super::editor::attach(ui, app);
-    fn add_app(ui: &Dashboard, p: &std::path::Path) {
+    fn add_app(ui: &Dashboard, p: &Path) {
         let store = ui.global::<crate::Store>();
         let mut apps: Vec<_> = store.get_audio_apps().iter().collect();
-        let path = p.to_string_lossy();
-        if apps.iter().any(|a| a.path.eq_ignore_ascii_case(&path)) {
+        let key = executable_key(p);
+        if apps
+            .iter()
+            .any(|app| executable_key(Path::new(app.path.as_str())) == key)
+        {
             message(ui, "This application is already in the audio mix.");
             return;
         }
@@ -43,7 +46,7 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
             return;
         }
         apps.push(crate::AudioApp {
-            path: path.as_ref().into(),
+            path: p.to_string_lossy().as_ref().into(),
             name: p
                 .file_stem()
                 .unwrap_or_default()
@@ -167,23 +170,21 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
                     return;
                 };
                 let mut app = app.borrow_mut();
-                let error = app.meter.as_ref().and_then(|m| m.error());
-                let level = app.meter.as_ref().and_then(|m| m.level());
-                if ui.get_page() != AppPage::Settings
-                    || ui.get_settings_section() != crate::SettingsSection::Audio
-                    || index != ui.get_mic_index()
-                    || start.elapsed().as_secs() >= 5
-                    || error.is_some()
-                    || level.is_none()
+                let reading = app.meter.as_ref().map_or(Ok(None), |m| m.poll());
+                if let Ok(Some(level)) = reading
+                    && ui.get_page() == AppPage::Settings
+                    && ui.get_settings_section() == crate::SettingsSection::Audio
+                    && index == ui.get_mic_index()
+                    && start.elapsed().as_secs() < 5
                 {
-                    app.stop_mic_test(&ui);
-                    if let Some(error) = error {
-                        message(&ui, format!("Microphone test: {error}"));
-                    } else if level.is_none() {
-                        message(&ui, "The microphone disconnected");
-                    }
-                } else {
-                    store.set_meter_level(level.unwrap_or_default() as i32);
+                    store.set_meter_level(level as i32);
+                    return;
+                }
+                app.stop_mic_test(&ui);
+                match reading {
+                    Err(error) => message(&ui, format!("Microphone test: {error}")),
+                    Ok(None) => message(&ui, "The microphone disconnected"),
+                    Ok(Some(_)) => {}
                 }
             },
         );
@@ -844,4 +845,57 @@ impl App {
         }
         self.tick_player(ui);
     }
+}
+
+#[test]
+fn audio_mixer_uses_platform_identity_and_limits_the_mix_to_eight_apps() -> anyhow::Result<()> {
+    use slint::Model;
+    use std::{cell::Cell, sync::mpsc};
+
+    #[cfg(unix)]
+    let (picked, running, alias) = ("/Games/A", "/Games/a", "/Games/./A");
+    #[cfg(windows)]
+    let (picked, running, alias) = (r"C:\Games\Å.exe", r"C:\Games\B.exe", r"\\?\c:\games\å.EXE");
+
+    let ui = crate::test_dashboard()?;
+    let app = super::bind_dashboard(&ui, None, mpsc::sync_channel(1).0, mpsc::channel().1);
+    let store = ui.global::<crate::Store>();
+    let add = |path: &str| {
+        app.borrow_mut().sources.audio_applications = vec![clipp_protocol::Choice {
+            id: path.into(),
+            label: "Game".into(),
+        }];
+        store.invoke_add_playing_app(0);
+    };
+    let saves = Rc::new(Cell::new(0));
+    let count = saves.clone();
+    store.on_save_settings(move || count.set(count.get() + 1));
+
+    add(picked);
+    add(running);
+    assert!(
+        store
+            .get_audio_apps()
+            .iter()
+            .map(|app| app.path.to_string())
+            .eq([picked, running])
+    );
+
+    add(alias);
+    add(running);
+    assert_eq!(
+        ui.get_message(),
+        "This application is already in the audio mix."
+    );
+    assert_eq!(saves.get(), 2);
+    for i in 2..=8 {
+        add(&format!("{picked}{i}.exe"));
+    }
+    assert_eq!(
+        ui.get_message(),
+        "Remove an application before adding another."
+    );
+    assert_eq!(store.get_audio_apps().row_count(), 8);
+    assert_eq!(saves.get(), 8);
+    Ok(())
 }

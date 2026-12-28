@@ -41,16 +41,16 @@ impl Meter {
         Ok(meter)
     }
 
-    pub fn error(&self) -> Option<String> {
+    pub fn poll(&self) -> Result<Option<u32>, String> {
         while let Some(message) = self.bus.pop() {
             if let gst::MessageView::Error(e) = message.view() {
-                return Some(e.error().to_string());
+                return Err(e.error().to_string());
             }
         }
-        None
+        Ok(self.level())
     }
 
-    pub fn level(&self) -> Option<u32> {
+    fn level(&self) -> Option<u32> {
         let mut peak = 0f32;
         while let Some(sample) = self.sink.try_pull_sample(ClockTime::ZERO) {
             let buffer = sample.buffer()?.map_readable().ok()?;

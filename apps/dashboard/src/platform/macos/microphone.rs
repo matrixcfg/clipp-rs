@@ -20,20 +20,19 @@ impl Meter {
             .context("Could not start the microphone test")
     }
 
-    pub fn error(&self) -> Option<String> {
-        match unsafe { clipp_meter_level(self.0.as_ptr()) } {
-            -1 => Some("Select an available microphone".into()),
-            -2 => Some("Allow microphone access in System Settings → Privacy & Security".into()),
-            -3 => Some("Open the installed app to request microphone access".into()),
-            _ => None,
-        }
+    pub fn poll(&self) -> Result<Option<u32>, String> {
+        poll_level(|| unsafe { clipp_meter_level(self.0.as_ptr()) })
     }
+}
 
-    pub fn level(&self) -> Option<u32> {
-        match unsafe { clipp_meter_level(self.0.as_ptr()) } {
-            101 => Some(0), // Waiting for permission or the first sample.
-            value => value.try_into().ok(),
-        }
+// Permission can change between native reads. Decode one snapshot per tick.
+fn poll_level(read: impl FnOnce() -> i32) -> Result<Option<u32>, String> {
+    match read() {
+        -1 => Err("Select an available microphone".into()),
+        -2 => Err("Allow microphone access in System Settings → Privacy & Security".into()),
+        -3 => Err("Open the installed app to request microphone access".into()),
+        101 => Ok(Some(0)), // Waiting for permission or the first sample.
+        value => Ok(value.try_into().ok()),
     }
 }
 
@@ -41,4 +40,17 @@ impl Drop for Meter {
     fn drop(&mut self) {
         unsafe { clipp_meter_close(self.0.as_ptr()) };
     }
+}
+
+#[test]
+fn pending_microphone_permission_can_be_denied_between_polls() {
+    let mut levels = [101, -2].into_iter();
+    let mut next = || levels.next().unwrap();
+    assert_eq!(poll_level(&mut next), Ok(Some(0)));
+    assert_eq!(
+        poll_level(next).unwrap_err(),
+        "Allow microphone access in System Settings → Privacy & Security"
+    );
+    assert_eq!(poll_level(|| 74), Ok(Some(74)));
+    assert_eq!(poll_level(|| -4), Ok(None));
 }

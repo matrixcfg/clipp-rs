@@ -91,11 +91,12 @@ impl Meter {
         }?;
         Ok(meter)
     }
-    pub fn error(&self) -> Option<String> {
-        self.error.try_recv().ok()
-    }
-    pub fn level(&self) -> Option<u32> {
+
+    pub fn poll(&self) -> Result<Option<u32>, String> {
+        if let Ok(error) = self.error.try_recv() {
+            return Err(error);
+        }
         let v = self.peak.swap(0, Ordering::Relaxed);
-        (v <= 100).then_some(v)
+        Ok((v <= 100).then_some(v))
     }
 }
