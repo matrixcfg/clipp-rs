@@ -245,7 +245,6 @@ pub(crate) fn capture_caption(ui: &Dashboard, settings: &Settings, sources: &Sou
             || settings.target == AUTO_GAME,
     );
     store.set_automatic_game(settings.target == AUTO_GAME);
-    active_sources(ui, settings, sources);
 }
 
 pub(crate) fn update_sources(

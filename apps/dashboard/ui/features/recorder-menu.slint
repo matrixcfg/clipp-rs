@@ -80,7 +80,11 @@ export component RecorderMenu inherits Rectangle {
                 y: (parent.height - self.height) / 2; width: 162px; model: Store.mic-options; current-index: Store.active-microphone;
                 menu-top: root.absolute-position.y + 6px; menu-bottom: root.absolute-position.y + root.height - 6px;
                 menu-right: root.absolute-position.x + root.width - 6px;
-                accessible-label: "Recorder microphone"; selected(index) => { root.pick-mic(index); }
+                accessible-label: "Recorder microphone";
+                selected(index) => {
+                    // A write may have succeeded even if its status was lost.
+                    if !Store.connected || index != self.requested-index { root.pick-mic(index); }
+                }
             }
             if root.recording || Store.preset-mic-label != "": Text { width: 162px; text: Store.preset-mic-label != "" ? Store.preset-mic-label : Store.mic-options[Store.active-microphone]; color: Theme.muted; font-size: 12px; overflow: elide; vertical-alignment: center; horizontal-alignment: right; }
         }

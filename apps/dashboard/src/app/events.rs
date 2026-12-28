@@ -781,19 +781,23 @@ impl App {
                 }
                 Update::SettingsResult(result) => self.settings_result(ui, result),
                 Update::MicrophoneResult {
+                    status,
                     result,
                     from_settings,
                 } => {
                     // Replies arrive in order. Only the last one ends the pending selection.
                     let store = ui.global::<crate::Store>();
                     store.set_pending_microphones(store.get_pending_microphones() - 1);
+                    if let Some(status) = status {
+                        self.update_status(ui, *status, result.as_ref().err().map(String::as_str));
+                    }
                     if from_settings {
                         self.settings_result(ui, result);
                     } else if let Err(error) = result {
                         message(ui, error);
                     }
                 }
-                Update::Status(status) => self.update_status(ui, *status),
+                Update::Status(status) => self.update_status(ui, *status, None),
                 Update::PresetResult(path, removed, result) => {
                     self.preset_result(ui, path, removed, result)
                 }

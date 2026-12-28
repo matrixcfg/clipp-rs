@@ -95,7 +95,12 @@ impl App {
         self.request(ui, command);
     }
 
-    pub(super) fn update_status(&mut self, ui: &Dashboard, status: Status) {
+    pub(super) fn update_status(
+        &mut self,
+        ui: &Dashboard,
+        status: Status,
+        command_error: Option<&str>,
+    ) {
         let fresh = !ui.get_connected();
         let active = status.capture["active"].as_bool().unwrap_or(false);
         let game = status.capture["game"].as_str().unwrap_or_default();
@@ -182,7 +187,10 @@ impl App {
                 self.open(ui, &id);
             }
         }
-        if status.last_event != self.last_event && needs_notice(&status.last_event) {
+        if status.last_event != self.last_event
+            && command_error != Some(status.last_event.as_str())
+            && needs_notice(&status.last_event)
+        {
             message(ui, status.last_event.as_str());
         }
         if let Some(warning) = new_storage_warning {
@@ -219,6 +227,9 @@ impl App {
             });
         let current = self.settings.insert(status.settings);
         if refresh_settings {
+            // A form rollback can use an older queued edit. Only recorder
+            // status and device refreshes own the active source labels.
+            settings::active_sources(ui, current, &self.sources);
             if self.pending_settings == 0 {
                 self.settings_choices = settings::populate(ui, current, &mut self.sources);
             } else {
@@ -395,7 +406,7 @@ fn needs_notice(event: &str) -> bool {
 mod tests {
     use super::{Dashboard, Job, settings, storage_fraction, storage_size};
     use crate::{AppPage, SettingsSection, Store, Theme, app, platform::client::Update};
-    use clipp_protocol::{AppTheme, Choice, Settings, Sources};
+    use clipp_protocol::{AppTheme, Choice, Settings, Sources, Status};
     use slint::{
         ComponentHandle,
         platform::{Key, PointerEventButton, WindowEvent},
@@ -438,14 +449,12 @@ mod tests {
         choose(ui, menu.x + 230., menu.y + 229., key);
     }
 
-    fn microphone_status(id: &str) -> Update {
-        Update::Status(
-            serde_json::from_value(serde_json::json!({
-                "pid": 7, "settings": { "microphone": id }, "capture": {},
-                "last_event": "", "library_revision": 0, "jobs": 0
-            }))
-            .unwrap(),
-        )
+    fn microphone_status(id: &str) -> Box<Status> {
+        serde_json::from_value(serde_json::json!({
+            "pid": 7, "settings": { "microphone": id }, "capture": {},
+            "last_event": "", "library_revision": 0, "jobs": 0
+        }))
+        .unwrap()
     }
 
     fn microphone_dashboard(
@@ -460,7 +469,7 @@ mod tests {
             updates.send(update).unwrap();
             ui.invoke_dispatch();
         };
-        reply(microphone_status(saved));
+        reply(Update::Status(microphone_status(saved)));
         reply(Update::Sources(Sources {
             microphones: ids
                 .iter()
@@ -474,8 +483,9 @@ mod tests {
         (jobs, reply)
     }
 
-    fn quick_result(result: Result<(), String>) -> Update {
+    fn quick_result(status: Option<Box<Status>>, result: Result<(), String>) -> Update {
         Update::MicrophoneResult {
+            status,
             result,
             from_settings: false,
         }
@@ -486,10 +496,7 @@ mod tests {
         let ui = dashboard(SettingsSection::Audio)?;
         let store = ui.global::<Store>();
         let (jobs, reply) = microphone_dashboard(&ui, "", &["", "default"]);
-        let confirm = |id| {
-            reply(microphone_status(id));
-            reply(quick_result(Ok(())));
-        };
+        let confirm = |id| reply(quick_result(Some(microphone_status(id)), Ok(())));
 
         for result in [Ok(()), Err("Rejected".into())] {
             pick_microphone(&ui, Key::Home);
@@ -505,10 +512,10 @@ mod tests {
             assert_eq!(store.get_active_microphone(), 1);
             pick_microphone(&ui, Key::Home);
             assert!(jobs.try_recv().is_err(), "Off is already queued");
-            if result.is_ok() {
-                reply(microphone_status(""));
-            }
-            reply(quick_result(result));
+            reply(quick_result(
+                result.is_ok().then(|| microphone_status("")),
+                result,
+            ));
         }
 
         assert_eq!(ui.get_message(), "Rejected");
@@ -548,20 +555,84 @@ mod tests {
         assert_eq!(store.get_pending_microphones(), 3);
         assert_eq!(store.get_requested_microphone(), 0);
 
-        reply(microphone_status(""));
-        reply(quick_result(Ok(())));
-        reply(microphone_status("usb"));
+        reply(quick_result(Some(microphone_status("")), Ok(())));
         reply(Update::MicrophoneResult {
+            status: Some(microphone_status("usb")),
             result: Ok(()),
             from_settings: true,
         });
         pick_microphone(&ui, Key::Home);
         assert!(jobs.try_recv().is_err(), "Off is already queued");
-        reply(microphone_status(""));
-        reply(quick_result(Ok(())));
+        reply(quick_result(Some(microphone_status("")), Ok(())));
         reply(Update::SettingsResult(Ok(())));
         assert_eq!(store.get_pending_microphones(), 0);
         assert_eq!(store.get_active_microphone(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn quick_microphone_can_retry_when_status_reports_rejection() -> anyhow::Result<()> {
+        let ui = dashboard(SettingsSection::Audio)?;
+        let (jobs, reply) = microphone_dashboard(&ui, "", &["", "usb"]);
+        pick_microphone(&ui, Key::End);
+        assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id == "usb"));
+        let revision = ui.get_message_revision();
+        let mut status = microphone_status("");
+        status.last_event = "Rejected".into();
+        status.library_revision += 1;
+        reply(quick_result(Some(status), Err("Rejected".into())));
+        // The library refresh has not returned yet.
+        assert_eq!(ui.get_message(), "Rejected");
+        assert_eq!(ui.get_message_revision(), revision + 1);
+        pick_microphone(&ui, Key::End);
+        assert!(matches!(jobs.try_recv(), Ok(Job::Microphone(id)) if id == "usb"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_replay_edit_keeps_confirmed_microphone() -> anyhow::Result<()> {
+        let ui = dashboard(SettingsSection::Audio)?;
+        let store = ui.global::<Store>();
+        let (jobs, reply) = microphone_dashboard(&ui, "", &["", "default"]);
+        pick_microphone(&ui, Key::End);
+        assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id == "default"));
+        ui.invoke_toggle_buffer();
+        ui.invoke_toggle_buffer();
+        reply(quick_result(Some(microphone_status("default")), Ok(())));
+        assert_eq!(store.get_active_microphone(), 1);
+        ui.invoke_toggle_buffer();
+        assert!(ui.get_message().contains("busy"));
+        for _ in 0..2 {
+            assert!(matches!(jobs.try_recv()?, Job::Settings(edit)
+                if edit.0.microphone == edit.1.microphone));
+        }
+        assert_eq!(store.get_active_microphone(), 1);
+        pick_microphone(&ui, Key::Home);
+        assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn quick_microphone_can_reverse_after_lost_status() -> anyhow::Result<()> {
+        let ui = dashboard(SettingsSection::Audio)?;
+        let (jobs, reply) = microphone_dashboard(&ui, "", &["", "default"]);
+        pick_microphone(&ui, Key::End);
+        assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id == "default"));
+        reply(Update::Offline("Status failed".into()));
+        reply(quick_result(None, Ok(())));
+        assert!(!ui.get_connected() && ui.get_recorder_menu_open());
+        assert_eq!(ui.global::<Store>().get_active_microphone(), 0);
+        press(&ui, Key::UpArrow);
+        assert!(
+            jobs.try_recv().is_err(),
+            "Clamping at Off is not a selection"
+        );
+        pick_microphone(&ui, Key::Home);
+        assert!(matches!(jobs.try_recv(), Ok(Job::Microphone(id)) if id.is_empty()));
+        reply(quick_result(Some(microphone_status("")), Ok(())));
+        assert!(ui.get_connected());
+        pick_microphone(&ui, Key::Home);
+        assert!(jobs.try_recv().is_err(), "Off is now confirmed");
         Ok(())
     }
 

@@ -68,7 +68,7 @@ export component DropDown inherits Rectangle {
     }
 
     function choose(index: int) {
-        if index >= 0 && index < root.model.length && index != root.requested-index {
+        if index >= 0 && index < root.model.length && (root.controlled || index != root.current-index) {
             if !root.controlled { root.current-index = index; }
             root.selected(index);
         }
@@ -111,7 +111,8 @@ export component DropDown inherits Rectangle {
                 return accept;
             }
             if event.text == Key.DownArrow || event.text == Key.UpArrow {
-                root.choose(clamp(root.requested-index + (event.text == Key.DownArrow ? 1 : -1), 0, root.model.length - 1));
+                let next = clamp(root.requested-index + (event.text == Key.DownArrow ? 1 : -1), 0, root.model.length - 1);
+                if next != root.requested-index { root.choose(next); }
                 return accept;
             }
             return reject;

@@ -69,6 +69,7 @@ pub enum Update {
     PresetResult(std::path::PathBuf, bool, Result<(), String>),
     SettingsResult(Result<(), String>),
     MicrophoneResult {
+        status: Option<Box<Status>>,
         result: Result<(), String>,
         from_settings: bool,
     },
@@ -279,6 +280,7 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
         }
         let connect = matches!(job, Some(Job::Connect));
         let mut after_status = None;
+        let mut microphone = None;
         match job {
             Some(Job::Stop) => return,
             Some(Job::Connect) => send(Update::Connecting),
@@ -288,21 +290,15 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                 let result = configure(|settings| {
                     crate::features::settings::apply_edit(settings, &before, after);
                 });
-                after_status = Some(if microphone_changed {
-                    Update::MicrophoneResult {
-                        result,
-                        from_settings: true,
-                    }
+                if microphone_changed {
+                    microphone = Some((result, true));
                 } else {
-                    Update::SettingsResult(result)
-                });
+                    after_status = Some(Update::SettingsResult(result));
+                }
             }
             Some(Job::Microphone(id)) => {
-                // Publish a rejection only when the same choice can be retried.
-                after_status = Some(Update::MicrophoneResult {
-                    result: configure(|settings| settings.microphone = id),
-                    from_settings: false,
-                });
+                let result = configure(|settings| settings.microphone = id);
+                microphone = Some((result, false));
             }
             Some(Job::SaveShortcuts(shortcuts)) => {
                 let result = configure(|settings| shortcuts.apply(settings));
@@ -373,14 +369,27 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
         } else {
             status()
         };
+        // Status.last_event can report the same rejection. Deliver it with the
+        // result so retry is available before a library refresh can block.
+        let publish = |status| {
+            if let Some((result, from_settings)) = microphone {
+                send(Update::MicrophoneResult {
+                    status,
+                    result,
+                    from_settings,
+                });
+            } else if let Some(status) = status {
+                send(Update::Status(status));
+            }
+        };
         match result {
             Ok(status) => {
                 render = render.filter(|active| active.running(&status));
                 let first_connection = !connected;
                 connected = true;
-                if status_before.as_ref() != Some(&status) {
-                    send(Update::Status(Box::new(status.clone())));
-                }
+                publish(
+                    (status_before.as_ref() != Some(&status)).then(|| Box::new(status.clone())),
+                );
                 // An accepted command can still be waiting on the media worker.
                 // Reconcile exactly the requests sent before this idle status.
                 if pending_trash > 0 && status.jobs == 0 {
@@ -403,6 +412,7 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                 status_before = None;
                 revision = None;
                 send(Update::Offline(error.to_string()));
+                publish(None);
             }
         }
         if let Some(update) = after_status {
