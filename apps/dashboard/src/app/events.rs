@@ -656,6 +656,41 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
     });
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn caption_close_stops_playback_and_queues_the_last_preset_edit() -> anyhow::Result<()> {
+    use std::sync::mpsc;
+
+    let ui = crate::test_dashboard()?;
+    let (tx, jobs) = mpsc::sync_channel(4);
+    let _app = super::bind_dashboard(&ui, None, tx, mpsc::channel().1);
+    let dir = tempfile::tempdir()?;
+    let _frame = crate::platform::frame::InstanceWindow::attach(&ui, dir.path().join("test.sock"))?;
+    ui.set_integrated_frame(true);
+    ui.show()?;
+
+    let store = ui.global::<crate::Store>();
+    store.invoke_edit_preset("/games/arena".into(), "Arena".into());
+    store.set_preset_name("Final edit".into());
+    ui.set_player_open(true);
+    ui.set_playing(true);
+    store.set_preview_id("preview".into());
+    store.set_preview_muted(false);
+    ui.invoke_window_close();
+
+    assert!(!ui.window().is_visible());
+    assert!(!ui.get_player_open() && !ui.get_playing());
+    assert!(store.get_preview_id().is_empty() && store.get_preview_muted());
+    for expected in ["Arena", "Final edit"] {
+        let Job::Preset(Command::SaveGamePreset { preset }) = jobs.try_recv()? else {
+            anyhow::bail!("Expected a preset save")
+        };
+        assert_eq!(preset.name, expected);
+    }
+    assert!(jobs.try_recv().is_err());
+    Ok(())
+}
+
 impl App {
     fn dispatch(&mut self, ui: &Dashboard) {
         while let Ok(update) = self.updates.try_recv() {
