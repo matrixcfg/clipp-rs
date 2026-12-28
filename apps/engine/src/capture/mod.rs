@@ -54,15 +54,15 @@ struct Run {
     last_frame_at: Instant,
 }
 impl Run {
-    fn scan(&mut self) {
+    const MAX_PROGRESS_LEAD: f64 = 1.99;
+
+    fn scan(&mut self) -> Result<()> {
         let frame = self.encoder.progress.lock().unwrap().frames;
         if self.last_frame != frame {
             self.last_frame = frame;
             self.last_frame_at = Instant::now();
         }
-        while self.dir.join(self.segments.part(self.closed)).is_file() {
-            self.closed += 1;
-        }
+        self.segments.advance(&self.dir, &mut self.closed)
     }
     fn stalled(&self) -> bool {
         self.last_frame_at.elapsed() >= Duration::from_secs(2)
@@ -70,8 +70,27 @@ impl Run {
     fn position(&self) -> f64 {
         self.encoder.position().clamp(
             self.closed.saturating_sub(1) as f64,
-            self.closed as f64 + 1.99,
+            self.closed as f64 + Self::MAX_PROGRESS_LEAD,
         )
+    }
+
+    fn requested_end(&mut self) -> f64 {
+        let scan = self.scan();
+        let time = self
+            .encoder
+            .position()
+            .max(self.closed.saturating_sub(1) as f64);
+        // Never cap a save against a failed lookup. Pinning will retry the
+        // missing range on the next tick or after the encoder drains.
+        if scan.is_err() || time <= self.closed as f64 + Self::MAX_PROGRESS_LEAD {
+            return time;
+        }
+        // A missing entry can also hide later segments. Confirm the progress
+        // ceiling without advancing the contiguous prefix used for pruning.
+        match spool::segment_end(&self.dir, self.segments) {
+            Ok(last) => time.min(last.max(self.closed) as f64 + Self::MAX_PROGRESS_LEAD),
+            Err(_) => time,
+        }
     }
 }
 type Export = thread::JoinHandle<Result<(PathBuf, String, std::io::Result<()>)>>;
@@ -264,12 +283,11 @@ impl Capture {
             self.jobs.len() < MAX_JOBS,
             "Export queue is full; saved and failed export intents are retained"
         );
-        run.scan();
+        let end = run.requested_end();
         ensure!(
             !run.stalled(),
             "The source has stopped delivering frames. Resume the selected window or select its display"
         );
-        let end = run.position();
         ensure!(end > 0.0, "Waiting for the first video frame");
         let start = ((end - seconds as f64).floor().max(0.) as u32).max(run.first);
         let job = Job::create(
@@ -300,7 +318,7 @@ impl Capture {
                 .any(|j| !j.failed && j.intent.end.is_none()),
             "A session is already recording"
         );
-        run.scan();
+        run.scan()?;
         ensure!(
             !run.stalled(),
             "The source has stopped delivering frames. Resume it before starting a session"
@@ -326,13 +344,12 @@ impl Capture {
             .iter_mut()
             .find(|j| !j.failed && j.intent.end.is_none())
             .context("No recording session is active")?;
-        run.scan();
-        job.finish_at(run.position().max(job.intent.start as f64 + 0.001))
+        job.finish_at(run.requested_end().max(job.intent.start as f64 + 0.001))
     }
 
     pub fn bookmark(&mut self) -> Result<()> {
         let run = self.run.as_mut().context("Capture is stopped")?;
-        run.scan();
+        run.scan()?;
         ensure!(
             !run.stalled(),
             "The capture source is paused. Resume it before adding a bookmark"
@@ -352,10 +369,15 @@ impl Capture {
         // A source switch can start the next run before the next Discord update.
         #[cfg(target_os = "linux")]
         self.detector.end_run();
-        run.scan();
-        let requested_end = run.position();
+        let requested_end = run.requested_end();
         let stop = run.encoder.finish();
-        run.scan();
+        drop(run.encoder);
+        let scan = run.segments.advance(&run.dir, &mut run.closed);
+        // Only a shortfall needs a directory walk. Check the retained run
+        // once, never the history of pins in each session.
+        let tail = std::cell::LazyCell::new(|| {
+            scan.and_then(|_| spool::segment_end(&run.dir, run.segments))
+        });
         let mut protect = false;
         for job in self.jobs.iter_mut().filter(|j| j.intent.run == run.id) {
             if job.failed {
@@ -367,20 +389,31 @@ impl Capture {
             if job.ready() {
                 continue;
             }
-            let end = job
-                .intent
-                .end
-                .unwrap_or(requested_end)
-                .min(run.closed as f64);
+            let end = job.intent.end.unwrap_or(requested_end);
             let result = (|| -> Result<()> {
-                ensure!(
-                    end > job.intent.start as f64,
-                    "No completed video frames in the requested interval"
-                );
-                if job.intent.end != Some(end) {
+                // Recovery needs the fractional stop even if discovery or
+                // pinning fails. Never replace an earlier explicit stop.
+                if job.intent.end.is_none() && end > job.intent.start as f64 {
                     job.finish_at(end)?;
                 }
-                job.pin(&run.dir, run.closed)
+                let mut closed = run.closed;
+                if end > closed as f64 {
+                    match &*tail {
+                        Ok(last) => closed = closed.max(*last),
+                        Err(e) => bail!("Checking final recording segments: {e:#}"),
+                    }
+                }
+                ensure!(
+                    end.min(closed as f64) > job.intent.start as f64,
+                    "No completed video frames in the requested interval"
+                );
+                // A later segment beyond a gap forces pinning to retry the
+                // gap before we can commit a shorter, unfinished tail.
+                job.pin(&run.dir, closed)?;
+                if end > closed as f64 {
+                    job.finish_at(closed as f64)?;
+                }
+                Ok(())
             })();
             if let Err(e) = result {
                 protect = true;
@@ -388,7 +421,6 @@ impl Capture {
                 self.events.push(CaptureEvent::Error(e.to_string()));
             }
         }
-        drop(run.encoder);
         if !protect {
             fs::remove_dir_all(run.dir)?;
         }
@@ -417,7 +449,7 @@ impl Capture {
             self.events.push(CaptureEvent::Error(reason));
             return self.finish_run();
         }
-        run.scan();
+        run.scan()?;
         if run.last_frame_at.elapsed() >= Duration::from_secs(3) {
             run.encoder.child.kill()?;
             self.events.push(CaptureEvent::Error("The encoder made no progress for three seconds. Capture stopped and completed segments were retained".into()));
