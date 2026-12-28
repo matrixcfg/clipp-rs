@@ -81,6 +81,11 @@ impl Media {
         let thread = thread::Builder::new()
             .name("library".into())
             .spawn(move || {
+                let refresh_usage = || {
+                    if let Ok(bytes) = library.used_bytes() {
+                        used.store(bytes, Ordering::Release);
+                    }
+                };
                 let mut next_cleanup = Instant::now();
                 loop {
                     if scan.swap(false, Ordering::AcqRel) {
@@ -88,18 +93,14 @@ impl Media {
                             let _ = events
                                 .try_send(Event::Notice(format!("Library recovery error: {e}")));
                         }
-                        if let Ok(bytes) = library.used_bytes() {
-                            used.store(bytes, Ordering::Release);
-                        }
+                        refresh_usage();
                         rev.fetch_add(1, Ordering::Release);
                     }
                     if Instant::now() >= next_cleanup {
                         let result = library.expire_trash(retention.load(Ordering::Acquire));
                         // A partial failure can also change the catalog and free space.
                         if !matches!(result, Ok(false)) {
-                            if let Ok(bytes) = library.used_bytes() {
-                                used.store(bytes, Ordering::Release);
-                            }
+                            refresh_usage();
                             rev.fetch_add(1, Ordering::Release);
                             if let Err(error) = result {
                                 let _ = events.try_send(Event::Notice(format!(
@@ -145,9 +146,7 @@ impl Media {
                                 Err(error) => RenderState::Failed(error),
                             };
                             // Publish the exact result separately from transient capture notices.
-                            if let Ok(bytes) = library.used_bytes() {
-                                used.store(bytes, Ordering::Release);
-                            }
+                            refresh_usage();
                             job.result.set(state).unwrap();
                             rev.fetch_add(1, Ordering::Release);
                             n.fetch_sub(1, Ordering::Release);
@@ -186,9 +185,13 @@ impl Media {
                         used.store(amount, Ordering::Release);
                         Ok(msg)
                     });
+                    let text = result.unwrap_or_else(|e| {
+                        // A failed batch or budget check can still have deleted some files.
+                        refresh_usage();
+                        format!("Library error: {e}")
+                    });
                     rev.fetch_add(1, Ordering::Release);
                     n.fetch_sub(1, Ordering::Release);
-                    let text = result.unwrap_or_else(|e| format!("Library error: {e}"));
                     let _ = events.try_send(Event::Notice(text));
                 }
             })?;
