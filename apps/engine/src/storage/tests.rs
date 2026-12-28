@@ -952,22 +952,27 @@ fn storage_limit_removes_trash_first_and_protects_favorites_and_imports() {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
     let size = 1_i64 << 29;
-    for (i, (id, kind)) in [
-        ("Clip-a", "clip"),
-        ("Import-b", "import"),
-        ("Clip-e", "clip"),
-        ("Session-c", "session"),
-        ("Clip-d", "clip"),
+    let fixture = b"fixture";
+    // Let the import pass file-size verification and keep the protected pair at 1 GiB.
+    let import_size = fixture.len() as i64;
+    for (i, (id, kind, bytes)) in [
+        ("Clip-a", "clip", 2 * size - import_size),
+        ("Import-b", "import", import_size),
+        ("Clip-e", "clip", size),
+        ("Session-c", "session", size),
+        ("Clip-d", "clip", size),
     ]
     .iter()
     .enumerate()
     {
-        lib.db.execute("INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready) VALUES(?1,?1,?1||'.mp4',?2,1000,?3,?4,1)",rusqlite::params![id,kind,i as i64,size]).unwrap();
-        fs::write(
-            dir.path().join("media").join(format!("{id}.mp4")),
-            b"fixture",
-        )
-        .unwrap();
+        lib.db
+            .execute(
+                "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready)
+                 VALUES(?1,?1,?1||'.mp4',?2,1000,?3,?4,1)",
+                rusqlite::params![id, kind, i as i64, bytes],
+            )
+            .unwrap();
+        fs::write(dir.path().join("media").join(format!("{id}.mp4")), fixture).unwrap();
     }
     lib.favorite("Clip-a", true).unwrap();
     // A favorite can be added after a candidate was chosen for eviction.
