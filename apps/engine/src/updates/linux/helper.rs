@@ -64,7 +64,13 @@ impl LocalCopy {
             meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o077 == 0,
             "Update directory must be private"
         );
-        let file = File::create_new(descriptor(&directory).join(SLOT))?;
+        // Debian packages keep this mode when published outside the private directory.
+        let file = File::from(openat(
+            &directory,
+            SLOT,
+            OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
         Ok(Self {
             file,
             directory,
@@ -82,6 +88,14 @@ impl LocalCopy {
         // An executable cannot be launched while it is open for writing.
         self.file = locked;
         Ok(())
+    }
+
+    fn publish_debian(&self) -> Result<PathBuf> {
+        let path = self.root.with_file_name("clipp-rs-update.deb");
+        check_file(self.path().symlink_metadata()?, &self.file)?;
+        renameat(&self.directory, SLOT, CWD, &path)?;
+        check_file(path.symlink_metadata()?, &self.file)?;
+        Ok(path)
     }
 
     fn remove_owned(&self) {
@@ -211,12 +225,8 @@ impl Prepared {
             Package::Debian => {
                 // Leave the verified file available after the engine exits.
                 // The system package installer owns authorization and installation.
-                let path = next.root.with_file_name("clipp-rs-update.deb");
-                check_file(next.path().symlink_metadata()?, &next.file)?;
-                renameat(&next.directory, SLOT, CWD, &path)?;
-                check_file(path.symlink_metadata()?, &next.file)?;
                 Command::new("xdg-open")
-                    .arg(path)
+                    .arg(next.publish_debian()?)
                     .spawn()
                     .context("Open the Linux package installer")?;
             }
@@ -320,6 +330,37 @@ fn replace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_debian_package_is_private() -> Result<()> {
+        const CHILD_DIR: &str = "CLIPP_TEST_DEB_DIR";
+        if let Some(root) = std::env::var_os(CHILD_DIR) {
+            let cache = PathBuf::from(root).join("cache");
+            fs::create_dir(&cache)?;
+            let mut copy = LocalCopy::new(&cache)?;
+            fs::write(copy.path(), b"package")?;
+            copy.lock_read_only()?;
+            copy.publish_debian()?;
+            return Ok(());
+        }
+
+        // The umask is process-wide. Only change it in the isolated child.
+        let dir = tempfile::tempdir()?;
+        let status = Command::new("/bin/sh")
+            .args(["-c", r#"umask 000 && exec "$@""#, "sh"])
+            .arg(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "updates::helper::tests::published_debian_package_is_private",
+            ])
+            .env(CHILD_DIR, dir.path())
+            .status()?;
+        assert!(status.success());
+        let published = dir.path().join("cache/clipp-rs-update.deb");
+        assert_eq!(fs::read(&published)?, b"package");
+        assert_eq!(published.symlink_metadata()?.mode() & 0o777, 0o600);
+        Ok(())
+    }
 
     #[test]
     fn preparation_budgets_the_entire_remaining_copy_on_the_destination() -> Result<()> {
