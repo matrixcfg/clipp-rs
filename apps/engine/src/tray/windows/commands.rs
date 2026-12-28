@@ -8,6 +8,7 @@ use std::{
 
 pub(super) enum Command {
     Bind(Edit),
+    Restore(Rollback),
     Notice(String),
     Stop,
 }
@@ -34,7 +35,7 @@ impl Commands {
                     .count()
                     < 2
             }
-            Command::Stop => unreachable!(),
+            Command::Restore(_) | Command::Stop => unreachable!(),
         };
         ensure!(available && wake(), "Tray is unavailable");
         queue.push_back(command);
@@ -46,7 +47,7 @@ impl Commands {
         keys: Keys,
         deadline: Instant,
         wake: impl FnOnce() -> bool,
-    ) -> Result<mpsc::Receiver<Result<(), String>>> {
+    ) -> Result<mpsc::Receiver<BindResult>> {
         // A zero-capacity send succeeds only if the controller accepted the
         // result. A buffered reply can race a timeout and commit a late edit.
         let (reply, result) = mpsc::sync_channel(0);
@@ -57,6 +58,31 @@ impl Commands {
         };
         self.push(Command::Bind(edit), wake)?;
         Ok(result)
+    }
+
+    pub(super) fn restore(
+        &self,
+        rollback: Option<Rollback>,
+        wake: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        let Some(rollback) = rollback else {
+            return Ok(());
+        };
+        let mut pending = self.0.lock().unwrap();
+        let queue = pending.as_mut().context("Tray is unavailable")?;
+        // The controller submits compensation before accepting another edit.
+        // Keep it pending even if the wake fails. No caller needs to wait for it.
+        queue.push_front(Command::Restore(rollback));
+        ensure!(wake(), "Tray is unavailable");
+        Ok(())
+    }
+
+    pub(super) fn restoring(&self, active: &Hotkeys) -> bool {
+        let pending = self.0.lock().unwrap();
+        matches!(
+            pending.as_ref().and_then(VecDeque::front),
+            Some(Command::Restore(undo)) if undo.rejected == active.id_block
+        )
     }
 
     pub(super) fn notify(&self, text: &str, wake: impl FnOnce() -> bool) {
@@ -96,10 +122,38 @@ impl Commands {
     }
 }
 
+type BindResult = Result<Option<Rollback>, String>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Rollback {
+    rejected: usize,
+    previous: Hotkeys,
+}
+
+impl Rollback {
+    pub(super) fn apply(
+        mut self,
+        active: &mut Hotkeys,
+        replace: impl FnOnce(Hotkeys, Hotkeys) -> Result<()>,
+    ) -> Result<()> {
+        if active.id_block != self.rejected {
+            return Ok(());
+        }
+        // The Windows queue may have drained while settings were being saved.
+        self.previous.changes_since_drain = active.changes_since_drain + 1;
+        let result = replace(*active, self.previous);
+        *active = self.previous;
+        if result.is_err() {
+            active.keys = Keys::default();
+        }
+        result
+    }
+}
+
 pub(super) struct Edit {
     keys: Keys,
     deadline: Instant,
-    reply: mpsc::SyncSender<Result<(), String>>,
+    reply: mpsc::SyncSender<BindResult>,
 }
 
 impl Edit {
@@ -116,24 +170,27 @@ impl Edit {
             return None;
         }
         if self.keys == active.keys {
-            let _ = self.reply.send(Ok(()));
+            let _ = self.reply.send(Ok(None));
             return None;
         }
         let Some((new, restored)) = active.edit(self.keys) else {
             let _ = self.reply.send(Err("Tray is unavailable".into()));
             return None;
         };
-        let error = match replace(*active, new) {
-            Ok(()) if !self.expired() && self.reply.send(Ok(())).is_ok() => {
-                *active = new;
+        let rollback = || Rollback {
+            rejected: new.id_block,
+            previous: restored,
+        };
+        let result = replace(*active, new);
+        *active = new;
+        let error = match result {
+            Ok(()) if !self.expired() && self.reply.send(Ok(Some(rollback()))).is_ok() => {
                 return None;
             }
             Ok(()) => None,
             Err(error) => Some(error.to_string()),
         };
-        *active = restored;
-        if replace(new, restored).is_err() {
-            active.keys = Keys::default();
+        if rollback().apply(active, replace).is_err() {
             let error = error.unwrap_or_else(|| "Shortcut edit timed out".into());
             let message = format!("{error}; previous shortcuts could not be restored");
             if let Err(mpsc::SendError(Err(message))) = self.reply.send(Err(message)) {
@@ -164,10 +221,19 @@ mod tests {
         active: &mut Hotkeys,
         requested: Keys,
         replace: impl FnMut(Hotkeys, Hotkeys) -> Result<()>,
-    ) -> Result<(), String> {
+    ) -> BindResult {
         let result = commands
             .bind(requested, Instant::now() + TIMEOUT, || true)
             .unwrap();
+        finish_bind(commands, active, result, replace)
+    }
+
+    fn finish_bind(
+        commands: &Commands,
+        active: &mut Hotkeys,
+        result: mpsc::Receiver<BindResult>,
+        replace: impl FnMut(Hotkeys, Hotkeys) -> Result<()>,
+    ) -> BindResult {
         let Some(Command::Bind(edit)) = commands.next() else {
             panic!("missing edit")
         };
@@ -193,10 +259,13 @@ mod tests {
         })
         .unwrap();
         assert_eq!(active.keys, keys("F9"));
-        bind(&commands, &mut active, keys("F9"), |_, _| {
+        let unchanged = bind(&commands, &mut active, keys("F9"), |_, _| {
             panic!("already bound")
         })
         .unwrap();
+        commands
+            .restore(unchanged, || panic!("nothing to undo"))
+            .unwrap();
 
         commands.notify("first", || true);
         commands.notify("lost", || false);
@@ -232,6 +301,89 @@ mod tests {
     }
 
     #[test]
+    fn failed_save_restores_before_later_edits_even_after_a_lost_wake() {
+        let commands = Commands::new();
+        let mut active = Hotkeys::new(keys("F9"));
+        let undo = bind(&commands, &mut active, keys("F8"), |_, _| Ok(())).unwrap();
+        let rejected = active.id(0);
+        assert!(commands.restore(undo, || false).is_err());
+        // A later edit times out before the owner can service either command.
+        drop(commands.bind(keys("F7"), Instant::now(), || true).unwrap());
+        let retry = commands
+            .bind(keys("F8"), Instant::now() + TIMEOUT, || true)
+            .unwrap();
+        assert!(commands.restoring(&active));
+        let Some(Command::Restore(undo)) = commands.next() else {
+            panic!("lost restoration")
+        };
+        undo.apply(&mut active, |old, new| {
+            assert_eq!((old.keys, new.keys), (keys("F8"), keys("F9")));
+            Ok(())
+        })
+        .unwrap();
+        assert!(!commands.restoring(&active));
+        assert_eq!(
+            hotkey_action(&active, rejected as usize, (VK_F8 as isize) << 16),
+            0
+        );
+        let error = finish_bind(&commands, &mut active, retry, |_, new| {
+            ensure!(new.keys != keys("F8"), "busy");
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error, "busy");
+        assert_eq!(active.keys, keys("F9"));
+    }
+
+    #[test]
+    fn in_flight_restoration_finishes_before_a_new_edit_even_on_failure() {
+        for fails in [false, true] {
+            let commands = Commands::new();
+            let mut active = Hotkeys::new(keys("F9"));
+            let undo = bind(&commands, &mut active, keys("F8"), |_, _| Ok(())).unwrap();
+            commands.restore(undo, || true).unwrap();
+            let Some(Command::Restore(undo)) = commands.next() else {
+                panic!("lost restoration")
+            };
+            let mut next = None;
+            let result = undo.apply(&mut active, |_, new| {
+                assert_eq!(new.keys, keys("F9"));
+                next = Some(
+                    commands
+                        .bind(keys("F7"), Instant::now() + TIMEOUT, || true)
+                        .unwrap(),
+                );
+                ensure!(!fails, "busy");
+                Ok(())
+            });
+            assert_eq!(result.is_err(), fails);
+            assert_eq!(
+                active.keys,
+                if fails { Keys::default() } else { keys("F9") }
+            );
+            finish_bind(&commands, &mut active, next.unwrap(), |_, _| Ok(())).unwrap();
+            assert_eq!(active.keys, keys("F7"));
+            assert!(commands.next().is_none());
+        }
+    }
+
+    #[test]
+    fn superseded_restoration_leaves_a_newer_binding_alone() {
+        let commands = Commands::new();
+        let mut active = Hotkeys::new(keys("F9"));
+        let undo = bind(&commands, &mut active, keys("F8"), |_, _| Ok(())).unwrap();
+        bind(&commands, &mut active, keys("F7"), |_, _| Ok(())).unwrap();
+        commands.restore(undo, || true).unwrap();
+        assert!(!commands.restoring(&active));
+        let Some(Command::Restore(undo)) = commands.next() else {
+            panic!("lost restoration")
+        };
+        undo.apply(&mut active, |_, _| panic!("overwrote a newer binding"))
+            .unwrap();
+        assert_eq!(active.keys, keys("F7"));
+    }
+
+    #[test]
     fn abandoned_session_presses_stay_stale_across_rollback_and_immediate_retry() {
         let previous = validate("", "F9", "", "").unwrap();
         let requested = validate("", "F8", "", "").unwrap();
@@ -246,7 +398,7 @@ mod tests {
             };
             // Until the controller receives, a successful edit cannot be acknowledged.
             assert!(matches!(
-                edit.reply.try_send(Ok(())),
+                edit.reply.try_send(Ok(None)),
                 Err(mpsc::TrySendError::Full(_))
             ));
             let mut receiver = Some(result);
@@ -296,6 +448,15 @@ mod tests {
         while let Some((new, restored)) = active.edit(requested) {
             assert!(active.id(5) < new.id(0) && new.id(5) < restored.id(0));
             assert!(restored.id(5) <= 0xbfff);
+            if restored.edit(requested).is_none() {
+                let undo = bind(&commands, &mut active, requested, |_, _| Ok(()))
+                    .unwrap()
+                    .unwrap();
+                assert!(active.edit(keys("F7")).is_none());
+                undo.apply(&mut active, |_, _| Ok(())).unwrap();
+                assert_eq!(active, restored);
+                break;
+            }
             active = restored;
         }
         let last = active.id(0);

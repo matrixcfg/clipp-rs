@@ -4,7 +4,7 @@ mod menu;
 
 use crate::runtime::Event;
 use anyhow::{Result, bail};
-use commands::{Command, Commands};
+use commands::{Command, Commands, Rollback};
 use std::{
     cell::Cell,
     os::windows::{
@@ -87,7 +87,7 @@ fn native(chord: Chord) -> (u32, u32) {
     (mods, key)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Hotkeys {
     keys: Keys,
     id_block: usize,
@@ -181,7 +181,10 @@ impl Tray {
     fn signal(&self) -> bool {
         unsafe { SetEvent(self.wake.as_raw_handle()) != 0 }
     }
-    pub fn bind(&self, settings: &clipp_protocol::Settings) -> Result<()> {
+    fn signal_or_post(&self) -> bool {
+        self.signal() || unsafe { PostMessageW(self.hwnd as HWND, WM_NULL, 0, 0) != 0 }
+    }
+    pub fn bind(&self, settings: &clipp_protocol::Settings) -> Result<Option<Rollback>> {
         let keys = bindings(settings)?;
         let deadline = Instant::now() + Duration::from_secs(3);
         self.commands
@@ -189,12 +192,15 @@ impl Tray {
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))?
             .map_err(anyhow::Error::msg)
     }
+    pub fn restore(&self, rollback: Option<Rollback>) -> Result<()> {
+        self.commands.restore(rollback, || self.signal_or_post())
+    }
     pub fn notify(&self, s: &str) {
         self.commands.notify(s, || self.signal());
     }
     pub fn close(self) {
         self.commands.stop(
-            || self.signal() || unsafe { PostMessageW(self.hwnd as HWND, WM_NULL, 0, 0) != 0 },
+            || self.signal_or_post(),
             || unsafe {
                 SendNotifyMessageW(self.hwnd as HWND, WM_CANCELMODE, 0, 0);
             },
@@ -312,6 +318,15 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
                             let _ = events.try_send(Event::Notice(error));
                         }
                     }
+                    Some(Command::Restore(rollback)) => {
+                        if let Err(error) =
+                            rollback.apply(&mut active, |old, new| replace(hwnd, old, new))
+                        {
+                            let _ = events.try_send(Event::Notice(format!(
+                                "Shortcut error: {error}; previous shortcuts could not be restored"
+                            )));
+                        }
+                    }
                     Some(Command::Notice(s)) => {
                         data.uFlags = NIF_INFO;
                         // Saved recordings have their own opt-in sound when the export completes.
@@ -346,6 +361,7 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
                 }
                 let action = match msg.message {
                     WM_QUIT => break,
+                    WM_HOTKEY if pending.restoring(&active) => continue,
                     WM_HOTKEY => hotkey_action(&active, msg.wParam, msg.lParam),
                     WM_COMMAND => msg.wParam as u32 & 0xffff,
                     SHOW_MENU => {

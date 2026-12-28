@@ -200,6 +200,9 @@ impl Engine {
             !restart || !state.recording,
             "Stop the current session before changing capture settings"
         );
+        #[cfg(windows)]
+        let rollback = self.tray.bind(&next)?;
+        #[cfg(not(windows))]
         self.tray.bind(&next)?;
         let apply = (|| -> Result<()> {
             let arm = restart
@@ -229,6 +232,14 @@ impl Engine {
             Ok(())
         })();
         if let Err(e) = apply {
+            #[cfg(windows)]
+            let e = match self.tray.restore(rollback) {
+                Ok(()) => e,
+                Err(error) => {
+                    anyhow::anyhow!("{e:#}. Could not signal shortcut restoration: {error:#}")
+                }
+            };
+            #[cfg(not(windows))]
             let _ = self.tray.bind(&self.settings);
             if !restart {
                 return Err(e);
