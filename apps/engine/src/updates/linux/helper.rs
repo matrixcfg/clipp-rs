@@ -268,10 +268,8 @@ fn verified_name(file: &File) -> Option<PathBuf> {
 }
 
 fn recovery(original: &File, next: &LocalCopy) -> String {
-    let mut message = match verified_name(original) {
-        Some(path) => format!("Previous AppImage at {}", path.display()),
-        None => "Could not locate the previous AppImage".into(),
-    };
+    let mut previous = verified_name(original);
+    let mut displaced = None;
     // A rename between the last check and the exchange can displace an
     // unrelated entry into the private directory. Identify it separately.
     if let Ok(entry) = openat(
@@ -281,14 +279,25 @@ fn recovery(original: &File, next: &LocalCopy) -> String {
         Mode::empty(),
     ) {
         let entry = File::from(entry);
-        if let (Ok(meta), Ok(old), Ok(new)) =
-            (entry.metadata(), original.metadata(), next.file.metadata())
-            && !same_file(&meta, &old)
-            && !same_file(&meta, &new)
-            && let Some(path) = verified_name(&entry)
-        {
-            message.push_str(&format!(". Other entry retained at {}", path.display()));
+        if let (Ok(meta), Ok(old)) = (entry.metadata(), original.metadata()) {
+            if same_file(&meta, &old) {
+                // The original descriptor may refer to a removed hard link.
+                previous = previous.or_else(|| verified_name(&entry));
+            } else if next
+                .file
+                .metadata()
+                .is_ok_and(|new| !same_file(&meta, &new))
+            {
+                displaced = verified_name(&entry);
+            }
         }
+    }
+    let mut message = match previous {
+        Some(path) => format!("Previous AppImage at {}", path.display()),
+        None => "Could not locate the previous AppImage".into(),
+    };
+    if let Some(path) = displaced {
+        message.push_str(&format!(". Other entry retained at {}", path.display()));
     }
     message
 }
@@ -477,6 +486,29 @@ mod tests {
             assert_eq!(fs::read(previous)?, b"old");
             assert_eq!(fs::read(if installed { &moved } else { &image })?, b"new");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_rollback_finds_the_relinked_image_in_the_backup_slot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (image, original, next) = images(dir.path())?;
+        let backup = next.root.join(SLOT);
+        let link = dir.path().join("link");
+        fs::hard_link(&image, &link)?;
+        fs::remove_file(&image)?;
+        fs::rename(&link, &image)?;
+        assert!(verified_name(&original).is_none());
+        let error = replace(&image, original, next, exchange, |path, _| {
+            fs::rename(path, &link)?;
+            bail!("launch failed")
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("launch failed"));
+        assert!(error.contains(&format!("Previous AppImage at {}", backup.display())));
+        assert_eq!(fs::read(backup)?, b"old");
+        assert_eq!(fs::read(link)?, b"new");
         Ok(())
     }
 
