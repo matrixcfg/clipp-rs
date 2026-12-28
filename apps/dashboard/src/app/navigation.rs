@@ -121,16 +121,26 @@ impl App {
         }
     }
 
-    fn begin_navigation(&mut self, ui: &Dashboard) {
-        self.submit_preset(ui, false, false);
-        self.stop_preview(ui);
+    pub(super) fn cancel_navigation(&mut self) {
         self.search_timer.stop();
         self.pending_clip = None;
         self.requested_clip = None;
     }
 
+    fn begin_navigation(&mut self, ui: &Dashboard) -> bool {
+        if self.closing {
+            return false;
+        }
+        self.submit_preset(ui, false, false);
+        self.stop_preview(ui);
+        self.cancel_navigation();
+        true
+    }
+
     fn select_route(&mut self, ui: &Dashboard, route: Route, history_index: Option<usize>) {
-        self.begin_navigation(ui);
+        if !self.begin_navigation(ui) {
+            return;
+        }
         match &route {
             Route::Browse(browse) => {
                 if !self.load_browse(ui, browse.clone()) {
@@ -198,8 +208,9 @@ impl App {
                     .filter(|image| image.size().width > 0),
             }
         });
-        self.begin_navigation(ui);
-        self.request_clip(ui, id, self.browse.clone(), None, start);
+        if self.begin_navigation(ui) {
+            self.request_clip(ui, id, self.browse.clone(), None, start);
+        }
     }
 
     fn request_clip(

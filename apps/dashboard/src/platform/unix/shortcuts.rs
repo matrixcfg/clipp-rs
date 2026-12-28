@@ -80,11 +80,11 @@ pub(super) fn handle(ui: &Dashboard, event: &WindowEvent, modifiers: &mut Modifi
             #[cfg(target_os = "linux")]
             let key = &event.logical_key;
             let Some(chord) = chord(key, *modifiers) else {
-                ui.set_message(
+                crate::app::message(
+                    ui,
                     format!(
                         "Use a letter, digit or F1–F{LAST_FUNCTION} except F12. Escape cancels."
-                    )
-                    .into(),
+                    ),
                 );
                 return true;
             };
