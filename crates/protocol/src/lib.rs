@@ -18,9 +18,9 @@ pub use model::{
 };
 #[cfg(target_os = "linux")]
 pub use pipe::runtime_dir;
+pub use pipe::{cancel_render, request, scope, serve};
 #[cfg(windows)]
 pub use pipe::{current_user_sid, verify_pipe_server};
-pub use pipe::{request, scope, serve};
 pub use settings::{
     AUTO_GAME, AppTheme, ApplicationAudio, DEFAULT_SCREENSHOT_HOTKEY, Preferences,
     RecordingOptions, Settings,
