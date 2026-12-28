@@ -301,13 +301,7 @@ mod tests {
                 && let Some(path) = std::env::var_os("CLIPP_TEST_UPDATE_PNG")
             {
                 let frame = ui.window().take_snapshot()?;
-                image::save_buffer(
-                    path,
-                    frame.as_bytes(),
-                    frame.width(),
-                    frame.height(),
-                    image::ColorType::Rgba8,
-                )?;
+                crate::save_snapshot(path, &frame)?;
             }
             ui.window()
                 .dispatch_event(WindowEvent::PointerMoved { position });
