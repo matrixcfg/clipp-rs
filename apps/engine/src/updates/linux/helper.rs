@@ -2,27 +2,22 @@ use super::{Staged, installation, manifest};
 use crate::capture::FREE_SPACE_RESERVE;
 use anyhow::{Context, Result, bail, ensure};
 use clipp_protocol::installation::Package;
-use rustix::{
-    fs::{
-        AtFlags, CWD, Mode, OFlags, RenameFlags, linkat, open, renameat, renameat_with, unlinkat,
-    },
-    process::{Pid, Signal, kill_process_group},
+use rustix::fs::{
+    AtFlags, CWD, Mode, OFlags, RenameFlags, open, openat, renameat, renameat_with, unlinkat,
 };
 use semver::Version;
 use std::{
     fs::{self, File, Metadata, Permissions},
-    io::{self, Read, Seek, Write},
+    io::{self, Read, Seek},
     os::{
-        fd::{AsRawFd, OwnedFd},
+        fd::AsRawFd,
         unix::{
             fs::{MetadataExt, PermissionsExt},
-            net::UnixStream,
             process::CommandExt,
         },
     },
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
 };
 
 pub struct Prepared {
@@ -38,7 +33,6 @@ struct LocalCopy {
 }
 
 const SLOT: &str = "package";
-const LAUNCH: &str = "launch.AppImage";
 
 fn descriptor(file: &File) -> PathBuf {
     format!("/proc/self/fd/{}", file.as_raw_fd()).into()
@@ -90,7 +84,7 @@ impl LocalCopy {
         Ok(())
     }
 
-    fn remove_owned(&self, name: &str) {
+    fn remove_owned(&self) {
         // Quarantine inside the pinned, private directory. If anything was
         // substituted, restore its name without overwriting a later arrival.
         let dir = &self.directory;
@@ -100,34 +94,37 @@ impl LocalCopy {
                 .symlink_metadata()
                 .is_ok_and(|meta| check_file(meta, &self.file).is_ok())
         };
-        if !owned(name) || renameat_with(dir, name, dir, "cleanup", RenameFlags::NOREPLACE).is_err()
+        if !owned(SLOT) || renameat_with(dir, SLOT, dir, "cleanup", RenameFlags::NOREPLACE).is_err()
         {
             return;
         }
         if owned("cleanup") {
             let _ = unlinkat(dir, "cleanup", AtFlags::empty());
         } else {
-            let _ = renameat_with(dir, "cleanup", dir, name, RenameFlags::NOREPLACE);
+            let _ = renameat_with(dir, "cleanup", dir, SLOT, RenameFlags::NOREPLACE);
         }
     }
 }
 
 impl Drop for LocalCopy {
     fn drop(&mut self) {
-        self.remove_owned(SLOT);
+        self.remove_owned();
         if let Ok(actual) = self.root.symlink_metadata()
             && let Ok(expected) = self.directory.metadata()
-            && (actual.dev(), actual.ino()) == (expected.dev(), expected.ino())
+            && same_file(&actual, &expected)
         {
             let _ = fs::remove_dir(&self.root);
         }
     }
 }
 
+fn same_file(a: &Metadata, b: &Metadata) -> bool {
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
 fn check_file(actual: Metadata, expected: &File) -> Result<()> {
-    let expected = expected.metadata()?;
     ensure!(
-        actual.is_file() && actual.dev() == expected.dev() && actual.ino() == expected.ino(),
+        actual.is_file() && same_file(&actual, &expected.metadata()?),
         "File changed during update"
     );
     Ok(())
@@ -172,13 +169,7 @@ pub async fn prepare(stage: &Staged, version: &Version, json: &[u8]) -> Result<P
     let installation = installation::running()?;
     let release = manifest::parse(json, version)?;
     let parent = match &installation.package {
-        Package::AppImage(image) => {
-            ensure!(
-                Path::new("/dev/fuse").try_exists()?,
-                "Automatic AppImage updates require FUSE"
-            );
-            image.parent()
-        }
+        Package::AppImage(image) => image.parent(),
         Package::Debian => stage.dir.path().parent(),
     }
     .context("Missing update directory")?;
@@ -241,73 +232,17 @@ impl Prepared {
     }
 }
 
-fn launch_appimage(image: &Path, next: &LocalCopy, check: &dyn Fn() -> Result<()>) -> Result<()> {
-    // The Type 2 runtime resolves /proc/self/exe and opens the name again
-    // to mount SquashFS. Give that lookup its own private, stable link.
-    linkat(
-        CWD,
-        descriptor(&next.file),
-        &next.directory,
-        LAUNCH,
-        AtFlags::SYMLINK_FOLLOW,
-    )?;
-    let result = (|| {
-        let alias = File::from(rustix::fs::openat(
-            &next.directory,
-            LAUNCH,
-            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
-        check_file(alias.metadata()?, &next.file)?;
-        let mut command = Command::new(descriptor(&alias));
-        command
-            .arg0(image)
-            .arg("--after-update-mounted")
-            .env_remove("APPDIR")
-            .env_remove("APPIMAGE")
-            // Extraction mode can reuse stale files solely by matching size.
-            .env_remove("APPIMAGE_EXTRACT_AND_RUN")
-            .env_remove("TARGET_APPIMAGE");
-        handoff(command, check)
-    })();
-    next.remove_owned(LAUNCH);
-    result
-}
-
-fn handoff(mut command: Command, check: &dyn Fn() -> Result<()>) -> Result<()> {
-    let (mut socket, peer) = UnixStream::pair()?;
-    socket.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let mut child = command
-        .stdin(OwnedFd::from(peer))
-        .process_group(0)
+fn launch_appimage(image: &Path, verified: &File) -> Result<()> {
+    // Bind exec to the checked file. The AppImage runtime still owns mounting
+    // or extraction, and the dashboard starts its own recorder as usual.
+    Command::new(descriptor(verified))
+        .arg0(image)
+        .arg("--after-update")
+        .env_remove("APPDIR")
+        .env_remove("APPIMAGE")
+        .env_remove("TARGET_APPIMAGE")
         .spawn()?;
-    drop(command);
-    let result = (|| {
-        let mut ready = [0];
-        socket
-            .read_exact(&mut ready)
-            .context("Wait for the updated dashboard")?;
-        ensure!(ready == *b"R", "Unexpected update acknowledgement");
-        check()?;
-        // The dashboard waits for our engine lock only after this commit.
-        socket
-            .write_all(b"C")
-            .context("Confirm the updated dashboard")
-    })();
-    if result.is_err() {
-        drop(socket);
-        // Let startup abort on EOF, then stop only our launch group.
-        for _ in 0..20 {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return result;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
-        let _ = child.kill();
-        child.wait().context("Reap the aborted update")?;
-    }
-    result
+    Ok(())
 }
 
 fn exchange(image: &Path, dir: &File) -> Result<()> {
@@ -315,14 +250,37 @@ fn exchange(image: &Path, dir: &File) -> Result<()> {
         .context("Exchange the installed and staged AppImages")
 }
 
-fn recovery(original: &File) -> String {
-    if let Ok(path) = descriptor(original).read_link()
-        && let Ok(meta) = path.symlink_metadata()
-        && check_file(meta, original).is_ok()
-    {
-        return format!("Previous AppImage at {}", path.display());
+fn verified_name(file: &File) -> Option<PathBuf> {
+    let path = descriptor(file).read_link().ok()?;
+    let named = path.symlink_metadata().ok()?;
+    let held = file.metadata().ok()?;
+    same_file(&named, &held).then_some(path)
+}
+
+fn recovery(original: &File, next: &LocalCopy) -> String {
+    let mut message = match verified_name(original) {
+        Some(path) => format!("Previous AppImage at {}", path.display()),
+        None => "Could not locate the previous AppImage".into(),
+    };
+    // A rename between the last check and the exchange can displace an
+    // unrelated entry into the private directory. Identify it separately.
+    if let Ok(entry) = openat(
+        &next.directory,
+        SLOT,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        let entry = File::from(entry);
+        if let (Ok(meta), Ok(old), Ok(new)) =
+            (entry.metadata(), original.metadata(), next.file.metadata())
+            && !same_file(&meta, &old)
+            && !same_file(&meta, &new)
+            && let Some(path) = verified_name(&entry)
+        {
+            message.push_str(&format!(". Other entry retained at {}", path.display()));
+        }
     }
-    "Could not locate the previous AppImage".into()
+    message
 }
 
 fn replace(
@@ -330,7 +288,7 @@ fn replace(
     original: File,
     mut next: LocalCopy,
     mut swap: impl FnMut(&Path, &File) -> Result<()>,
-    launch: impl FnOnce(&Path, &LocalCopy, &dyn Fn() -> Result<()>) -> Result<()>,
+    launch: impl FnOnce(&Path, &File) -> Result<()>,
 ) -> Result<()> {
     let check = |installed: &File, staged: &File| -> Result<()> {
         check_file(image.symlink_metadata()?, installed).context("Installed AppImage changed")?;
@@ -339,20 +297,20 @@ fn replace(
     check(&original, &next.file)?;
     swap(image, &next.directory)?;
     let swapped = || check(&next.file, &original);
-    if let Err(error) = swapped().and_then(|_| launch(image, &next, &swapped)) {
+    if let Err(error) = swapped().and_then(|_| launch(image, &next.file)) {
         let restore = swapped()
             .and_then(|_| swap(image, &next.directory))
             .and_then(|_| check(&original, &next.file));
         if let Err(restore_error) = restore {
             bail!(
-                "Update failed ({error:#}). Could not restore the previous AppImage ({restore_error:#}). {}",
-                recovery(&original)
+                "Update failed ({error:#}). Rollback failed ({restore_error:#}). {}",
+                recovery(&original, &next)
             );
         }
         return Err(error);
     }
-    // Nothing after the dashboard commit may resume the old engine. A late
-    // move can only veto cleanup of the previous image.
+    // A successful spawn commits the update. A late move can veto cleanup
+    // but must not restart the old engine while the new dashboard waits.
     if swapped().is_ok() {
         next.file = original;
     }
@@ -404,9 +362,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let (image, original, next) = images(dir.path())?;
         let backup = next.root.join(SLOT);
-        replace(&image, original, next, exchange, |_, _, check| {
+        replace(&image, original, next, exchange, |path, verified| {
             assert_eq!(fs::read(&backup)?, b"old");
-            check()
+            check_file(path.symlink_metadata()?, verified)
         })?;
         assert_eq!(fs::read(image)?, b"new");
         assert!(!backup.try_exists()?);
@@ -418,7 +376,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let (image, original, next) = images(dir.path())?;
         let backup = next.root.join(SLOT);
-        let error = replace(&image, original, next, exchange, |_, _, _| {
+        let error = replace(&image, original, next, exchange, |_, _| {
             assert_eq!(fs::read(&image)?, b"new");
             bail!("launch failed")
         })
@@ -442,7 +400,7 @@ mod tests {
             let moved = dir.path().join("moved");
             fs::rename(&target, &moved)?;
             fs::write(&target, b"other")?;
-            let error = replace(&image, original, next, exchange, |_, _, _| {
+            let error = replace(&image, original, next, exchange, |_, _| {
                 panic!("unexpected launch")
             })
             .unwrap_err();
@@ -461,7 +419,7 @@ mod tests {
             let backup = next.root.join(SLOT);
             let target = if installed { &image } else { &backup };
             let moved = dir.path().join("moved");
-            let error = replace(&image, original, next, exchange, |_, _, _| {
+            let error = replace(&image, original, next, exchange, |_, _| {
                 assert_eq!(fs::read(&image)?, b"new");
                 fs::rename(target, &moved)?;
                 fs::write(target, b"other")?;
@@ -472,8 +430,8 @@ mod tests {
             assert!(error.contains("launch failed"));
             assert!(error.contains("File changed during update"));
             let previous = if installed { &backup } else { &moved };
-            assert!(error.contains(&previous.display().to_string()));
-            assert!(!error.contains(&target.display().to_string()));
+            assert!(error.contains(&format!("Previous AppImage at {}", previous.display())));
+            assert!(!error.contains(&format!("Previous AppImage at {}", target.display())));
             assert_eq!(fs::read(target)?, b"other");
             assert_eq!(fs::read(previous)?, b"old");
             assert_eq!(fs::read(if installed { &moved } else { &image })?, b"new");
@@ -495,7 +453,7 @@ mod tests {
                 }
                 exchange(path, directory)
             };
-            let error = replace(&image, original, next, swap, |_, _, _| {
+            let error = replace(&image, original, next, swap, |_, _| {
                 assert_eq!(fail_at, 2);
                 bail!("launch failed")
             })
@@ -535,52 +493,54 @@ mod tests {
     }
 
     #[test]
-    fn startup_exit_before_acknowledgement_rolls_back() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (image, original, next) = images(dir.path())?;
-        let marker = dir.path().join("pid");
-        let error = replace(&image, original, next, exchange, |_, _, check| {
-            let mut command = Command::new("/bin/sh");
-            command
-                .args(["-c", r#"echo $$ > "$1"; exit 19"#, "startup"])
-                .arg(&marker);
-            handoff(command, check)
-        })
-        .unwrap_err();
-        assert!(error.to_string().contains("Wait for the updated dashboard"));
-        let pid = fs::read_to_string(marker)?;
-        assert!(!Path::new("/proc").join(pid.trim()).try_exists()?);
-        assert_eq!(fs::read(image)?, b"old");
+    fn either_exchange_reports_a_displaced_file_separately_from_the_previous_image() -> Result<()> {
+        for race_at in [1, 2] {
+            let dir = tempfile::tempdir()?;
+            let (image, original, next) = images(dir.path())?;
+            let moved = dir.path().join("moved");
+            let displaced = next.root.join(SLOT);
+            let mut calls = 0;
+            let swap = |path: &Path, directory: &File| {
+                calls += 1;
+                if calls == race_at {
+                    fs::rename(path, &moved)?;
+                    fs::write(path, b"other")?;
+                }
+                exchange(path, directory)
+            };
+            let error = replace(&image, original, next, swap, |_, _| {
+                assert_eq!(race_at, 2);
+                bail!("launch failed")
+            })
+            .unwrap_err()
+            .to_string();
+            assert_eq!(calls, race_at);
+            let (previous, new) = if race_at == 1 {
+                (&moved, &image)
+            } else {
+                assert!(error.contains("launch failed"));
+                (&image, &moved)
+            };
+            assert!(error.contains(&format!("Previous AppImage at {}", previous.display())));
+            assert!(error.contains(&format!("Other entry retained at {}", displaced.display())));
+            assert_eq!(fs::read(previous)?, b"old");
+            assert_eq!(fs::read(displaced)?, b"other");
+            assert_eq!(fs::read(new)?, b"new");
+        }
         Ok(())
     }
 
     #[test]
-    fn aborted_handoff_reaps_the_waiting_dashboard_and_preserves_the_backup() -> Result<()> {
-        const MARKER: &str = "CLIPP_TEST_HANDOFF_PID";
-        if let Some(marker) = std::env::var_os(MARKER) {
-            fs::write(marker, std::process::id().to_string())?;
-            assert!(clipp_protocol::installation::accept_update_handoff().is_err());
-            return Ok(());
-        }
+    fn late_move_after_spawn_preserves_the_backup_without_resuming_the_old_engine() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (image, original, next) = images(dir.path())?;
         let backup = next.root.join(SLOT);
         let moved = dir.path().join("moved");
-        let marker = dir.path().join("pid");
-        let error = replace(&image, original, next, exchange, |_, _, check| {
-            let mut command = Command::new(std::env::current_exe()?);
-            command.args(["--exact", "updates::helper::tests::aborted_handoff_reaps_the_waiting_dashboard_and_preserves_the_backup"])
-                .env(MARKER, &marker);
-            handoff(command, &|| {
-                fs::rename(&image, &moved)?;
-                fs::write(&image, b"other")?;
-                check()
-            })
-        })
-        .unwrap_err();
-        let pid = fs::read_to_string(marker)?;
-        assert!(!Path::new("/proc").join(pid).try_exists()?);
-        assert!(error.to_string().contains(&backup.display().to_string()));
+        replace(&image, original, next, exchange, |path, _| {
+            fs::rename(path, &moved)?;
+            fs::write(path, b"other")?;
+            Ok(())
+        })?;
         assert_eq!(fs::read(backup)?, b"old");
         assert_eq!(fs::read(image)?, b"other");
         assert_eq!(fs::read(moved)?, b"new");

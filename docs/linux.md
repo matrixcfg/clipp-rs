@@ -109,12 +109,8 @@ can only share video with the pointer visible, capture stops with a message.
 
 Under **Settings → Updates**, download a signed package and choose when to
 install it. Installation finishes an active recording. The updater replaces
-an AppImage in place and relaunches it. In-app AppImage updates require
-FUSE and a filesystem that supports hard links and atomic file exchange.
-Without them, quit the recorder and replace the AppImage manually.
-
-For a Debian package, confirm the update in the system installer.
-If the desktop has no installer, open the
+an AppImage in place and relaunches it. For a Debian package, confirm the
+update in the system installer. If the desktop has no installer, open the
 verified `updates/clipp-rs-update.deb` in your data folder with your package
 manager.
 
