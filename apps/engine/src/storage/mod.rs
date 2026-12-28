@@ -140,16 +140,19 @@ impl Library {
     }
 
     fn library_bytes(&self) -> Result<(u64, u64), String> {
+        // Keep the eviction total exact. Malformed pending sizes must not
+        // overflow SQLite's integer SUM and prevent the worker from starting.
         checked(self.db.query_row(
             "SELECT COALESCE(SUM(bytes) FILTER (WHERE ready=1),0),
-                    COALESCE(SUM(bytes) FILTER (WHERE ready=0 AND media_sha256 IS NOT NULL
-                        AND typeof(bytes)='integer' AND bytes>0),0)
+                    TOTAL(bytes) FILTER (WHERE ready=0 AND typeof(id)='text'
+                        AND typeof(media_sha256)='blob' AND length(media_sha256)=32
+                        AND typeof(bytes)='integer' AND bytes>0)
              FROM clips",
             [],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)?.max(0) as u64,
-                    r.get::<_, i64>(1)?.max(0) as u64,
+                    r.get::<_, f64>(1)? as u64,
                 ))
             },
         ))
@@ -159,32 +162,26 @@ impl Library {
         // Report deferred saves, but never evict a recording to pay for one.
         let (mut used, pending) = self.library_bytes()?;
         while gib > 0 && used > u64::from(gib) * (1 << 30) {
-            let item: Option<(String, i64, bool)> = checked(
+            // Recovery retries reserved deletions separately. An unverifiable
+            // old reservation must not block every other eviction.
+            let item: Option<String> = checked(
                 self.db
                     .query_row(
-                        "SELECT id,bytes,trashed<2 FROM clips
-                 WHERE ready=1 AND id!=?1 AND kind IN ('clip','session','screenshot')
+                        "SELECT id FROM clips
+                 WHERE ready=1 AND trashed<2 AND id!=?1 AND kind IN ('clip','session','screenshot')
                    AND NOT EXISTS (SELECT 1 FROM favorites WHERE clip_id=clips.id)
                  ORDER BY trashed DESC,created_ms,id LIMIT 1",
                         [newest],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| r.get(0),
                     )
                     .optional(),
             )?;
-            let Some((id, size, newly_reserved)) = item else {
+            let Some(id) = item else {
                 break;
             };
-            // A favorite may have been set since the eviction candidate was selected.
-            if checked(self.db.execute(
-                "UPDATE clips SET trashed=2 WHERE id=?1 AND NOT EXISTS
-                 (SELECT 1 FROM favorites WHERE clip_id=?1)",
-                [&id],
-            ))? == 0
-            {
-                continue;
+            if let Some(size) = self.purge_item(&id, true)? {
+                used = used.saturating_sub(size);
             }
-            self.purge_item(&id, newly_reserved)?;
-            used = used.saturating_sub(size.max(0) as u64);
         }
         Ok(used.saturating_add(pending))
     }
@@ -307,21 +304,24 @@ impl Library {
     }
 
     pub fn purge(&self, id: &str) -> Result<(), String> {
-        self.purge_item(id, false)
+        self.purge_item(id, false)?
+            .ok_or("Clip changed before deletion")?;
+        Ok(())
     }
 
-    fn purge_item(&self, id: &str, newly_reserved: bool) -> Result<(), String> {
-        let (filename, bytes, retry, mut digest) = checked(
+    // Return the size actually removed, or None if the reservation lost a race.
+    fn purge_item(&self, id: &str, evict: bool) -> Result<Option<u64>, String> {
+        let (filename, bytes, trashed, mut digest) = checked(
             self.db
                 .query_row(
-                    "SELECT filename,bytes,trashed=2,media_sha256 FROM clips
-                     WHERE id=?1 AND ready=1 AND trashed IN(1,2)",
-                    [id],
+                    "SELECT filename,bytes,trashed,media_sha256 FROM clips
+                     WHERE id=?1 AND ready=1 AND (trashed IN(1,2) OR ?2)",
+                    params![id, evict],
                     |row| {
                         Ok((
                             row.get::<_, String>(0)?,
                             queries::get_u64(row, 1)?,
-                            row.get::<_, bool>(2)?,
+                            row.get::<_, i64>(2)?,
                             row.get::<_, Option<[u8; 32]>>(3)?,
                         ))
                     },
@@ -332,7 +332,8 @@ impl Library {
         if !valid_media_name(id, &filename) {
             return Err("Clip has an invalid media filename".into());
         }
-        let media = self.managed_dir("media")?.join(filename);
+        let dir = self.managed_dir("media")?;
+        let media = dir.join(filename);
         let thumb = self.managed_dir("thumbnails")?.join(format!("{id}.jpg"));
         let staged =
             id.starts_with("Screenshot-") || id.starts_with("Import-") || id.starts_with("Edit-");
@@ -340,7 +341,7 @@ impl Library {
         if staged && remove_media {
             // Legacy ready rows can pin the file on the initial request, never
             // on a retry after the original may already have been deleted.
-            if retry && !newly_reserved && digest.is_none() {
+            if trashed == 2 && digest.is_none() {
                 return Err("Cannot verify the original file for a pending deletion".into());
             }
             let actual = checked(media_digest(&media, bytes))?;
@@ -349,15 +350,23 @@ impl Library {
             }
             digest = Some(actual);
         }
-        checked(self.db.execute(
-            "UPDATE clips SET trashed=2,media_sha256=?2 WHERE id=?1",
-            params![id, digest],
-        ))?;
-        if staged {
-            checked(remove_staging_alias(&media.with_extension("part"), &media))?;
-            if id.starts_with("Screenshot-") {
-                checked(remove_staging_alias(&media.with_extension("part2"), &media))?;
+        // Reserve only after verification, committing the fingerprint and
+        // checking for a newly added favorite in the same statement.
+        if checked(self.db.execute(
+            "UPDATE clips SET trashed=2,media_sha256=?2
+             WHERE id=?1 AND ready=1 AND trashed=?3 AND (NOT ?4 OR
+                 (trashed<2 AND NOT EXISTS (SELECT 1 FROM favorites WHERE clip_id=?1)))",
+            params![id, digest, trashed, evict],
+        ))? == 0
+        {
+            return Ok(None);
+        }
+        if id.starts_with("Screenshot-") {
+            for stage in self.screenshot_stages(&dir, id)? {
+                checked(remove_staging_alias(&stage, &media))?;
             }
+        } else if staged {
+            checked(remove_staging_alias(&media.with_extension("part"), &media))?;
         }
         if remove_media {
             checked(delete_managed(&media))?;
@@ -370,7 +379,7 @@ impl Library {
             self.db
                 .execute("DELETE FROM clips WHERE id=?1 AND trashed=2", [id]),
         )?;
-        Ok(())
+        Ok(Some(bytes))
     }
 
     fn managed_dir(&self, dir: &str) -> Result<PathBuf, String> {

@@ -10,9 +10,11 @@ use std::{collections::HashMap, fs, io, path::Path};
 impl Library {
     // Managed IDs are ASCII. A case-only rename must not turn a journaled
     // stage into an orphan, including on case-insensitive library volumes.
-    pub(super) fn has_stage_owner(&self, id: &str) -> Result<bool, String> {
+    // A surviving filename still protects the stage if the ID is malformed.
+    pub(super) fn stage_owners(&self, id: &str) -> Result<i64, String> {
         checked(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM clips WHERE id=?1 COLLATE NOCASE)",
+            "SELECT count(*) FROM clips WHERE id=?1 COLLATE NOCASE
+                OR filename=(?1||'.mp4') COLLATE NOCASE OR filename=(?1||'.png') COLLATE NOCASE",
             [id],
             |row| row.get(0),
         ))
@@ -36,25 +38,23 @@ impl Library {
             return Err("An unfinished library item has an invalid media filename".into());
         }
         let path = media.join(&filename);
-        let mut staging = path.with_extension("part");
-        let mut staged = checked(media_exists(&staging, bytes))?;
-        if id.starts_with("Screenshot-")
-            && checked(media_exists(&path.with_extension("part2"), bytes))?
-        {
-            if staged {
-                return Err("Conflicting screenshot stages".into());
-            }
-            staging = path.with_extension("part2");
-            staged = true;
-        }
+        let stages = if id.starts_with("Screenshot-") {
+            self.screenshot_stages(media, id)?
+        } else {
+            let stage = path.with_extension("part");
+            checked(media_exists(&stage, bytes))?
+                .then_some(stage)
+                .into_iter()
+                .collect()
+        };
         let published = checked(media_exists(&path, bytes))?;
-        if !staged && !published {
-            return Ok(false);
-        }
-        if !staged && digest.is_none() {
-            return Err("Cannot verify a legacy save with only a final file".into());
-        }
-        let actual = checked(media_digest(if staged { &staging } else { &path }, bytes))?;
+        let source = match stages.as_slice() {
+            [] if !published => return Ok(false),
+            _ if published && digest.is_some() => &path,
+            [stage] if digest.is_some() || stage == &path.with_extension("part") => stage,
+            _ => return Err("Cannot identify a unique stage for this unfinished save".into()),
+        };
+        let actual = checked(media_digest(source, bytes))?;
         if let Some(expected) = digest {
             if actual != expected {
                 return Err("Unfinished library media has changed".into());
@@ -68,35 +68,40 @@ impl Library {
             ))?;
         }
         if !published {
-            checked(publish_staged(&staging, &path))?;
-        } else if staged {
-            checked(remove_staging_alias(&staging, &path))?;
+            checked(publish_staged(source, &path))?;
+        } else {
+            for stage in &stages {
+                checked(remove_staging_alias(stage, &path))?;
+            }
         }
         // FFmpeg treats the '?' in Windows verbatim paths as a pattern.
         self.finish_publish(id, &self.root.join("media").join(filename))?;
         Ok(true)
     }
 
+    fn recovery_ids(&self, sql: &str) -> Result<Vec<String>, String> {
+        let mut query = checked(self.db.prepare(sql))?;
+        let mut rows = checked(query.query([]))?;
+        let mut ids = Vec::new();
+        while let Some(row) = checked(rows.next())? {
+            // Skip an unreadable ID without suppressing database I/O errors.
+            if let Ok(id) = checked(row.get_ref(0))?.as_str() {
+                ids.push(id.to_owned());
+            }
+        }
+        Ok(ids)
+    }
+
     pub fn recover(&self) -> Result<(), String> {
         self.clean_share_cache();
         let media = self.managed_dir("media")?;
-        let purges = {
-            let mut query = checked(self.db.prepare("SELECT id FROM clips WHERE trashed=2"))?;
-            let rows = checked(query.query_map([], |row| row.get::<_, String>(0)))?;
-            checked(rows.collect::<rusqlite::Result<Vec<_>>>())?
-        };
-        for id in purges {
+        for id in self.recovery_ids("SELECT id FROM clips WHERE trashed=2")? {
             if let Err(error) = self.purge(&id) {
                 eprintln!("Could not finish permanent deletion for {id}: {error}");
             }
         }
-        let pending = {
-            let mut query = checked(self.db.prepare("SELECT id FROM clips WHERE ready=0"))?;
-            let rows = checked(query.query_map([], |row| row.get::<_, String>(0)))?;
-            checked(rows.collect::<rusqlite::Result<Vec<_>>>())?
-        };
         let mut missing = HashMap::new();
-        for id in pending {
+        for id in self.recovery_ids("SELECT id FROM clips WHERE ready=0")? {
             match self.recover_pending(&media, &id) {
                 Ok(true) => (),
                 Ok(false) => {
@@ -120,7 +125,7 @@ impl Library {
             if (name.starts_with("Import-") || name.starts_with("Edit-"))
                 && let Some(id) = name.strip_suffix(".part")
                 && valid_media_name(id, &format!("{id}.mp4"))
-                && !self.has_stage_owner(id)?
+                && self.stage_owners(id)? == 0
                 && media
                     .join(format!("{id}.mp4"))
                     .symlink_metadata()

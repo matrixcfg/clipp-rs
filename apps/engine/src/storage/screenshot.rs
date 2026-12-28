@@ -50,6 +50,29 @@ fn no_staged_screenshots(media: &Path) -> bool {
 }
 
 impl Library {
+    // Startup recognizes either case of the hex token. Reconcile the actual
+    // directory entries before marking a screenshot ready or forgetting it.
+    pub(super) fn screenshot_stages(&self, media: &Path, id: &str) -> Result<Vec<PathBuf>, String> {
+        #[cfg(windows)]
+        if no_staged_screenshots(media) {
+            return Ok(Vec::new());
+        }
+        let mut stages = Vec::new();
+        for entry in checked(fs::read_dir(media))? {
+            let entry = checked(entry)?;
+            if let Some((stem, ext)) = entry.file_name().to_str().and_then(|s| s.rsplit_once('.'))
+                && stem.eq_ignore_ascii_case(id)
+                && (ext.eq_ignore_ascii_case("part") || ext.eq_ignore_ascii_case("part2"))
+            {
+                stages.push(entry.path());
+            }
+        }
+        if !stages.is_empty() && self.stage_owners(id)? != 1 {
+            return Err("Ambiguous screenshot stage ownership".into());
+        }
+        Ok(stages)
+    }
+
     pub(crate) fn save_screenshot(
         &self,
         staging: &Path,
@@ -124,7 +147,7 @@ impl Library {
             {
                 let result = if !name.ends_with(".part2") {
                     checked(delete_managed(&entry.path()))
-                } else if !self.has_stage_owner(id)? {
+                } else if self.stage_owners(id)? == 0 {
                     // Legacy .part files without a row could also be aliases
                     // left by an old purge. Only new captures use .part2.
                     self.journal_screenshot(&entry.path(), None).map(|_| ())
@@ -433,6 +456,52 @@ mod tests {
             lib.recover().unwrap();
             assert!(!lib.has_clip(&clip.id).unwrap());
             assert!(!staging.exists() && !clip.path.exists());
+        }
+    }
+
+    #[test]
+    fn case_renamed_stages_cannot_revive_a_purged_screenshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+        let lib = open();
+        let media = dir.path().join("media");
+        let stage = media.join("Screenshot-a.part2");
+        let alias = media.join("Screenshot-A.part2");
+        let png = test_png();
+        fs::write(&stage, &png).unwrap();
+        let clip = lib.journal_screenshot(&stage, None).unwrap();
+        fs::write(lib.thumbnail_path(&clip.id), b"jpg").unwrap();
+        fs::write(&clip.path, &png).unwrap();
+        fs::rename(&stage, media.join("moving")).unwrap();
+        fs::rename(media.join("moving"), &alias).unwrap();
+        drop(lib);
+
+        let lib = open();
+        lib.recover().unwrap();
+        assert!(lib.has_clip(&clip.id).unwrap() && lib.detail(&clip.id).is_err());
+        assert_eq!(fs::read(&alias).unwrap(), png);
+        assert_eq!(fs::read(&clip.path).unwrap(), png);
+        fs::remove_file(&clip.path).unwrap();
+        fs::hard_link(&alias, &clip.path).unwrap();
+        lib.recover().unwrap();
+        assert!(lib.detail(&clip.id).is_ok());
+        assert!(!alias.exists());
+        // Even identical bytes do not prove this is a link to the final file.
+        fs::write(&alias, &png).unwrap();
+        lib.trash(&clip.id).unwrap();
+        assert!(lib.purge(&clip.id).is_err());
+        assert_eq!(fs::read(&alias).unwrap(), png);
+        assert_eq!(fs::read(&clip.path).unwrap(), png);
+        fs::remove_file(&alias).unwrap();
+        fs::hard_link(&clip.path, &alias).unwrap();
+        drop(lib);
+
+        for _ in 0..2 {
+            let lib = open();
+            lib.recover().unwrap();
+            assert!(!lib.has_clip(&clip.id).unwrap());
+            assert!(!lib.has_clip("Screenshot-A").unwrap());
+            assert!(!alias.exists() && !clip.path.exists());
         }
     }
 

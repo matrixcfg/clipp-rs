@@ -350,6 +350,30 @@ fn malformed_rows_and_case_only_conflicts_do_not_lose_stages_or_block_other_save
 }
 
 #[test]
+fn malformed_journal_ids_and_oversized_pending_totals_allow_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+    let media = dir.path().join("media");
+    lib.db.execute_batch(
+        "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready,trashed,media_sha256)
+         VALUES(NULL,'Lost ID','Edit-a.mp4','clip',1,1,3,0,0,NULL),
+               (NULL,'Lost ID','Edit-b.mp4','clip',1,1,3,1,2,NULL),
+               ('Edit-c','Large','Edit-c.mp4','clip',1,1,9223372036854775807,0,0,zeroblob(32)),
+               ('Edit-d','Large','Edit-d.mp4','clip',1,1,9223372036854775807,0,0,zeroblob(32)),
+               ('Import-e','Valid','Import-e.mp4','import',1,1,3,0,0,NULL);"
+    ).unwrap();
+    for id in ["Edit-a", "Edit-c", "Edit-d", "Import-e"] {
+        fs::write(media.join(format!("{id}.part")), b"mp4").unwrap();
+    }
+    fs::write(lib.thumbnail_path("Import-e"), b"jpg").unwrap();
+    lib.recover().unwrap();
+    assert!(lib.detail("Import-e").is_ok());
+    assert_eq!(fs::read(media.join("Edit-a.part")).unwrap(), b"mp4");
+    assert_eq!(lib.used_bytes().unwrap(), u64::MAX);
+    assert_eq!(lib.enforce_budget(1, "Import-e").unwrap(), u64::MAX);
+}
+
+#[test]
 fn original_export_rejects_an_occupied_name_before_copy_and_at_publication() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source.mp4");
@@ -580,6 +604,8 @@ fn storage_limit_removes_trash_first_and_protects_favorites_and_imports() {
         .unwrap();
     }
     lib.favorite("Clip-a", true).unwrap();
+    // A favorite can be added after a candidate was chosen for eviction.
+    assert_eq!(lib.purge_item("Clip-a", true).unwrap(), None);
     lib.trash("Clip-d").unwrap();
     assert_eq!(lib.enforce_budget(0, "Clip-a").unwrap(), 4 * size as u64);
     assert_eq!(lib.enforce_budget(1, "Session-c").unwrap(), 3 * size as u64);
@@ -595,6 +621,57 @@ fn storage_limit_removes_trash_first_and_protects_favorites_and_imports() {
     ).unwrap();
     assert_eq!(lib.enforce_budget(1, "Import-b").unwrap(), (1 << 30) + 7);
     assert!(lib.has_clip("Clip-a").unwrap());
+}
+
+#[test]
+fn unverifiable_deletions_do_not_block_other_budget_evictions() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+    lib.db
+        .execute_batch(
+            "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready,trashed)
+         VALUES('Screenshot-a','Old','Screenshot-a.png','screenshot',0,1,5,1,2),
+               ('Clip-b','Older','Clip-b.mp4','clip',1,2,1,1,0),
+               ('Clip-c','Latest','Clip-c.mp4','clip',1,3,(1<<30)-5,1,0);",
+        )
+        .unwrap();
+    let legacy = dir.path().join("media/Screenshot-a.png");
+    fs::write(&legacy, b"saved").unwrap();
+    lib.recover().unwrap();
+    assert_eq!(lib.enforce_budget(1, "Clip-c").unwrap(), 1 << 30);
+    assert_eq!(fs::read(legacy).unwrap(), b"saved");
+    assert!(lib.has_clip("Screenshot-a").unwrap());
+    assert!(!lib.has_clip("Clip-b").unwrap());
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_legacy_screenshot_can_retry_budget_eviction() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+    let lib = open();
+    lib.db
+        .execute_batch(
+            "INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready)
+         VALUES('Screenshot-a','Old','Screenshot-a.png','screenshot',0,1,5,1),
+               ('Clip-b','Latest','Clip-b.mp4','clip',1,2,1<<30,1);",
+        )
+        .unwrap();
+    let path = dir.path().join("media/Screenshot-a.png");
+    fs::write(&path, b"saved").unwrap();
+    let lock = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    assert!(lib.enforce_budget(1, "Clip-b").is_err());
+    drop((lock, lib));
+    let lib = open();
+    lib.recover().unwrap();
+    assert!(!lib.detail("Screenshot-a").unwrap().trashed);
+    assert_eq!(lib.enforce_budget(1, "Clip-b").unwrap(), 1 << 30);
+    assert!(!lib.has_clip("Screenshot-a").unwrap() && !path.exists());
 }
 
 #[test]
