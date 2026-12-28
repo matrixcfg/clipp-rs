@@ -112,6 +112,7 @@ export component Dashboard inherits Window {
     callback open-discord <=> rail.open-discord;
     callback open-repository <=> rail.open-repository;
     in-out property <string> message;
+    in property <int> message-revision;
     notice-timer := Timer {
         interval: 8s; running: root.message != "" && !notice-hover.has-hover && !dismiss.hovered;
         triggered => { root.message = ""; }

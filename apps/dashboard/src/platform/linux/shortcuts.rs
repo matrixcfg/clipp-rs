@@ -84,7 +84,10 @@ pub(super) fn handle(ui: &Dashboard, event: &WindowEvent, modifiers: &mut Modifi
                 &event.key_without_modifiers(),
                 *modifiers,
             ) else {
-                ui.set_message("Use a letter, digit or F1–F24 except F12. Escape cancels.".into());
+                crate::app::message(
+                    ui,
+                    "Use a letter, digit or F1–F24 except F12. Escape cancels.",
+                );
                 return true;
             };
             let mut draft = ui.get_shortcut_draft();
