@@ -5,13 +5,14 @@ use std::{os::fd::AsFd, sync::mpsc::SyncSender};
 use tokio::sync::watch;
 use x11rb::{
     connection::Connection,
-    protocol::{Event as XEvent, xproto::*},
+    errors::ReplyError,
+    protocol::{ErrorKind, Event as XEvent, xproto::*},
     rust_connection::RustConnection,
 };
 use xkeysym::key;
 
 struct Keyboard {
-    symbols: [Keysym; 256],
+    symbols: [[Keysym; 2]; 256],
     locks: u16,
     alt: u16,
     logo: u16,
@@ -24,15 +25,15 @@ impl Keyboard {
         let modifiers = x.get_modifier_mapping()?;
         let map = map.reply()?;
         ensure!(map.keysyms_per_keycode != 0, "Empty X11 keyboard map");
-        let mut symbols = [0; 256];
+        let mut symbols = [[0; 2]; 256];
         let groups = map.keysyms.chunks(usize::from(map.keysyms_per_keycode));
         for (symbol, group) in symbols[usize::from(first)..].iter_mut().zip(groups) {
-            *symbol = group[0];
+            *symbol = [group[0], group.get(1).copied().unwrap_or(0)];
         }
         Ok(Self::new(symbols, &modifiers.reply()?))
     }
 
-    fn new(symbols: [Keysym; 256], modifiers: &GetModifierMappingReply) -> Self {
+    fn new(symbols: [[Keysym; 2]; 256], modifiers: &GetModifierMappingReply) -> Self {
         let mut map = Self {
             symbols,
             locks: 0,
@@ -43,7 +44,7 @@ impl Keyboard {
         for (slot, codes) in modifiers.keycodes.chunks(width).enumerate() {
             for code in codes {
                 let mask = 1 << slot;
-                match map.symbols[usize::from(*code)] {
+                match map.symbols[usize::from(*code)][0] {
                     key::Caps_Lock | key::Shift_Lock | key::Num_Lock | key::Scroll_Lock => {
                         map.locks |= mask
                     }
@@ -63,7 +64,14 @@ impl Keyboard {
             Trigger::Function(n) => key::F1 + u32::from(n) - 1,
             Trigger::Key(c) => u32::from(c.to_ascii_lowercase()),
         };
-        let code = self.symbols.iter().position(|&s| s == sym)?;
+        // Keep base-key bindings, including Shift+1 on a key that types '!'.
+        // Some layouts only offer digits at the shifted level.
+        let find = |level: usize| self.symbols.iter().position(|s| s[level] == sym);
+        let code = match find(0) {
+            Some(code) => code,
+            None if chord.shift && (key::_0..=key::_9).contains(&sym) => find(1)?,
+            None => return None,
+        };
         let mut mods = 0;
         for (enabled, mask) in [
             (chord.control, u16::from(ModMask::CONTROL)),
@@ -89,38 +97,43 @@ impl Keyboard {
 type Binding = (Keycode, u16, fn() -> Event);
 
 fn register(
-    x: &RustConnection,
-    root: Window,
+    keyboard: &Keyboard,
     keys: Keys,
     events: &SyncSender<Event>,
+    mut grab: impl FnMut(Keycode, u16) -> Result<(), ReplyError>,
 ) -> Result<Vec<Binding>> {
-    let keyboard = Keyboard::read(x)?;
+    let resolved = keys.map(|key| key.and_then(|key| keyboard.resolve(key)));
     let mut bound = Vec::new();
-    for (key, (_, description, action)) in keys.into_iter().zip(ACTIONS) {
-        let Some(key) = key else { continue };
-        let Some((code, mods)) = keyboard.resolve(key) else {
+    for (i, (_, description, action)) in ACTIONS.into_iter().enumerate() {
+        if keys[i].is_none() {
+            continue;
+        }
+        let Some((code, mods)) = resolved[i] else {
             let _ = events.try_send(Event::Notice(format!(
                 "Shortcut error: {description} is unavailable on this keyboard"
             )));
             continue;
         };
+        // Different modifier names can share an X11 mask. Skip both actions
+        // before grabbing any lock variant, and report each conflict once.
+        if let Some(j) = (0..resolved.len()).find(|&j| i != j && resolved[i] == resolved[j]) {
+            if j < i {
+                let other = ACTIONS[j].1;
+                let _ = events.try_send(Event::Notice(format!(
+                    "Shortcut error: {other} and {description} use the same keys on this keyboard"
+                )));
+            }
+            continue;
+        }
         let mut conflict = false;
         for extra in keyboard.lock_variants() {
             let mask = mods | extra;
-            if x.grab_key(
-                false,
-                root,
-                mask.into(),
-                code,
-                GrabMode::ASYNC,
-                GrabMode::ASYNC,
-            )?
-            .check()
-            .is_ok()
-            {
-                bound.push((code, mask, action));
-            } else {
-                conflict = true;
+            match grab(code, mask) {
+                Ok(()) => bound.push((code, mask, action)),
+                Err(ReplyError::X11Error(e)) if e.error_kind == ErrorKind::Access => {
+                    conflict = true;
+                }
+                Err(e) => return Err(e.into()),
             }
         }
         if conflict {
@@ -139,7 +152,20 @@ pub(super) async fn listen(
 ) -> Result<()> {
     let (x, screen) = x11rb::connect(None)?;
     let root = x.setup().roots[screen].root;
-    let mut bound = register(&x, root, keys, events)?;
+    let bind = || {
+        register(&Keyboard::read(&x)?, keys, events, |code, mask| {
+            x.grab_key(
+                false,
+                root,
+                mask.into(),
+                code,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+            )?
+            .check()
+        })
+    };
+    let mut bound = bind()?;
     // SAFETY: this task exclusively owns the connection, and the borrowed
     // socket stays open until the registration has been dropped.
     let fd = unsafe { tokio::io::unix::AsyncFd::register(x.stream().as_fd()) }
@@ -151,7 +177,7 @@ pub(super) async fn listen(
                 XEvent::MappingNotify(e) if e.request != Mapping::POINTER => {
                     // This connection owns only the recorder's passive grabs.
                     x.ungrab_key(0, root, ModMask::ANY)?.check()?;
-                    bound = register(&x, root, keys, events)?;
+                    bound = bind()?;
                     released = None;
                 }
                 XEvent::KeyRelease(e) => released = Some((e.detail, e.time)),
@@ -176,7 +202,9 @@ pub(super) async fn listen(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tray::chord;
+    use crate::tray::{chord, validate};
+    use std::sync::mpsc::sync_channel;
+    use x11rb::{extension_manager::ExtensionManager, x11_utils::X11Error};
 
     fn keyboard(codes: &[u8]) -> Keyboard {
         let mut symbols = [0; 256];
@@ -188,12 +216,24 @@ mod tests {
         symbols[36] = key::Num_Lock;
         symbols[37] = key::Scroll_Lock;
         Keyboard::new(
-            symbols,
+            symbols.map(|sym| [sym, 0]),
             &GetModifierMappingReply {
                 keycodes: codes.into(),
                 ..Default::default()
             },
         )
+    }
+
+    #[test]
+    fn shifted_digits_prefer_base_keys_and_require_shift_for_the_second_level() {
+        let mut map = keyboard(&[]);
+        let shifted = chord("Shift+1").unwrap().unwrap();
+        let shift = u16::from(ModMask::SHIFT);
+        map.symbols[10] = [key::ampersand, key::_1];
+        assert_eq!(map.resolve(shifted), Some((10, shift)));
+        assert!(map.resolve(chord("1").unwrap().unwrap()).is_none());
+        map.symbols[11] = [key::_1, key::exclam];
+        assert_eq!(map.resolve(shifted), Some((11, shift)));
     }
 
     #[test]
@@ -218,5 +258,81 @@ mod tests {
             assert!(map.resolve(alt).is_none());
             assert_eq!(map.resolve(chord("F8").unwrap().unwrap()), Some((21, 0)));
         }
+    }
+
+    #[test]
+    fn remapped_shortcuts_skip_both_colliding_actions_before_grabbing() {
+        let keys = validate("Alt+F8", "Super+F8", "F8", "").unwrap();
+        let (events, rx) = sync_channel(8);
+        let distinct = keyboard(&[0, 35, 0, 32, 34, 0, 0, 0]);
+        let bound = register(&distinct, keys, &events, |_, _| Ok(())).unwrap();
+        assert_eq!(bound.len(), 6);
+        assert!(rx.try_recv().is_err());
+
+        // Alt and Super now both occupy Mod1, with two keycodes per slot.
+        let shared = keyboard(&[0, 0, 35, 0, 0, 0, 32, 34, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let bound = register(&shared, keys, &events, |code, mask| {
+            assert_eq!(code, 21);
+            assert_eq!(mask & u16::from(ModMask::M1), 0);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(bound.len(), 2);
+        assert!(
+            bound
+                .iter()
+                .all(|(_, _, action)| matches!(action(), Event::Bookmark))
+        );
+        assert!(matches!(rx.try_recv(), Ok(Event::Notice(s))
+            if s.contains("Save replay") && s.contains("Start or stop recording")));
+        assert!(rx.try_recv().is_err());
+    }
+
+    fn grab_error(code: u8) -> ReplyError {
+        let mut packet = [0; 32];
+        packet[1] = code;
+        packet[10] = GRAB_KEY_REQUEST;
+        X11Error::try_parse(&packet, &ExtensionManager::default())
+            .unwrap()
+            .into()
+    }
+
+    #[test]
+    fn grab_conflict_keeps_available_lock_variants() {
+        let map = keyboard(&[0, 35, 0, 0, 0, 0, 0, 0]);
+        let keys = validate("F8", "", "", "").unwrap();
+        let (events, rx) = sync_channel(2);
+        let bound = register(&map, keys, &events, |_, mask| {
+            if mask == 0 {
+                Err(grab_error(ACCESS_ERROR))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound[0].1, u16::from(ModMask::LOCK));
+        assert!(matches!(rx.try_recv(), Ok(Event::Notice(s)) if s.contains("already in use")));
+    }
+
+    #[test]
+    fn failed_grab_checks_propagate_instead_of_reporting_conflicts() {
+        let map = keyboard(&[0, 35, 0, 0, 0, 0, 0, 0]);
+        let keys = validate("F8", "", "", "").unwrap();
+        let (events, rx) = sync_channel(2);
+        let error = register(&map, keys, &events, |_, mask| {
+            if mask == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into())
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<ReplyError>(),
+            Some(ReplyError::ConnectionError(_))
+        ));
+        assert!(register(&map, keys, &events, |_, _| Err(grab_error(VALUE_ERROR))).is_err());
+        assert!(rx.try_recv().is_err());
     }
 }
