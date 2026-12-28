@@ -29,8 +29,8 @@ unsafe extern "C" {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn clipp_record_talk_pressed(key: u16) -> bool {
-    crate::tray::talk_pressed(key)
+extern "C" fn clipp_record_talk_events(key: u16) -> u32 {
+    crate::tray::talk_events(key)
 }
 
 fn now() -> i64 {

@@ -2,7 +2,7 @@
 #import <AppKit/AppKit.h>
 #include <math.h>
 
-extern bool clipp_record_talk_pressed(uint16_t key);
+extern uint32_t clipp_record_talk_events(uint16_t key);
 
 enum { Rate = 48000, Capacity = Rate / 2 };
 
@@ -224,20 +224,36 @@ static AVCaptureDevice *microphone(NSString *name, char *error) {
     return device;
 }
 
-// A burst can contain several packets from before the first observed press.
-// Check the original capture time before the mixer can rebase it to arrival.
-static BOOL allowTalkPacket(CMTime *pressed, BOOL down, CMTime now, CMTime start) {
-    if (!down || !CMTIME_IS_NUMERIC(now)) {
-        *pressed = kCMTimeInvalid;
+typedef struct {
+    uint16_t key;
+    uint32_t events;
+    CMTime since;
+} TalkHold;
+
+static BOOL allowTalkPacket(TalkHold *hold, uint32_t events, CMTime now,
+                            CMClockOrTimebaseRef streamClock, CMTime start) {
+    if (!events || !streamClock || !CMTIME_IS_NUMERIC(now)) {
+        hold->since = kCMTimeInvalid;
         return NO;
     }
-    if (!CMTIME_IS_NUMERIC(*pressed) || pressed->epoch != now.epoch ||
-        CMTimeCompare(*pressed, now) > 0) {
-        *pressed = now;
+    // Quartz counts both edges of a modifier, so a single change between
+    // stable down states must belong to another key. For the middle button
+    // we count presses only. Restart on any possible re-press or counter reset.
+    BOOL changed = events != hold->events && (hold->key == 4 || events != hold->events + 1);
+    hold->events = events;
+    if (changed || !CMTIME_IS_NUMERIC(hold->since) || hold->since.epoch != now.epoch ||
+        CMTimeCompare(hold->since, now) > 0) {
+        hold->since = now;
         return NO;
+    }
+    // ScreenCaptureKit timestamps its buffers on the stream clock. Map the
+    // original PTS to the hold's host clock before the mixer can rebase it.
+    CMClockRef host = CMClockGetHostTimeClock();
+    if (streamClock != host && CMTIME_IS_NUMERIC(start)) {
+        start = CMSyncConvertTime(start, streamClock, host);
     }
     return CMTIME_IS_NUMERIC(start) && start.epoch == now.epoch &&
-           CMTimeCompare(start, *pressed) >= 0 && CMTimeCompare(start, now) <= 0;
+           CMTimeCompare(start, hold->since) >= 0 && CMTimeCompare(start, now) <= 0;
 }
 
 static BOOL audioOwner(NSString *path, pid_t pid, NSString *game, pid_t gameOwner) {
@@ -261,9 +277,8 @@ static BOOL audioOwner(NSString *path, pid_t pid, NSString *game, pid_t gameOwne
     dispatch_queue_t _discovery;
     dispatch_source_t _timer;
     BOOL _allAudio;
-    CMTime _pressed;
+    TalkHold _talk;
     int64_t _pendingSince;
-    uint16_t _talkKey;
 }
 
 - (BOOL)configure:(SCStreamConfiguration *)config settings:(NSDictionary *)settings
@@ -275,7 +290,7 @@ static BOOL audioOwner(NSString *path, pid_t pid, NSString *game, pid_t gameOwne
         config.captureMicrophone = YES;
         config.microphoneCaptureDeviceID = _device.uniqueID;
         _mic = [CLPCM new];
-        _talkKey = [settings[@"talk"] unsignedShortValue];
+        _talk.key = [settings[@"talk"] unsignedShortValue];
     }
     if ([settings[@"system"] boolValue] && filter.style == SCShareableContentStyleDisplay) {
         _system = [CLPCM new];
@@ -364,9 +379,10 @@ static BOOL audioOwner(NSString *path, pid_t pid, NSString *game, pid_t gameOwne
             return;
         }
         BOOL allowed = YES;
-        if (_talkKey) {
-            BOOL down = clipp_record_talk_pressed(_talkKey);
-            allowed = allowTalkPacket(&_pressed, down, CMClockGetTime(CMClockGetHostTimeClock()),
+        if (_talk.key) {
+            uint32_t events = clipp_record_talk_events(_talk.key);
+            CMTime now = CMClockGetTime(CMClockGetHostTimeClock());
+            allowed = allowTalkPacket(&_talk, events, now, stream.synchronizationClock,
                                       CMSampleBufferGetPresentationTimeStamp(sample));
         }
         [_mic receive:sample allowed:allowed];
@@ -578,24 +594,70 @@ bool clipp_audio_start_fixture(void) {
 }
 
 bool clipp_talk_fixture(void) {
-    CMTime pressed = kCMTimeInvalid;
+    TalkHold hold = {.key = 0xa3};
+    const uint32_t pressed = 42;
+    CMClockRef host = CMClockGetHostTimeClock();
     CMTime now = CMTimeMake(1, 1);
     // All three queued packets arrive together. Even the one that straddles
     // the press by a single sample must be silent.
     for (int i = 2; i >= 0; --i) {
-        if (allowTalkPacket(&pressed, YES, now, CMTimeMake(Rate - 1 - i * 480, Rate))) return false;
+        CMTime start = CMTimeMake(Rate - 1 - i * 480, Rate);
+        if (allowTalkPacket(&hold, pressed, now, host, start)) return false;
     }
     CMTime next = CMTimeMake(1020, 1000);
-    if (allowTalkPacket(&pressed, YES, next, kCMTimeInvalid) ||
-        allowTalkPacket(&pressed, YES, next, kCMTimeIndefinite) ||
-        allowTalkPacket(&pressed, YES, next, CMTimeMake(2, 1)) ||
-        allowTalkPacket(&pressed, YES, next, CMTimeMakeWithEpoch(Rate, Rate, 1))) return false;
-    if (!allowTalkPacket(&pressed, YES, next, CMTimeMake(Rate, Rate))) return false;
-    if (allowTalkPacket(&pressed, NO, next, now)) return false;
+    if (allowTalkPacket(&hold, pressed, next, host, kCMTimeInvalid) ||
+        allowTalkPacket(&hold, pressed, next, host, kCMTimeIndefinite) ||
+        allowTalkPacket(&hold, pressed, next, host, CMTimeMake(2, 1)) ||
+        allowTalkPacket(&hold, pressed, next, host, CMTimeMakeWithEpoch(Rate, Rate, 1))) return false;
+    if (!allowTalkPacket(&hold, pressed, next, host, CMTimeMake(Rate, Rate))) return false;
+    if (allowTalkPacket(&hold, 0, next, host, now)) return false;
     CMTime later = CMTimeMake(1050, 1000);
-    return !allowTalkPacket(&pressed, YES, later, next) &&
-           !allowTalkPacket(&pressed, YES, later, next) &&
-           allowTalkPacket(&pressed, YES, CMTimeMake(1060, 1000), later);
+    return !allowTalkPacket(&hold, pressed, later, host, next) &&
+           !allowTalkPacket(&hold, pressed, later, host, next) &&
+           allowTalkPacket(&hold, pressed, CMTimeMake(1060, 1000), host, later);
+}
+
+bool clipp_talk_gap_fixture(uint16_t key) {
+    TalkHold hold = {.key = key};
+    CMClockRef host = CMClockGetHostTimeClock();
+    CMTime first = CMTimeMake(1000, 1000), delivery = CMTimeMake(1030, 1000);
+    CMTime packet = CMTimeMake(1010, 1000);
+    if (allowTalkPacket(&hold, 42, first, host, first)) return false;
+
+    // The 1010–1020 ms packet would pass on a continuous hold, even if a
+    // different modifier changed once. No callback observes the release at
+    // 1005 ms or the re-press at 1025 ms, only the counter at delivery.
+    TalkHold continuous = hold;
+    if (!allowTalkPacket(&continuous, key == 4 ? 42 : 43, delivery, host, packet)) return false;
+    uint32_t events = key == 4 ? 43 : 44;
+    if (allowTalkPacket(&hold, events, delivery, host, packet) ||
+        allowTalkPacket(&hold, events, delivery, host, packet)) return false;
+    CMTime next = CMTimeMake(1040, 1000);
+    if (!allowTalkPacket(&hold, events, next, host, delivery)) return false;
+    // A counter reset or unavailable snapshot cannot extend the prior hold.
+    return !allowTalkPacket(&hold, 1, next, host, delivery) &&
+           !allowTalkPacket(&hold, 0, next, host, next) &&
+           !allowTalkPacket(&hold, 1, next, host, next);
+}
+
+bool clipp_talk_clock_fixture(void) {
+    // Stream PTS runs 20 ms ahead of host time. The second queued packet
+    // looks as recent as the observed re-press at 1030 ms, but began at 1010.
+    CMTimebaseRef stream;
+    if (CMTimebaseCreateWithSourceClock(NULL, CMClockGetHostTimeClock(), &stream)) return false;
+    TalkHold hold = {.key = 0xa3};
+    CMTime first = CMTimeMake(1000, 1000), anchor = CMTimeMake(1020, 1000);
+    CMTime repress = CMTimeMake(1030, 1000), queued = CMTimeMake(1040, 1000);
+    CMTime next = CMTimeMake(1050, 1000), fresh = CMTimeMake(1051, 1000);
+    bool ok = !CMTimebaseSetRateAndAnchorTime(stream, 1, anchor, first) &&
+              !allowTalkPacket(&hold, 42, first, stream, anchor) &&
+              !allowTalkPacket(&hold, 44, repress, stream, anchor) &&
+              !allowTalkPacket(&hold, 44, queued, stream, repress) &&
+               allowTalkPacket(&hold, 44, next, stream, fresh) &&
+              !allowTalkPacket(&hold, 44, next, NULL, queued) &&
+              !allowTalkPacket(&hold, 44, next, stream, fresh);
+    CFRelease(stream);
+    return ok;
 }
 
 // Use a real CoreMedia packet and converter, without touching any device.

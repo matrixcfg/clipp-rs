@@ -8,7 +8,7 @@
 - (void)stop;
 @end
 
-bool clipp_record_talk_pressed(uint16_t key) { return !key; }
+uint32_t clipp_record_talk_events(uint16_t key) { (void)key; return 0; }
 
 static NSWindow *fixture(NSRect frame, NSColor *color) {
     NSWindow *window = [[NSWindow alloc] initWithContentRect:frame

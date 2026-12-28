@@ -87,8 +87,10 @@ window titles and footage stay private.
   [Join Discord](images/join-discord.png) and the GitHub button open your browser.
 - Windows, macOS and X11 register your configured shortcuts. On macOS,
   push to talk checks the chosen key or mouse button during microphone capture.
-  Wayland asks the
-  desktop to grant global shortcuts. Linux capture needs no access to raw
-  input devices.
+  It uses a system count of modifier changes or auxiliary mouse button presses
+  to detect brief releases. Multiple modifier changes or another auxiliary
+  button press can briefly mute the microphone while you hold the talk button.
+  Wayland asks the desktop to grant global shortcuts. Linux capture needs no
+  access to raw input devices.
 - Window capture targets the chosen window. Display capture includes everything
   visible on that screen.
