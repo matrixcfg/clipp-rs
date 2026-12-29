@@ -26,8 +26,10 @@ gst-app = { package = "gstreamer-app", version = "0.24" }
 gst-video = { package = "gstreamer-video", version = "0.24" }
 rfd = "0.18"
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 cpal = "0.15.3"
+
+[target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6.2"
 windows-core = "0.62.2"
 windows = { version = "0.62.2", features = [

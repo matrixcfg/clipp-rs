@@ -50,7 +50,7 @@ impl Encoder {
 
 struct Run {
     selector: Selector,
-    audio_tracks: Vec<String>,
+    audio_tracks: tracks::Audio,
     games: Timeline,
     id: String,
     dir: PathBuf,
@@ -240,7 +240,7 @@ impl Capture {
                     games.observe(0., initial_exe, 0., &self.detector);
                     self.run = Some(Run {
                         selector,
-                        audio_tracks: tracks::names(settings),
+                        audio_tracks: tracks::audio(settings),
                         games,
                         id,
                         dir,

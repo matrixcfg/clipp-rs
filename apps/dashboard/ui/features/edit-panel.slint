@@ -3,6 +3,8 @@ import { Theme } from "../shared/tokens.slint";
 import { Store } from "../shared/models.slint";
 import { Action } from "../shared/controls.slint";
 import { DropDown } from "../shared/dropdown.slint";
+import { ScrollView } from "std-widgets.slint";
+import { RecordingLevel } from "recording-level.slint";
 import { Editor } from "editor-model.slint";
 
 component Label inherits Text {
@@ -96,21 +98,68 @@ export component EditPanel inherits Rectangle {
             clicked => { root.focus-player(); Editor.preview(); }
         }
         Rectangle { height: 1phx; background: Theme.border; }
-        VerticalLayout {
+        if !Editor.mixer-open: VerticalLayout {
             spacing: 5px;
             Label { text: "Clip title"; }
             Field { label: "Clip title"; value <=> Editor.title; }
         }
         VerticalLayout {
             spacing: 5px;
-            Label { text: "Audio"; }
+            HorizontalLayout {
+                height: 24px; spacing: 4px;
+                Label { text: Editor.adjusted ? "Audio · Edited" : "Audio"; horizontal-stretch: 1; }
+                if Editor.mixer-open: Action {
+                    label: "Reset to recorded levels"; hint: self.label; quiet: true;
+                    height: 24px; icon-only: true; icon-size: 15px; enabled: Editor.adjusted;
+                    symbol: @image-url("../../../../assets/icons/reset-trim.svg");
+                    clicked => { Editor.reset-mix(); }
+                }
+                if Editor.faders.length > 0: Action {
+                    label: Editor.mixer-open ? "Done" : "Mixer";
+                    selected: Editor.mixer-open; quiet: true; height: 24px; inset: 7px;
+                    enabled: Editor.track < Editor.tracks.length - 1;
+                    clicked => { Editor.mixer-open = !Editor.mixer-open; }
+                }
+            }
             DropDown {
                 accessible-label: "Audio to keep"; model: Editor.tracks; current-index <=> Editor.track;
                 enabled: Editor.ready && Editor.tracks.length > 1;
                 selected(index) => { Editor.listen(index); }
             }
         }
-        VerticalLayout {
+        if Editor.mixer-open: ScrollView {
+            vertical-stretch: 1; min-height: 0px;
+            horizontal-scrollbar-policy: always-off;
+            VerticalLayout {
+                alignment: start; spacing: root.compact ? 1px : 6px;
+                for i in Editor.visible-faders: VerticalLayout {
+                    padding-left: Editor.faders[i].grouped ? 12px : 0px;
+                    HorizontalLayout {
+                        height: root.compact ? 20px : 24px;
+                        Text {
+                            text: Editor.faders[i].name; color: Editor.faders[i].locked || Editor.faders[i].muted ? Theme.muted : Theme.text;
+                            vertical-alignment: center; horizontal-stretch: 1; min-width: 0px;
+                            font-size: 12px; font-weight: i == 0 ? 650 : 500; overflow: elide;
+                            Tooltip { text: @markdown("\{Editor.faders[i].name}"); }
+                        }
+                        Action {
+                            height: root.compact ? 20px : 24px; icon-only: true; quiet: true; icon-size: 16px;
+                            enabled: !Editor.faders[i].locked; selected: Editor.faders[i].muted;
+                            label: Editor.faders[i].locked ? Editor.faders[i].name + " was off during recording" : (Editor.faders[i].muted ? "Unmute " : "Mute ") + Editor.faders[i].name;
+                            hint: self.label;
+                            symbol: Editor.faders[i].muted || Editor.faders[i].locked ? @image-url("../../../../assets/icons/volume-off.svg") : @image-url("../../../../assets/icons/volume.svg");
+                            clicked => { Editor.mute(i); }
+                        }
+                    }
+                    RecordingLevel {
+                        label: Editor.faders[i].name + " level"; value: Editor.faders[i].level;
+                        live: true; maximum: 200; enabled: !Editor.faders[i].locked;
+                        adjusted(value) => { Editor.adjust(i, value); }
+                    }
+                }
+            }
+        }
+        if !Editor.mixer-open: VerticalLayout {
             spacing: 5px;
             Label { text: "Video quality"; }
             DropDown {
@@ -119,7 +168,7 @@ export component EditPanel inherits Rectangle {
                 current-index <=> Editor.quality;
             }
         }
-        VerticalLayout {
+        if !Editor.mixer-open: VerticalLayout {
             spacing: 5px;
             Label { text: "File size limit"; }
             HorizontalLayout {
@@ -134,7 +183,7 @@ export component EditPanel inherits Rectangle {
                 }
             }
         }
-        Rectangle { vertical-stretch: 1; min-height: 0; }
+        if !Editor.mixer-open: Rectangle { vertical-stretch: 1; min-height: 0; }
         if Editor.rendering: VerticalLayout {
             spacing: 6px;
             HorizontalLayout {

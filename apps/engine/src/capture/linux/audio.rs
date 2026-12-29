@@ -66,14 +66,24 @@ pub(super) fn configure(
     let mut chains = Vec::new();
     let mut mix = String::new();
     let mut inputs = 0;
+    use crate::capture::tracks::Track as Output;
     if apps {
-        let (worker, slots) = applications::attach(cmd, settings, devices.game.clone())?;
+        let (taps, gains) = crate::capture::tracks::isolated_inputs(settings);
+        let mut app_gains = layout
+            .iter()
+            .skip(1)
+            .zip(gains)
+            .filter_map(|(track, gain)| (*track != Output::Microphone).then_some(gain));
+        let (worker, slots) = applications::attach(cmd, &taps, devices.game.clone())?;
         tracks.push(worker);
         for label in slots {
             inputs += 1;
             let mut chain = format!("[{inputs}:a]aformat=channel_layouts=stereo");
             if separate && !label.is_empty() {
-                chain.push_str(&format!(",asplit=2[{label}]"));
+                let gain = app_gains.next().expect("application track layout");
+                chain.push_str(&format!(
+                    ",asplit=2[{label}][raw{inputs}];[raw{inputs}]volume={gain}"
+                ));
             }
             chain.push_str(&format!("[appmix{inputs}]"));
             chains.push(chain);
@@ -96,17 +106,20 @@ pub(super) fn configure(
                 chain.push_str(",afftdn=nf=-25")
             }
         }
-        chain.push_str(&format!(
-            ",aformat=channel_layouts=stereo,volume={gain}/100"
-        ));
-        if separate {
-            chain.push_str(&format!(",asplit=2[{name}]"))
+        chain.push_str(",aformat=channel_layouts=stereo");
+        // Zero is a privacy gate, so silence both branches before splitting.
+        if gain == 0 {
+            chain.push_str(",volume=0");
         }
-        chain.push_str(&format!("[{name}mix]"));
+        if separate {
+            chain.push_str(&format!(",asplit=2[{name}][{name}raw];[{name}raw]"));
+        } else {
+            chain.push(',');
+        }
+        chain.push_str(&format!("volume={gain}/100[{name}mix]"));
         chains.push(chain);
         mix.push_str(&format!("[{name}mix]"));
     }
-    use crate::capture::tracks::Track as Output;
     if layout.contains(&Output::System) && inputs == 1 {
         // Keep the disabled track silent and exactly as long as the input.
         // All pipes now end on stop, so FFmpeg can drain without -shortest

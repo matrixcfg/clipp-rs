@@ -261,6 +261,8 @@ pub(super) struct Intent {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     audio_tracks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    mix: Option<clipp_protocol::mixer::RecordedMix>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game: Option<String>,
     pub run: String,
     pub start: u32,
@@ -352,6 +354,10 @@ fn read_intent(dir: &Path) -> Result<Intent> {
     intent.game = intent.game.filter(|name| super::games::valid_name(name));
     ensure!(
         valid_id(&intent.run)
+            && intent
+                .mix
+                .as_ref()
+                .is_none_or(|m| m.valid(intent.audio_tracks.len()))
             && intent.audio_tracks.len() <= clipp_protocol::MAX_AUDIO_TRACKS
             && intent
                 .audio_tracks
@@ -425,7 +431,7 @@ impl Job {
         end: Option<f64>,
         game: Option<String>,
     ) -> Result<Self> {
-        Self::with_audio(base, kind, run, start, end, game, vec![])
+        Self::with_audio(base, kind, run, start, end, game, Default::default())
     }
 
     pub fn with_audio(
@@ -435,11 +441,12 @@ impl Job {
         start: u32,
         end: Option<f64>,
         game: Option<String>,
-        audio_tracks: Vec<String>,
+        audio: super::tracks::Audio,
     ) -> Result<Self> {
         let dir = base.join(format!("{kind}-{}", id()));
         let intent = Intent {
-            audio_tracks,
+            audio_tracks: audio.names,
+            mix: audio.mix,
             game,
             run,
             start,
@@ -753,20 +760,22 @@ fn remux(
     for (i, name) in names.iter().enumerate() {
         remux.args([format!("-metadata:s:a:{i}"), format!("handler_name={name}")]);
     }
-    mp4_metadata(&mut remux, spec.game.as_deref());
+    mp4_metadata(&mut remux, spec.game.as_deref(), spec.mix.as_ref());
     remux.args(["-f", "mp4"]).arg(target);
     // Scale the deadline for long sessions on slow local drives.
     let deadline = Duration::from_secs(60 + bytes / (1024 * 1024));
     invoke(&mut remux, "Recording remux", deadline).map_err(anyhow::Error::msg)?;
     let recording = probe_recording(tools, target, segments, duration)?;
     ensure!(
-        spec.audio_tracks.is_empty() || recording.audio_tracks == spec.audio_tracks,
+        (spec.audio_tracks.is_empty() || recording.audio_tracks == spec.audio_tracks)
+            && recording.mix == spec.mix,
         "Incomplete audio tracks; saved segments are retained"
     );
     Ok(recording)
 }
 
 struct Recording {
+    mix: Option<clipp_protocol::mixer::RecordedMix>,
     audio_tracks: Vec<String>,
     seconds: f64,
     frames: Option<u64>,
@@ -784,7 +793,7 @@ fn probe_recording(
         "-v",
         "error",
         "-show_entries",
-        "stream=codec_type,codec_name,nb_frames,start_time:stream_tags=handler_name:stream_disposition=default:format=duration",
+        "stream=codec_type,codec_name,nb_frames,start_time:stream_tags=handler_name:stream_disposition=default:format=duration:format_tags=clipp_mix_v1",
         "-of",
         "json",
     ]);
@@ -826,6 +835,10 @@ fn probe_recording(
         })
         .collect::<Result<_>>()?;
     Ok(Recording {
+        mix: info["format"]["tags"]["clipp_mix_v1"]
+            .as_str()
+            .map(serde_json::from_str)
+            .transpose()?,
         audio_tracks,
         seconds: length,
         frames: video["nb_frames"].as_str().and_then(|s| s.parse().ok()),
@@ -1382,6 +1395,7 @@ mod tests {
                     }
                     Ok(Recording {
                         audio_tracks: vec![],
+                        mix: None,
                         seconds: 3.,
                         frames: None,
                         start: None,
@@ -1426,6 +1440,7 @@ mod tests {
                     }
                     Ok(Recording {
                         audio_tracks: vec![],
+                        mix: None,
                         seconds: 3.,
                         frames: None,
                         start: None,

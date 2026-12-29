@@ -329,31 +329,40 @@ type Block = [Stereo; BLOCK];
 
 pub(super) fn interleave(
     layout: &[Track],
+    gains: &[f32],
     system: &Block,
     mic: &Block,
     processes: &[Block],
     bytes: &mut [u8],
 ) {
     for (i, frame) in bytes.chunks_exact_mut(4 * layout.len()).enumerate() {
-        let mut mix = [system[i][0] + mic[i][0], system[i][1] + mic[i][1]];
-        for source in processes {
-            mix[0] += source[i][0];
-            mix[1] += source[i][1];
-        }
-        for (dst, track) in frame.chunks_exact_mut(4).zip(layout) {
-            let samples = match track {
-                Track::Mix => mix,
+        let mut mix = if gains.is_empty() {
+            [system[i][0] + mic[i][0], system[i][1] + mic[i][1]]
+        } else {
+            [0.; 2]
+        };
+        for ((dst, track), &gain) in frame[4..].chunks_exact_mut(4).zip(&layout[1..]).zip(gains) {
+            let mut samples = match track {
+                Track::Mix => unreachable!(),
                 Track::System => system[i],
                 Track::Microphone => mic[i],
                 Track::Game => processes[0][i],
                 Track::Application(index) => processes[index + 1][i],
             };
-            for (ch, sample) in dst.chunks_exact_mut(2).zip(samples) {
-                ch.copy_from_slice(
-                    &((sample.clamp(-1., 1.) * i16::MAX as f32) as i16).to_le_bytes(),
-                );
+            if gain == 0. {
+                samples = [0.; 2];
             }
+            mix[0] += samples[0] * gain;
+            mix[1] += samples[1] * gain;
+            write_stereo(dst, samples);
         }
+        write_stereo(&mut frame[..4], mix);
+    }
+}
+
+fn write_stereo(dst: &mut [u8], samples: Stereo) {
+    for (ch, sample) in dst.chunks_exact_mut(2).zip(samples) {
+        ch.copy_from_slice(&((sample.clamp(-1., 1.) * i16::MAX as f32) as i16).to_le_bytes());
     }
 }
 
@@ -369,8 +378,9 @@ impl Audio {
         let (ready, init) = mpsc::sync_channel(1);
         let done = stop.clone();
         let error = failure.clone();
-        let options = settings.recording_options.unwrap_or_default();
-        let prefs = MixerPreferences::new(&settings.desktop_audio, settings.preferences.as_ref());
+        let (inputs, gains) = tracks::isolated_inputs(settings);
+        let options = inputs.recording_options.unwrap_or_default();
+        let prefs = MixerPreferences::new(&inputs.desktop_audio, inputs.preferences.as_ref());
         let layout = tracks::layout(settings);
         let tracks = layout.len();
         // Slot zero stays reserved for the game even while no game is recognized.
@@ -455,7 +465,7 @@ impl Audio {
                         *mono,
                     );
                 }
-                interleave(&layout, &system, &mic, &processes, &mut bytes);
+                interleave(&layout, &gains, &system, &mic, &processes, &mut bytes);
                 if pipe.write_all(&bytes[..count * 4 * tracks]).is_err() {
                     break;
                 }

@@ -26,7 +26,7 @@ fn multitrack_replay_survives_recovery() -> Result<()> {
             applications: (0..8)
                 .map(|i| ApplicationAudio {
                     executable: format!("private/{i}/Chat.exe").into(),
-                    volume: 100,
+                    volume: if i == 7 { 70 } else { 0 },
                 })
                 .collect(),
             ..Default::default()
@@ -36,7 +36,8 @@ fn multitrack_replay_survives_recovery() -> Result<()> {
     if std::env::var_os("CLIPP_AUDIO_TEST_CHILD").is_some() {
         return encode(&tools, &settings);
     }
-    let names = tracks::names(&settings);
+    let audio = tracks::audio(&settings);
+    let names = &audio.names;
     assert_eq!(&names[..4], ["Recording mix", "Game", "Microphone", "Chat"]);
     assert_eq!(names.last().unwrap(), "Chat (8)");
     let root = tempfile::tempdir()?;
@@ -48,7 +49,7 @@ fn multitrack_replay_survives_recovery() -> Result<()> {
         .arg("multitrack_replay_survives_recovery")
         .status()?;
     assert!(status.success());
-    let job = Job::with_audio(root.path(), "Clip", spool::id(), 1, Some(2.75), None, names)?;
+    let job = Job::with_audio(root.path(), "Clip", spool::id(), 1, Some(2.75), None, audio)?;
     let mut job = Job::load(job.dir)?;
     job.recover(&run, Instant::now())?;
     let (path, _) = spool::export(&job.dir, &tools, root.path())?;
@@ -91,6 +92,7 @@ fn multitrack_replay_survives_recovery() -> Result<()> {
 fn encode(tools: &Path, settings: &Settings) -> Result<()> {
     let api = Api::open(tools)?;
     let layout = tracks::layout(settings);
+    let (_, gains) = tracks::isolated_inputs(settings);
     let n = layout.len();
     assert_eq!(n, MAX_AUDIO_TRACKS);
     let mut data = vec![0; 48000 * 3 * n * 4];
@@ -103,8 +105,16 @@ fn encode(tools: &Path, settings: &Settings) -> Result<()> {
             })
         };
         sources[0] = tone(400.);
+        sources[1] = tone(1200.); // Muted application.
         sources[8] = tone(800.);
-        interleave(&layout, &[[0.; 2]; BLOCK], &tone(600.), &sources, bytes);
+        interleave(
+            &layout,
+            &gains,
+            &[[0.; 2]; BLOCK],
+            &tone(600.),
+            &sources,
+            bytes,
+        );
     }
     let (tx, rx) = mpsc::sync_channel(150);
     forward_audio(&data[..], 0, n, tx)?;
