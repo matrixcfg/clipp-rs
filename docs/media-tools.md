@@ -109,11 +109,14 @@ intent before publishing the MP4, then publishes and confirms the session
 bookmarks. Neither step replaces an existing file.
 
 **Restart.** Windows job objects stop child encoders on exit. On Linux,
-recovery waits up to four seconds for a previous encoder to drain. It
-rechecks the last complete segment before committing the recovered range,
-respecting any requested stop time. The unfinished GOP can be lost. Unsaved
-replay history expires. Failed exports keep their intent and segments for
-retry. If a pinned segment differs from the original, recovery keeps both.
+recovery waits up to four seconds in total for encoders with pending saves
+to drain. Unsaved replay history expires on restart. Linux skips cleanup
+for any run whose writer may still be active and retries on the next launch.
+
+Recovery rechecks the last complete segment before committing the recovered
+range, respecting any requested stop time. The unfinished GOP can be lost.
+Failed exports keep their intent and segments for retry. If a pinned segment
+differs from the original, recovery keeps both.
 
 FFmpeg writes exports and verification copies to temporary files in
 `media`, where the engine checks free space. Only a completed, probed
