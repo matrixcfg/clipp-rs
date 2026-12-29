@@ -90,16 +90,22 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn create_run(root: &Path) -> Result<(PathBuf, String, PathBuf)> {
+        let jobs = root.join("spool/jobs");
+        let id = spool::id();
+        let run = root.join("spool/runs").join(&id);
+        fs::create_dir_all(&jobs)?;
+        fs::create_dir_all(&run)?;
+        Ok((jobs, id, run))
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn saves_share_one_writer_wait_and_retry_the_original_ranges() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let jobs = root.path().join("spool/jobs");
-        let id = spool::id();
-        let run = root.path().join("spool/runs").join(&id);
-        fs::create_dir_all(&jobs)?;
-        fs::create_dir_all(&run)?;
+        let (jobs, id, run) = create_run(root.path())?;
         let writer = spool::writer_lease(&run)?;
         let session = Job::create(&jobs, "Session", id.clone(), 0, None, None)?;
         let clip = Job::create(&jobs, "Clip", id, 0, Some(1.5), None)?;
@@ -200,11 +206,7 @@ mod tests {
     #[test]
     fn recovery_preserves_both_copies_if_a_nonempty_pin_disagrees() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let jobs = root.path().join("spool/jobs");
-        let id = spool::id();
-        let run = root.path().join("spool/runs").join(&id);
-        fs::create_dir_all(&jobs)?;
-        fs::create_dir_all(&run)?;
+        let (jobs, id, run) = create_run(root.path())?;
         let job = Job::create(&jobs, "Session", id, 0, None, None)?;
         for n in 0..4 {
             let name = format!("p{n:09}.m4s");
@@ -235,11 +237,7 @@ mod tests {
     #[test]
     fn empty_pins_cannot_shadow_the_last_run_segment() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let jobs = root.path().join("spool/jobs");
-        let id = spool::id();
-        let run = root.path().join("spool/runs").join(&id);
-        fs::create_dir_all(&jobs)?;
-        fs::create_dir_all(&run)?;
+        let (jobs, id, run) = create_run(root.path())?;
         let job = Job::create(&jobs, "Session", id, 0, None, None)?;
         for n in 0..4 {
             fs::write(job.dir.join(format!("p{n:09}.ts")), b"pinned")?;
@@ -264,11 +262,7 @@ mod tests {
     #[test]
     fn uncertain_run_format_preserves_the_open_session_and_unpinned_tail() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let jobs = root.path().join("spool/jobs");
-        let id = spool::id();
-        let run = root.path().join("spool/runs").join(&id);
-        fs::create_dir_all(&jobs)?;
-        fs::create_dir_all(&run)?;
+        let (jobs, id, run) = create_run(root.path())?;
         let job = Job::create(&jobs, "Session", id, 0, None, None)?;
         fs::write(job.dir.join("init.mp4"), b"decoder configuration")?;
         for n in 0..4 {
@@ -298,11 +292,7 @@ mod tests {
     #[test]
     fn transport_pins_cannot_replace_missing_fragments_during_recovery() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let jobs = root.path().join("spool/jobs");
-        let id = spool::id();
-        let run = root.path().join("spool/runs").join(&id);
-        fs::create_dir_all(&jobs)?;
-        fs::create_dir_all(&run)?;
+        let (jobs, id, run) = create_run(root.path())?;
         let job = Job::create(&jobs, "Session", id, 7, None, None)?;
         fs::write(job.dir.join("p000000007.ts"), b"wrong format")?;
         fs::write(run.join("init.mp4"), b"decoder configuration")?;
@@ -322,12 +312,7 @@ mod tests {
     #[test]
     fn recovery_protects_the_run_until_a_gap_is_repaired() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let spool = root.path().join("spool");
-        let jobs = spool.join("jobs");
-        let id = spool::id();
-        let run = spool.join("runs").join(&id);
-        fs::create_dir_all(&jobs)?;
-        fs::create_dir_all(&run)?;
+        let (jobs, id, run) = create_run(root.path())?;
         let job = Job::create(&jobs, "Clip", id, 7, Some(9.5), None)?;
         fs::write(job.dir.join("p000000010.ts"), b"outside the clip")?;
         fs::write(job.dir.join("p000000009.ts"), b"last")?;
