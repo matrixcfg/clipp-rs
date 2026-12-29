@@ -13,7 +13,7 @@ use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     io::Write,
     os::unix::net::UnixStream,
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
@@ -296,5 +296,45 @@ fn record(selection: Selection, mut outputs: Vec<UnixStream>, stop: &AtomicBool)
         }
         next += Duration::from_millis(10);
     }
+    Ok(())
+}
+
+#[test]
+fn game_precedes_selected_wine_program_and_its_parent() -> Result<()> {
+    use clipp_protocol::ApplicationAudio;
+    use std::{fs, os::unix::process::CommandExt, process::Stdio};
+
+    let dir = tempfile::tempdir()?;
+    let loader = dir.path().join("wine64-preloader");
+    let game = dir.path().join("Game.exe");
+    fs::copy("/bin/cat", &loader)?;
+    fs::write(&game, [])?;
+    let mut child = Command::new(loader)
+        .arg0(format!("Z:{}", game.display()))
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let mut selection = Selection {
+        prefs: Preferences {
+            game_volume: Some(40),
+            applications: vec![
+                ApplicationAudio {
+                    executable: std::env::current_exe()?,
+                    volume: 90,
+                },
+                ApplicationAudio {
+                    executable: game.clone(),
+                    volume: 0,
+                },
+            ],
+            ..Default::default()
+        },
+        game: Game::default(),
+        level: 100,
+    };
+    assert_eq!(selection.route(child.id(), Some(&game)), Some((0, 40)));
+    assert_eq!(selection.route(child.id(), None), Some((2, 0)));
+    selection.prefs.applications.pop();
+    assert_eq!(selection.route(child.id(), None), Some((1, 90)));
+    child.wait()?;
     Ok(())
 }
