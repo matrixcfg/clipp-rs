@@ -61,7 +61,7 @@ impl Recorder {
         ui.global::<Store>().on_record_shortcut(move |row| {
             let Some(ui) = weak.upgrade() else { return };
             recorder.cancel(&ui);
-            if (0..5).contains(&row)
+            if (0..7).contains(&row)
                 && ui.get_connected()
                 && !ui.get_shortcuts_pending()
                 && recorder.previous.get().is_none()
@@ -143,13 +143,8 @@ impl Recorder {
                     self.pressed.set(None);
                     if let Some(chord) = chord(trigger, modifiers) {
                         let mut draft = ui.get_shortcut_draft();
-                        match ui.get_capture_row() {
-                            0 => draft.replay = chord.into(),
-                            1 => draft.session = chord.into(),
-                            2 => draft.bookmark = chord.into(),
-                            3 => draft.screenshot = chord.into(),
-                            4 => draft.alternate = chord.into(),
-                            _ => return false,
+                        if !draft.set_key(ui.get_capture_row(), chord) {
+                            return false;
                         }
                         self.cancel(&ui);
                         ui.set_shortcut_draft(draft);

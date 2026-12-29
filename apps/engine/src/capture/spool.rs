@@ -1844,6 +1844,43 @@ mod tests {
     }
 
     #[test]
+    fn four_replay_lengths_remux_from_one_run_after_recovery() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let tools = fixture_tools()?;
+        let dir = root.path();
+        let source = Job::create(dir, "Session", id(), 0, None, None)?;
+        fixture(
+            &tools,
+            &source,
+            "-f lavfi -i testsrc2=s=32x32:r=2:d=603 -c:v libx264 -bf 0 -g 2 -threads 1 \
+             -f hls -hls_time 1 -hls_segment_filename p%09d.ts fixture.m3u8",
+        )?;
+        let run = &source.dir;
+        let end = segment_end(run, Segments::Transport)?;
+        assert_eq!(end, 603);
+        for seconds in [30, 127, 300, 600] {
+            let mut job = Job::create(
+                dir,
+                "Clip",
+                source.intent.run.clone(),
+                end - seconds,
+                Some(end.into()),
+                None,
+            )?;
+            // Restart with only the first part of this save pinned.
+            job.pin(run, end - 2)?;
+            let mut recovered = Job::load(job.dir)?;
+            recovered.recover(run, Instant::now())?;
+            assert!(recovered.ready());
+            let (path, _) = export(&recovered.dir, &tools, dir)?;
+            let recording = probe_recording(&tools, &path, Segments::Transport, seconds.into())?;
+            assert!((recording.seconds - f64::from(seconds)).abs() < 0.01);
+            assert_eq!(recording.frames, Some(u64::from(seconds) * 2));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fragmented_replay_keeps_decoder_config_after_run_removal() -> Result<()> {
         let parent = tempfile::tempdir()?;
         let run = parent.path().join("input");

@@ -33,6 +33,91 @@ fn next_edit(jobs: &Receiver<Job>) -> (Settings, Settings) {
 }
 
 #[test]
+fn replay_edits_share_the_confirmed_buffer_and_restore_defaults() -> anyhow::Result<()> {
+    let (ui, jobs, send) = dashboard()?;
+    let store = ui.global::<Store>();
+    let mut current = status(json!({"active": true}));
+    current.settings.preferences = Some(Default::default());
+    current.settings.replay_options = Some(Default::default());
+    send(Update::Status(current.clone()));
+    let defaults = ui.get_saved_shortcuts();
+    assert_eq!(
+        (defaults.replay.as_str(), defaults.replay_seconds),
+        ("F8", 30)
+    );
+    assert!(
+        defaults.alternate.is_empty() && defaults.third.is_empty() && defaults.fourth.is_empty()
+    );
+    assert_eq!(
+        (
+            defaults.alternate_seconds,
+            defaults.third_seconds,
+            defaults.fourth_seconds
+        ),
+        (120, 300, 600)
+    );
+    assert_eq!(store.get_effective_buffer(), 30);
+
+    let mut draft = defaults.clone();
+    for (row, key) in [(0, ""), (4, "Shift+F8"), (5, "Ctrl+F8"), (6, "Alt+F8")] {
+        assert!(draft.set_key(row, key.into()));
+    }
+    draft.replay_seconds = 42;
+    draft.third_seconds = 317;
+    ui.set_shortcut_draft(draft.clone());
+    store.invoke_save_shortcuts();
+    let Job::SaveShortcuts(submitted) = jobs.try_recv()? else {
+        panic!("Missing shortcuts")
+    };
+    submitted.apply(&mut current.settings);
+    send(Update::Status(current.clone()));
+    send(Update::ShortcutsResult(Ok(())));
+    assert_eq!(ui.get_replay_duration(), 42);
+    assert_eq!(store.get_effective_buffer(), 600);
+    ui.invoke_save_clip();
+    assert!(matches!(
+        jobs.try_recv()?,
+        Job::Request(Command::Save { seconds: 42 })
+    ));
+
+    store.set_buffer_seconds(93);
+    store.invoke_save_settings();
+    let (before, after) = next_edit(&jobs);
+    draft.fourth = "".into();
+    draft.apply(&mut current.settings);
+    crate::features::settings::apply_edit(&mut current.settings, &before, after);
+    send(Update::Status(current.clone()));
+    send(Update::SettingsResult(Ok(())));
+    assert_eq!(store.get_buffer_seconds(), 93);
+    assert_eq!(store.get_effective_buffer(), 317);
+    assert_eq!(ui.get_saved_shortcuts(), draft);
+
+    let mut conflict = draft.clone();
+    conflict.fourth = conflict.third.clone();
+    ui.set_shortcut_draft(conflict);
+    store.invoke_save_shortcuts();
+    assert!(matches!(jobs.try_recv()?, Job::SaveShortcuts(_)));
+    send(Update::ShortcutsResult(Err(
+        "Shortcut already in use".into()
+    )));
+    assert_eq!(ui.get_shortcut_draft(), draft);
+
+    store.invoke_default_shortcuts();
+    store.invoke_save_shortcuts();
+    let Job::SaveShortcuts(reset) = jobs.try_recv()? else {
+        panic!("Missing defaults")
+    };
+    assert_eq!(reset, defaults);
+    reset.apply(&mut current.settings);
+    send(Update::Status(current));
+    send(Update::ShortcutsResult(Ok(())));
+    assert_eq!(ui.get_replay_duration(), 30);
+    assert_eq!(store.get_effective_buffer(), 93);
+    assert_eq!(ui.get_saved_shortcuts(), defaults);
+    Ok(())
+}
+
+#[test]
 fn rollback_keeps_confirmed_replay_length_and_quality() -> anyhow::Result<()> {
     let (ui, jobs, send) = dashboard()?;
     let store = ui.global::<Store>();

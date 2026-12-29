@@ -15,7 +15,7 @@ pub(crate) const SIZES: [(u32, u32); 6] = [
     (3840, 2160),
 ];
 pub(crate) const FPS: [u32; 4] = [24, 30, 60, 120];
-pub(crate) const BUFFER: [u32; 6] = [15, 30, 60, 120, 180, 300];
+pub(crate) const BUFFER: [u32; 7] = [15, 30, 60, 120, 180, 300, 600];
 pub(crate) const BITRATE: [u32; 8] = [3000, 6000, 12000, 20000, 35000, 50000, 70000, 100000];
 const AUDIO_RATES: [AudioBitrate; 3] = [
     AudioBitrate::Kbps160,
@@ -40,12 +40,19 @@ pub(crate) fn encoder_label(value: &str) -> String {
 
 impl From<&Settings> for Shortcuts {
     fn from(settings: &Settings) -> Self {
+        let [
+            (second, alternate_seconds),
+            (third, third_seconds),
+            (fourth, fourth_seconds),
+        ] = settings.alternate_replays();
         Self {
-            alternate: settings
-                .preferences
-                .as_ref()
-                .map_or("", |p| p.alternate_key.as_str())
-                .into(),
+            alternate: second.into(),
+            alternate_seconds: alternate_seconds as i32,
+            third: third.into(),
+            third_seconds: third_seconds as i32,
+            fourth: fourth.into(),
+            fourth_seconds: fourth_seconds as i32,
+            replay_seconds: settings.replay_seconds as i32,
             replay: settings.save_hotkey.as_str().into(),
             session: settings.session_hotkey.as_str().into(),
             bookmark: settings.bookmark_hotkey.as_str().into(),
@@ -59,11 +66,34 @@ impl From<&Settings> for Shortcuts {
 }
 
 impl Shortcuts {
+    pub(crate) fn set_key(&mut self, row: i32, chord: String) -> bool {
+        let key = match row {
+            0 => &mut self.replay,
+            1 => &mut self.session,
+            2 => &mut self.bookmark,
+            3 => &mut self.screenshot,
+            4 => &mut self.alternate,
+            5 => &mut self.third,
+            6 => &mut self.fourth,
+            _ => return false,
+        };
+        *key = chord.into();
+        true
+    }
+
     pub(crate) fn apply(&self, settings: &mut Settings) {
+        settings.replay_seconds = self.replay_seconds as u32;
         if let Some(p) = &mut settings.preferences {
             p.alternate_key = self.alternate.to_string();
-            if !p.alternate_key.is_empty() && p.alternate_seconds == 0 {
-                p.alternate_seconds = 30;
+            p.alternate_seconds = self.alternate_seconds as u32;
+        }
+        if let Some(options) = &mut settings.replay_options {
+            for (action, (key, seconds)) in options.extra.iter_mut().zip([
+                (&self.third, self.third_seconds),
+                (&self.fourth, self.fourth_seconds),
+            ]) {
+                action.key = key.to_string();
+                action.seconds = seconds as u32;
             }
         }
         settings.save_hotkey = self.replay.to_string();
@@ -93,10 +123,8 @@ pub(crate) struct SavedChoices {
     extra_format: Option<VideoFormat>,
     size: (u32, u32),
     fps: u32,
-    replay_seconds: u32,
     bitrate_kbps: u32,
     budget_gib: u32,
-    alternate_seconds: u32,
 }
 
 pub(crate) fn populate(ui: &Dashboard, settings: &Settings, sources: &mut Sources) -> SavedChoices {
@@ -128,17 +156,6 @@ pub(crate) fn populate(ui: &Dashboard, settings: &Settings, sources: &mut Source
         });
         store.set_budget_options(labels);
         store.set_budget_index(index);
-        let alternate = match p.alternate_seconds {
-            0 => 30,
-            seconds => seconds,
-        };
-        let (index, labels) = options(&BUFFER, alternate, |seconds| match seconds {
-            1 => "1 second".into(),
-            120 | 180 | 300 => format!("{} minutes", seconds / 60),
-            _ => format!("{seconds} seconds"),
-        });
-        store.set_alternate_options(labels);
-        store.set_alternate_index(index);
         store.set_include_game_audio(p.game_volume.is_some());
         store.set_game_volume(f32::from(p.game_volume.unwrap_or(100)));
         store.set_talk_index(
@@ -213,11 +230,14 @@ pub(crate) fn populate(ui: &Dashboard, settings: &Settings, sources: &mut Source
     let (index, labels) = options(&FPS, settings.fps, |fps| format!("{fps} FPS"));
     ui.set_fps_options(labels);
     ui.set_fps_index(index);
-    let (index, labels) = options(&BUFFER, settings.replay_seconds, |seconds| {
-        format!("{seconds} seconds")
-    });
-    ui.set_buffer_options(labels);
-    ui.set_buffer_index(index);
+    store.set_has_replay_options(settings.replay_options.is_some());
+    store.set_buffer_seconds(
+        settings
+            .replay_options
+            .as_ref()
+            .and_then(|r| r.buffer_seconds)
+            .unwrap_or(0) as i32,
+    );
     let (index, labels) = options(&BITRATE, settings.bitrate_kbps, |rate| {
         format!("{} Mbps", rate as f64 / 1000.0)
     });
@@ -231,13 +251,8 @@ pub(crate) fn populate(ui: &Dashboard, settings: &Settings, sources: &mut Source
         extra_format,
         size: (settings.width, settings.height),
         fps: settings.fps,
-        replay_seconds: settings.replay_seconds,
         bitrate_kbps: settings.bitrate_kbps,
         budget_gib: settings.preferences.as_ref().map_or(0, |p| p.budget_gib),
-        alternate_seconds: settings
-            .preferences
-            .as_ref()
-            .map_or(0, |p| p.alternate_seconds),
     }
 }
 
@@ -339,11 +354,6 @@ pub(crate) fn read(
         let path = store.get_storage_folder();
         p.library_folder = (!path.is_empty()).then(|| std::path::PathBuf::from(path.as_str()));
         p.budget_gib = choice(&BUDGET, store.get_budget_index(), saved.budget_gib);
-        p.alternate_seconds = choice(
-            &BUFFER,
-            store.get_alternate_index(),
-            saved.alternate_seconds,
-        );
         p.talk_key = choice(&TALK, store.get_talk_index(), p.talk_key);
         p.audio_tracks = match store.get_audio_track_mode() {
             2 if settings.desktop_audio == clipp_protocol::APPLICATION_AUDIO => {
@@ -385,7 +395,10 @@ pub(crate) fn read(
     }
     (settings.width, settings.height) = choice(&SIZES, ui.get_size_index(), saved.size);
     settings.fps = choice(&FPS, ui.get_fps_index(), saved.fps);
-    settings.replay_seconds = choice(&BUFFER, ui.get_buffer_index(), saved.replay_seconds);
+    if let Some(options) = &mut settings.replay_options {
+        let seconds = store.get_buffer_seconds();
+        options.buffer_seconds = (seconds != 0).then_some(seconds as u32);
+    }
     settings.bitrate_kbps = choice(&BITRATE, ui.get_quality_index(), saved.bitrate_kbps);
     settings.encoder = choice_with_extra(
         &ENCODERS,
@@ -411,8 +424,15 @@ pub(crate) fn apply_edit(current: &mut Settings, before: &Settings, after: Setti
             $(if $before.$field != $after.$field { $current.$field = $after.$field; })+
         }
     }
-    copy_changes!(current, before, after; target, width, height, fps, bitrate_kbps, replay_seconds,
+    copy_changes!(current, before, after; target, width, height, fps, bitrate_kbps,
         encoder, desktop_audio, microphone, replay_enabled, discord_presence, discord_game, start_clips_muted, playback_volume, theme, dashboard_hardware_acceleration, trash_retention_days);
+    if let (Some(c), Some(b), Some(a)) = (
+        &mut current.replay_options,
+        &before.replay_options,
+        after.replay_options,
+    ) {
+        copy_changes!(c, b, a; buffer_seconds);
+    }
     if let (Some(c), Some(b), Some(a)) = (&mut current.encoding, &before.encoding, after.encoding) {
         copy_changes!(c, b, a; format, performance, audio, suppress_mic_noise);
     }
@@ -421,7 +441,7 @@ pub(crate) fn apply_edit(current: &mut Settings, before: &Settings, after: Setti
         &before.preferences,
         after.preferences,
     ) {
-        copy_changes!(c, b, a; library_folder, budget_gib, alternate_seconds, applications,
+        copy_changes!(c, b, a; library_folder, budget_gib, applications,
             game_volume, talk_key, audio_tracks);
     }
     if let (Some(c), Some(b), Some(a)) = (
@@ -712,13 +732,7 @@ mod tests {
                 .unwrap(),
             "42 GiB"
         );
-        assert_eq!(
-            store
-                .get_alternate_options()
-                .row_data(store.get_alternate_index() as usize)
-                .unwrap(),
-            "45 seconds"
-        );
+        assert_eq!(Shortcuts::from(&base).alternate_seconds, 45);
         ui.set_fps_index(-1);
         assert_eq!(read(&ui, base.clone(), &sources, &saved).fps, base.fps);
         ui.set_fps_index(0);
@@ -726,19 +740,15 @@ mod tests {
         assert_eq!(updated.fps, 24);
         assert_eq!(updated.preferences, base.preferences);
         store.set_budget_index(0);
-        store.set_alternate_index(1);
         ui.set_size_index(0);
         ui.set_quality_index(0);
-        ui.set_buffer_index(0);
         let chosen = read(&ui, updated, &sources, &saved);
         let prefs = chosen.preferences.as_ref().unwrap();
-        assert_eq!((prefs.budget_gib, prefs.alternate_seconds), (0, 30));
+        assert_eq!((prefs.budget_gib, prefs.alternate_seconds), (0, 45));
         store.set_budget_index(BUDGET.len() as i32);
-        store.set_alternate_index(BUFFER.len() as i32);
         ui.set_size_index(SIZES.len() as i32);
         ui.set_fps_index(FPS.len() as i32);
         ui.set_quality_index(BITRATE.len() as i32);
-        ui.set_buffer_index(BUFFER.len() as i32);
         assert_eq!(read(&ui, chosen, &sources, &saved), base);
         Ok(())
     }

@@ -2,6 +2,7 @@ import { ScrollView } from "std-widgets.slint";
 import { AudioSettings } from "audio-settings.slint";
 import { StorageSettings } from "storage-settings.slint";
 import { GroupLabel, SettingChoice, SettingRow, SettingsGroup, SettingSwitch } from "../shared/settings-controls.slint";
+import { ReplayDuration } from "../shared/replay-duration.slint";
 import { Theme } from "../shared/tokens.slint";
 import { ThemePicker } from "../shared/theme-picker.slint";
 import { Action } from "../shared/controls.slint";
@@ -205,7 +206,13 @@ export component Settings inherits Rectangle {
                     SettingChoice { model: ["Quality", "Performance"]; current-index <=> Store.profile-index; accessible-label: "Encoding priority"; }
                 }
                 SettingRow { label: "Video bitrate"; SettingChoice { model: Store.quality-options; current-index <=> Store.quality-index; accessible-label: "Video bitrate"; } }
-                SettingRow { label: "Replay buffer"; last: !Store.has-recording-options; SettingChoice { model: Store.buffer-options; current-index <=> Store.buffer-index; accessible-label: "Replay buffer"; } }
+                if Store.has-replay-options: SettingRow {
+                    label: "Replay buffer"; last: !Store.has-recording-options;
+                    ReplayDuration {
+                        accessible-label: "Replay buffer"; buffer: true; seconds: Store.buffer-seconds;
+                        commit(value) => { Store.buffer-seconds = value; Store.save-settings(); }
+                    }
+                }
                 if Store.has-recording-options: SettingRow {
                     label: "Record mouse cursor"; last: true; control-width: 40px;
                     SettingSwitch { label: "Record mouse cursor"; checked: Store.capture-cursor; clicked => { Store.capture-cursor = !self.checked; Store.save-settings(); } }
@@ -218,10 +225,12 @@ export component Settings inherits Rectangle {
                 color: Theme.muted; font-size: 12px; wrap: word-wrap;
             }
 
-            if root.quality && Store.has-preferences: GroupLabel { text: "SECOND REPLAY SHORTCUT"; }
-            if root.quality && Store.has-preferences: SettingsGroup {
-                SettingRow { label: "Shortcut"; Action { label: "Edit second replay shortcut"; display-text: Store.saved-shortcuts.alternate == "" ? "Set shortcut" : Store.saved-shortcuts.alternate; symbol: @image-url("../../../../assets/icons/keyboard.svg"); clicked => { root.visit-settings(SettingsSection.shortcuts); } } }
-                SettingRow { label: "Save the last"; last:true; SettingChoice { model: Store.alternate-options; current-index <=> Store.alternate-index; } }
+            if root.quality && Store.has-replay-options: Text {
+                text: "Replay keeps up to " + Store.effective-buffer + (Store.effective-buffer == 1 ? " second" : " seconds")
+                    + (Store.buffer-seconds > 0 && Store.buffer-seconds < Store.effective-buffer
+                        ? " because a longer clip is configured. Your buffer setting is a minimum."
+                        : ". The buffer grows to fit the Clip button and assigned shortcuts.");
+                color: Theme.muted; font-size: 12px; wrap: word-wrap;
             }
             if root.storage: StorageSettings {}
             if root.alerts && Store.has-theme: GroupLabel { text: "THEME"; }

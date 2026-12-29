@@ -8,7 +8,7 @@ use std::sync::mpsc::SyncSender;
 use tokio::sync::watch;
 
 type Action = (&'static str, &'static str, fn() -> Event);
-const ACTIONS: [Action; 6] = [
+const ACTIONS: [Action; super::super::SLOT_COUNT] = [
     ("save", "Save replay", || Event::Save),
     ("session", "Start or stop recording", || Event::Toggle),
     ("bookmark", "Bookmark recording", || Event::Bookmark),
@@ -16,9 +16,11 @@ const ACTIONS: [Action; 6] = [
         Event::SaveAndBookmark
     }),
     ("screenshot", "Take screenshot", || Event::Screenshot),
-    ("alternate", "Save alternate replay", || {
-        Event::AlternateReplay
+    ("alternate", "Save second replay", || {
+        Event::AlternateReplay(0)
     }),
+    ("third", "Save third replay", || Event::AlternateReplay(1)),
+    ("fourth", "Save fourth replay", || Event::AlternateReplay(2)),
 ];
 
 pub(super) struct Shortcuts {

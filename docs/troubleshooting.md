@@ -5,7 +5,7 @@
 | Problem | Try this |
 | --- | --- |
 | **Clip** is dimmed | Turn on **Replay**. Give the recorder a moment to start and check the message at the bottom of the dashboard. |
-| A saved replay is short | The buffer only contains footage since recording started. Check the duration under **Settings → Video & replay**. |
+| A saved replay is short | Check the duration in **Keyboard shortcuts** and any active game preset. After starting Replay or increasing the buffer, only the footage already buffered is available. |
 | A window stopped recording | If the window closed or the recorder restarted, choose the window again in Settings and save. Windows can reuse its old handle. |
 | Video fell behind | In **Settings → Video & replay**, try **Encoding priority → Performance**, then lower the frame rate to **30 FPS** if needed. **Automatic** already tries hardware encoders first. Check for heavy disk activity on the library drive. |
 | Audio fell behind video | In **Settings → Audio**, try a short recording with **System audio** and **Microphone** both **Off**. If that works, turn them back on one at a time to isolate the source. |

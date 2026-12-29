@@ -1,4 +1,4 @@
-use super::{Chord, Keys, Trigger, bindings};
+use super::{Chord, Keys, SLOT_COUNT, Trigger, bindings};
 mod commands;
 mod menu;
 
@@ -90,7 +90,7 @@ fn native(chord: Chord) -> (u32, u32) {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Hotkeys {
     keys: Keys,
-    generations: [u16; 6],
+    generations: [u16; SLOT_COUNT],
     revision: u64,
     changes_since_drain: u16,
 }
@@ -99,7 +99,7 @@ impl Hotkeys {
     fn new(keys: Keys) -> Self {
         Self {
             keys,
-            generations: [0; 6],
+            generations: [0; SLOT_COUNT],
             revision: 0,
             changes_since_drain: 0,
         }
@@ -165,7 +165,7 @@ fn recorder_event(action: u32) -> Option<Event> {
         5 => Event::Bookmark,
         6 => Event::SaveAndBookmark,
         7 => Event::Screenshot,
-        8 => Event::AlternateReplay,
+        8..=10 => Event::AlternateReplay((action - 8) as usize),
         _ => return None,
     })
 }
@@ -183,7 +183,7 @@ fn hotkey_event(
     if id != active.id(slot) as usize || received != (key << 16) | mods {
         return None;
     }
-    let event = recorder_event([2, 3, 5, 6, 7, 8][slot])?;
+    let event = recorder_event([2, 3, 5, 6, 7, 8, 9, 10][slot])?;
     match edit {
         Some(edit) => edit.hotkey(active, slot, event),
         None => Some(event),
@@ -231,13 +231,34 @@ fn replace_with(
                 "bookmark",
                 "shared replay and bookmark",
                 "screenshot",
-                "alternate replay",
+                "second replay",
+                "third replay",
+                "fourth replay",
             ][i];
             bail!("The {action} shortcut is already in use")
         }
     }
     Ok(())
 }
+
+// A busy shortcut at startup should not disable unrelated keys. Settings edits
+// still use a single transaction and roll back on any conflict.
+fn bind_startup(keys: Keys, mut apply: impl FnMut(Keys) -> Result<()>) -> Result<()> {
+    let Err(error) = apply(keys) else {
+        return Ok(());
+    };
+    let mut available = Keys::default();
+    for (i, key) in keys.into_iter().enumerate() {
+        if key.is_some() {
+            available[i] = key;
+            if apply(available).is_err() {
+                available[i] = None;
+            }
+        }
+    }
+    Err(error)
+}
+
 pub struct Tray {
     pub(crate) windows: crate::capture::WindowOffers,
     menu_state: Arc<Mutex<menu::State>>,
@@ -257,15 +278,18 @@ impl Tray {
         self.signal() || unsafe { PostMessageW(self.hwnd as HWND, WM_NULL, 0, 0) != 0 }
     }
     pub fn bind(&self, settings: &clipp_protocol::Settings) -> Result<()> {
-        // Startup binds the settings already read from disk.
-        if let Some(edit) = self.edit(settings)? {
-            edit.commit();
-        }
-        Ok(())
+        let deadline = Instant::now() + Duration::from_secs(3);
+        bind_startup(bindings(settings)?, |keys| {
+            if let Some(edit) = self.edit_keys(keys, deadline)? {
+                edit.commit();
+            }
+            Ok(())
+        })
     }
     pub fn edit(&self, settings: &clipp_protocol::Settings) -> Result<Option<BindingChange>> {
-        let keys = bindings(settings)?;
-        let deadline = Instant::now() + Duration::from_secs(3);
+        self.edit_keys(bindings(settings)?, Instant::now() + Duration::from_secs(3))
+    }
+    fn edit_keys(&self, keys: Keys, deadline: Instant) -> Result<Option<BindingChange>> {
         self.commands
             .bind(keys, deadline, || self.signal())?
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))?

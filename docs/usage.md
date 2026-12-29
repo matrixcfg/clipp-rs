@@ -9,7 +9,7 @@ shortcuts and differences between Wayland and X11.
 
 1. Open **Settings → Capture**. Choose a display, window or game. If the game
    isn't running yet, choose **Game → Automatically detect a game**.
-2. Set the clip length in **Video & replay** and turn on **Replay** in the title bar.
+2. Choose the first replay length in **Keyboard shortcuts** and turn on **Replay** in the title bar.
 3. Wait for **Replay buffer active**. Press <kbd>F8</kbd> or click **Clip 30s**.
    The button shows your chosen length. A new buffer saves whatever it has so far.
 
@@ -32,13 +32,30 @@ You can switch microphones there or open **Recorder settings**.
 In [Keyboard shortcuts](images/shortcuts.png), select an action and press the
 new combination. Release the key to apply it or press Esc to cancel. Use a
 letter, digit or F1–F24 except F12, with optional Ctrl, Alt, Shift or Win.
-The trash button clears a binding. **Shortcut help → Restore defaults** resets them.
+The trash button clears a binding without changing its duration.
 
-Only replay and bookmark can share a key. For two clip lengths, add a second
-duration in **Video & replay** and assign its shortcut. Both use the same buffer.
-You can change either length during a session. The recorder keeps enough
-footage for the longer shortcut. If you increase the length, the buffer
-fills as you record. Shortcuts work with the dashboard closed.
+The first replay sets the **Clip** button length even if you clear its key.
+A game preset can override this length. Only the first replay can share a key
+with bookmarks. All shortcuts work with the dashboard closed.
+
+| Replay | Default key | Suggested length |
+| --- | --- | --- |
+| First (Clip button) | F8 | 30 seconds |
+| Second | Unassigned | 2 minutes |
+| Third | Unassigned | 5 minutes |
+| Fourth | Unassigned | 10 minutes |
+
+Choose a preset or **Custom…** and enter 1–600 whole seconds. To edit a
+custom value, choose it again. You can assign Shift+F8, Ctrl+F8 and Alt+F8
+if your desktop allows them. **Shortcut help → Restore defaults** resets
+the keys and clip lengths. Existing settings keep your keys and durations.
+
+In [Video & replay](images/recording-video.png), **Replay buffer → Automatic**
+keeps enough footage for the Clip button and the longest assigned shortcut.
+Unassigned extra shortcuts use no space. Choose a preset or **Custom…** to
+set a minimum for the same buffer. For example, with a 90-second minimum
+and a 5-minute shortcut, the recorder keeps up to 5 minutes. You can change
+lengths during a recording. A larger buffer fills as you record.
 
 ## Record a session
 
@@ -154,6 +171,8 @@ The choice affects only the dashboard.
   **Sessions → No bookmarks** finds unmarked sessions.
 - **Preview.** Hover over a [video card](images/library-preview.png) for muted
   playback. Use the speaker for sound or continue in fullscreen from that point.
+- **Share the original.** [Drag a video card](images/library-drag.png) into
+  a chat, folder or editor. The original stays in your library. Press Esc to cancel.
 - **Remove clips.** Open a card's menu or check several thumbnails on the same
   page and choose **Move to trash**. Trash keeps bookmarks with the video.
   In [Trash](images/trash.png), hover over a thumbnail and check the box in its
@@ -248,7 +267,7 @@ discards unsaved changes.
   At speeds other than 1× the pitch of the preview changes.
 
 > [!IMPORTANT]
-> Copying or exporting the whole video from the player includes every audio
+> Sharing the original by drag and drop, copy or export includes every audio
 > track, even when playback is muted. A mic already mixed into one track
 > cannot be separated.
 

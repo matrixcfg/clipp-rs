@@ -122,6 +122,7 @@ component Tile inherits Rectangle {
     callback opened(string, bool);
     private property <bool> game-card: Store.page == AppPage.games;
     private property <bool> selecting: Store.selected-ids.length > 0;
+    private property <bool> dragging: open.pressed && open.dragged;
     private property <bool> checked: root.selecting && Store.clip-is-selected(Store.selected-ids, root.card.id);
     function activate() {
         if root.selecting { Store.toggle-selection(root.card.id); }
@@ -140,19 +141,34 @@ component Tile inherits Rectangle {
     accessible-action-default => { if root.card.id != "" { root.activate(); } }
     forward-focus: focus;
     private property <bool> video: !root.game-card && root.card.duration != "";
-    private property <bool> hovering: root.video && !root.selecting && (mouse.has-hover || root.focus-visible || sound.hovered || sound.focus-visible || expand.hovered || expand.focus-visible);
+    private property <bool> hovering: root.video && !root.selecting && !root.dragging && (mouse.has-hover || root.focus-visible || sound.hovered || sound.focus-visible || expand.hovered || expand.focus-visible);
     private property <string> hovered-clip: root.hovering && root.visible ? root.card.id : "";
-    private property <bool> show-controls: root.hovering || (root.card.id != "" && Store.preview-id == root.card.id);
-    private property <bool> reveal: root.show-controls || mouse.has-hover || root.focus-visible;
+    private property <bool> show-controls: !root.dragging && (root.hovering || (root.card.id != "" && Store.preview-id == root.card.id));
+    private property <bool> reveal: !root.dragging && (root.show-controls || mouse.has-hover || root.focus-visible);
     changed hovered-clip => { Store.hover-clip(root.card.id, self.hovered-clip != ""); }
     private property <bool> previewing: Store.preview-id == root.card.id && root.card.id != "" && Store.preview-frame.width > 0;
     private property <float> preview-opacity: root.previewing ? 1 : 0;
     animate preview-opacity { duration: root.previewing && root.card.has-thumbnail ? 140ms : 0ms; easing: ease-out; }
 
     mouse := TouchArea {
-        TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.pointer-focus = true; focus.focus(); root.activate(); }
+        open := TouchArea {
+            property <bool> dragged;
+            mouse-cursor: root.dragging ? copy : pointer;
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                    self.dragged = false;
+                }
+                if event.kind == PointerEventKind.move && event.touch-finger-id == 0
+                    && self.pressed && !self.dragged && root.video && Store.supports-selection && !root.selecting
+                    && Store.page != AppPage.trash
+                    && max(abs(self.mouse-x - self.pressed-x), abs(self.mouse-y - self.pressed-y)) > 8px {
+                    self.dragged = true;
+                    Store.drag-card(root.card.id);
+                }
+            }
+            clicked => {
+                if !self.dragged { root.pointer-focus = true; focus.focus(); root.activate(); }
+            }
         }
         VerticalLayout {
             spacing: 0px;
@@ -199,7 +215,7 @@ component Tile inherits Rectangle {
                     border-radius: self.height / 2;
                     background: Theme.media-badge;
                     time := Text {
-                        text: root.card.duration;
+                        text: root.dragging ? "Original · All audio tracks" : root.card.duration;
                         color: Theme.text;
                         font-size: 12px; font-weight: 600;
                         horizontal-alignment: center;
@@ -282,7 +298,7 @@ component Tile inherits Rectangle {
 
         Rectangle {
             border-radius: root.border-radius; border-width: 1phx;
-            border-color: root.checked ? Theme.accent : Theme.border;
+            border-color: root.checked || root.dragging ? Theme.accent : Theme.border;
         }
     }
     focus := FocusScope {

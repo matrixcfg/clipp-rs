@@ -90,6 +90,22 @@ impl Run {
         time.max(self.closed.saturating_sub(1) as f64)
     }
 
+    fn pin_and_prune(&mut self, jobs: &mut [Job]) -> Result<()> {
+        for job in jobs
+            .iter_mut()
+            .filter(|j| !j.failed && j.intent.run == self.id && !j.ready())
+        {
+            job.pin(&self.dir, self.closed)?;
+        }
+        // Keep one extra GOP for the independently decodable beginning of the oldest replay.
+        let first = self.closed.saturating_sub(self.retain + 1);
+        while self.first < first {
+            fs::remove_file(self.dir.join(self.segments.part(self.first)))?;
+            self.first += 1;
+        }
+        Ok(())
+    }
+
     fn requested_end(&mut self) -> f64 {
         // The confirmed prefix still supplies a lower bound if a lookup
         // fails. The next tick or final scan must retry before cleanup.
@@ -485,20 +501,7 @@ impl Capture {
         {
             job.remember_game(&game.name);
         }
-        for job in self
-            .jobs
-            .iter_mut()
-            .filter(|j| !j.failed && j.intent.run == run.id && !j.ready())
-        {
-            job.pin(&run.dir, run.closed)?;
-        }
-        // Keep one extra GOP for the independently decodable beginning of the oldest replay.
-        let first = run.closed.saturating_sub(run.retain + 1);
-        while run.first < first {
-            fs::remove_file(run.dir.join(run.segments.part(run.first)))?;
-            run.first += 1;
-        }
-        Ok(())
+        run.pin_and_prune(&mut self.jobs)
     }
 
     fn advance_exports(&mut self) {

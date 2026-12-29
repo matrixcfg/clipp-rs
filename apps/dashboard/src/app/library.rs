@@ -422,6 +422,49 @@ fn library_releases_distant_and_hidden_cards() -> anyhow::Result<()> {
 }
 
 #[test]
+fn dragging_a_card_suppresses_only_that_click() -> anyhow::Result<()> {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use std::sync::mpsc;
+
+    let ui = crate::test_dashboard()?;
+    ui.window().set_size(slint::LogicalSize::new(1170., 800.));
+    ui.set_clip_groups(ModelRc::new(VecModel::from(vec![crate::ClipGroup {
+        cards: ModelRc::new(VecModel::from(vec![crate::ClipCard {
+            id: "clip".into(),
+            duration: "0:30".into(),
+            ..Default::default()
+        }])),
+        ..Default::default()
+    }])));
+    ui.set_library_ready(true);
+    let store = ui.global::<crate::Store>();
+    store.set_supports_selection(true);
+    ui.show()?;
+    ui.window().take_snapshot()?;
+
+    let (drag, events) = mpsc::channel();
+    let open = drag.clone();
+    store.on_drag_card(move |_| drag.send("drag").unwrap());
+    ui.on_open_clip(move |_, _| open.send("open").unwrap());
+    let position = slint::LogicalPosition::new(410., 250.);
+    let button = PointerEventButton::Left;
+    for (distance, expected) in [(28., "drag"), (2., "open")] {
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        for dx in [distance, distance + 1., 0.] {
+            ui.window().dispatch_event(WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(position.x + dx, position.y),
+            });
+        }
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        assert_eq!(events.try_recv()?, expected);
+        assert!(events.try_recv().is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn trash_actions() -> anyhow::Result<()> {
     use std::sync::mpsc;
     let ui = crate::test_dashboard()?;

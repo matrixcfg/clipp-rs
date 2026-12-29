@@ -261,6 +261,29 @@ mod tests {
     }
 
     #[test]
+    fn replay_modifiers_dispatch_distinct_actions() -> Result<()> {
+        let mut keys = validate("F8", "", "", "").unwrap();
+        keys[5] = chord("Shift+F8")?;
+        keys[6] = chord("Ctrl+F8")?;
+        keys[7] = chord("Alt+F8")?;
+        let (events, rx) = sync_channel(4);
+        let map = keyboard(&[0, 0, 0, 32, 0, 0, 0, 0]);
+        let bound = register(&map, keys, &events, |_, _| Ok(()))?;
+        assert!(rx.try_recv().is_err());
+        assert_eq!(bound.len(), 4);
+        assert!(matches!((bound[0].2)(), Event::Save));
+        for (i, mask) in [ModMask::SHIFT, ModMask::CONTROL, ModMask::M1]
+            .into_iter()
+            .enumerate()
+        {
+            let (code, mods, action) = bound[i + 1];
+            assert_eq!((code, mods), (21, u16::from(mask)));
+            assert!(matches!(action(), Event::AlternateReplay(slot) if slot == i));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn remapped_shortcuts_skip_both_colliding_actions_before_grabbing() {
         let keys = validate("Alt+F8", "Super+F8", "F8", "").unwrap();
         let (events, rx) = sync_channel(8);
