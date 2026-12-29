@@ -93,6 +93,12 @@ Keep the requested interval, one preceding complete GOP and the active segment.
 Starting at the preceding keyframe adds up to one second before a warm clip.
 During warm-up only available footage can be saved.
 
+One disk buffer serves all four replay actions. The limit is 600 seconds.
+At 20 Mbps, ten minutes of video uses about 1.5 GB before audio and container
+overhead. At 100 Mbps it uses about 7.5 GB. Allow additional space for the
+finished clip and any pending saves. Increasing the duration keeps more
+one-second segments without starting another encoder.
+
 | Limit | Behavior |
 | --- | --- |
 | 8 export jobs | Count pending, active and failed jobs together |

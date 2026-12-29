@@ -22,7 +22,13 @@ export struct PresetField { label: string, options: [string], index: int }
 export struct PresetGroup { name: string, fields: [PresetField] }
 export enum AppPage { clips, sessions, games, favorites, screenshots, trash, settings }
 export enum SettingsSection { capture, presets, quality, audio, storage, alerts, shortcuts, updates, about }
-export struct Shortcuts { replay: string, session: string, bookmark: string, screenshot: string, alternate: string }
+export struct Shortcuts {
+    replay: string, replay-seconds: int,
+    alternate: string, alternate-seconds: int,
+    third: string, third-seconds: int,
+    fourth: string, fourth-seconds: int,
+    session: string, bookmark: string, screenshot: string,
+}
 export enum UpdateAction { none, download, cancel, install }
 
 export struct UpdateView {
@@ -95,8 +101,6 @@ export global Store {
     in property <[string]> budget-options: ["Unlimited", "5 GiB", "10 GiB", "25 GiB", "50 GiB", "100 GiB", "250 GiB", "500 GiB"];
     in-out property <int> budget-index;
     in-out property <int> retention-index: -1;
-    in property <[string]> alternate-options: ["15 seconds", "30 seconds", "60 seconds", "2 minutes", "3 minutes", "5 minutes"];
-    in-out property <int> alternate-index;
     in property <[string]> playing-apps: ["Choose a running app"];
     in-out property <bool> include-game-audio;
     in-out property <float> game-volume: 100;
@@ -246,8 +250,9 @@ export global Store {
     in property <[string]> fps-options: ["24 FPS", "30 FPS", "60 FPS", "120 FPS"];
     in-out property <int> size-index: 3;
     in property <[string]> size-options: ["360p", "480p", "720p", "1080p", "1440p", "2160p"];
-    in-out property <int> buffer-index: 1;
-    in property <[string]> buffer-options: ["15 seconds", "30 seconds", "60 seconds", "120 seconds", "180 seconds", "300 seconds"];
+    in property <bool> has-replay-options;
+    in-out property <int> buffer-seconds;
+    in property <int> effective-buffer;
     in property <[string]> encoder-options;
     in-out property <int> encoder-index: 0;
     in-out property <int> quality-index: 3;

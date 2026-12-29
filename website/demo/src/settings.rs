@@ -3,6 +3,10 @@ use super::*;
 fn defaults() -> Shortcuts {
     Shortcuts {
         replay: "F8".into(),
+        replay_seconds: 30,
+        alternate_seconds: 120,
+        third_seconds: 300,
+        fourth_seconds: 600,
         bookmark: "F8".into(),
         session: "Alt+F7".into(),
         screenshot: "F7".into(),
@@ -22,7 +26,25 @@ fn apply_shortcuts(ui: &Dashboard, shortcuts: Shortcuts) {
     ui.set_session_keycaps(keycaps(&shortcuts.session));
     ui.set_clip_shortcut_display(shortcuts.replay.clone());
     ui.set_session_shortcut_display(shortcuts.session.clone());
+    ui.set_replay_duration(shortcuts.replay_seconds);
     ui.set_saved_shortcuts(shortcuts);
+    update_buffer(ui);
+}
+
+fn update_buffer(ui: &Dashboard) {
+    let store = ui.global::<Store>();
+    let shortcuts = ui.get_saved_shortcuts();
+    let mut length = shortcuts.replay_seconds.max(store.get_buffer_seconds());
+    for (key, seconds) in [
+        (shortcuts.alternate, shortcuts.alternate_seconds),
+        (shortcuts.third, shortcuts.third_seconds),
+        (shortcuts.fourth, shortcuts.fourth_seconds),
+    ] {
+        if !key.is_empty() {
+            length = length.max(seconds);
+        }
+    }
+    store.set_effective_buffer(length);
 }
 
 fn select_mode(ui: &Dashboard, mode: i32) {
@@ -65,6 +87,7 @@ pub fn connect(ui: &Dashboard) {
     store.set_has_screenshot_support(true);
     store.set_has_recording_options(true);
     store.set_has_preferences(true);
+    store.set_has_replay_options(true);
     store.set_has_encoding(true);
     store.set_encoder_options(strings(&[
         "Automatic",
@@ -100,7 +123,7 @@ pub fn connect(ui: &Dashboard) {
         store.set_recording_quality(format!("{size} · {fps}").into());
         store.set_active_system_audio(option(ui.get_system_options(), ui.get_system_index()));
         store.set_active_microphone(ui.get_mic_index());
-        ui.set_replay_duration([15, 30, 60, 120, 180, 300][ui.get_buffer_index() as usize]);
+        update_buffer(&ui);
     });
     let weak = ui.as_weak();
     store.on_quick_microphone(move |index| {
