@@ -10,6 +10,13 @@ import subprocess as sp
 import tempfile
 
 
+# A short packet or a restart can cut a tone mid-cycle in a 50 ms block.
+# Keep the test tones at least 700 Hz apart, including the 400 Hz output
+# and 1200 Hz microphone, so those edges don't register as another source.
+CHAT_TONES = (1900, 2600)
+MUSIC_TONE = 3300
+
+
 @contextmanager
 def tone(sink, frequency, executable="pacat"):
     # A finite file bounds playback even if the test runner exits unexpectedly.
@@ -103,10 +110,10 @@ def check_tracks(video, off=None):
 def check_app_tracks(video, streams, mic, restart):
     names = ["Recording mix", "Game"] + (["Microphone"] if mic else []) + ["Chat", "Music"]
     assert [s["tags"]["handler_name"] for s in streams[1:]] == names, streams
-    expected = [[600, 800, 1000] + ([1200] if mic else []), []]
+    expected = [[*CHAT_TONES, MUSIC_TONE] + ([1200] if mic else []), []]
     if mic:
         expected.append([1200])
-    expected += [[600, 800], [1000]]
+    expected += [CHAT_TONES, [MUSIC_TONE]]
     for i, (stream, tones) in enumerate(zip(streams[1:], expected)):
         assert stream["codec_name"] == "aac" and stream["channels"] == 2
         assert stream["disposition"]["default"] == int(i == 0)
@@ -115,10 +122,10 @@ def check_app_tracks(video, streams, mic, restart):
                                "-map", f"0:a:{i}", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"])
         samples = memoryview(raw).cast("h")
         # 400 Hz is playing on the very same output but was never selected.
-        levels = {f: round(peak(samples, f)) for f in (400, 600, 800, 1000, 1200)}
+        levels = {f: round(peak(samples, f)) for f in (400, 1200, *CHAT_TONES, MUSIC_TONE)}
         print(video.name.split("-")[0], names[i], levels, flush=True)
         for f, level in levels.items():
             assert level > 350 if f in tones else level < 150, (names[i], levels)
         if restart and names[i] == "Music":
-            assert peak(samples[:12000], 1000) > 350 and peak(samples[-12000:], 1000) > 350
-            assert min(peak(samples[n:n+4000], 1000) for n in range(12000, len(samples)-12000, 2000)) < 100
+            assert peak(samples[:12000], MUSIC_TONE) > 350 and peak(samples[-12000:], MUSIC_TONE) > 350
+            assert min(peak(samples[n:n+4000], MUSIC_TONE) for n in range(12000, len(samples)-12000, 2000)) < 100
