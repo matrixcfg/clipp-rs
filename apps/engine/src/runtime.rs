@@ -21,7 +21,7 @@ pub(crate) enum Event {
     PendingHotkey(Box<Event>, std::sync::Arc<std::sync::OnceLock<bool>>),
     Save,
     SaveAndBookmark,
-    AlternateReplay,
+    AlternateReplay(usize),
     Toggle,
     Bookmark,
     Screenshot,
@@ -410,16 +410,13 @@ pub(crate) fn run() -> Result<()> {
                     Event::Save => engine.command(Command::Save {
                         seconds: engine.replay_length(),
                     }),
-                    Event::AlternateReplay => engine
-                        .capture
-                        .save(
-                            engine
-                                .settings
-                                .preferences
-                                .as_ref()
-                                .map_or(0, |p| p.alternate_seconds),
-                        )
-                        .map(|_| serde_json::Value::Null),
+                    Event::AlternateReplay(index) => {
+                        let (key, seconds) = engine.settings.alternate_replays()[index];
+                        if key.trim().is_empty() {
+                            continue;
+                        }
+                        engine.command(Command::Save { seconds })
+                    }
                     Event::Bookmark => engine.command(Command::Bookmark),
                     Event::Screenshot => engine.command(Command::Screenshot),
                     Event::Toggle if state.recording => engine.command(Command::StopSession),

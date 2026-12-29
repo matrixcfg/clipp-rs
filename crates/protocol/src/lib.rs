@@ -22,8 +22,8 @@ pub use pipe::{cancel_render, request, scope, serve};
 #[cfg(windows)]
 pub use pipe::{current_user_sid, verify_pipe_server};
 pub use settings::{
-    AUTO_GAME, AppTheme, ApplicationAudio, DEFAULT_SCREENSHOT_HOTKEY, Preferences,
-    RecordingOptions, Settings,
+    AUTO_GAME, AppTheme, ApplicationAudio, DEFAULT_SCREENSHOT_HOTKEY, MAX_REPLAY_SECONDS,
+    Preferences, RecordingOptions, ReplayOptions, ReplayShortcut, Settings,
 };
 
 pub const MAX_FRAME: usize = 256 * 1024;

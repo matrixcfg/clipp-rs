@@ -227,6 +227,52 @@ fn a_gap_blocks_cleanup_but_an_unfinished_tail_does_not() -> Result<()> {
 }
 
 #[test]
+fn growing_and_shrinking_live_replay_preserves_pending_saves() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut capture = recording(root.path(), 4.)?;
+    let id = capture.run.as_ref().unwrap().id.clone();
+    capture.set_replay_limit(1);
+    let run = capture.run.as_mut().unwrap();
+    run.pin_and_prune(&mut capture.jobs)?;
+    assert_eq!(run.first, 2);
+    assert!(capture.save(2).is_err());
+    capture.set_replay_limit(600);
+    capture.save(600)?;
+    assert_eq!(capture.jobs[1].intent.start, 2); // Only two seconds available.
+    let run = capture.run.as_mut().unwrap();
+    for n in 4..606 {
+        fs::write(run.dir.join(run.segments.part(n)), b"frame")?;
+    }
+    run.started = Instant::now() - Duration::from_secs(606);
+    run.encoder.progress.lock().unwrap().time = 606.;
+    run.last_frame_at = Instant::now();
+    for seconds in [30, 127, 300, 600] {
+        capture.save(seconds)?;
+        let job = capture.jobs.last().unwrap();
+        assert_eq!(job.intent.start, 606 - seconds);
+        assert_eq!(job.intent.end, Some(606.));
+        assert_eq!(job.intent.run, id);
+    }
+    capture.set_replay_limit(30);
+    let run = capture.run.as_mut().unwrap();
+    run.pin_and_prune(&mut capture.jobs)?;
+    assert_eq!(run.first, 575);
+    assert!(capture.jobs[1..].iter().all(Job::ready));
+    assert!(!run.dir.join(run.segments.part(6)).exists());
+    assert!(
+        capture
+            .jobs
+            .last()
+            .unwrap()
+            .dir
+            .join(run.segments.part(6))
+            .exists()
+    );
+    capture.finish_run()?;
+    Ok(())
+}
+
+#[test]
 fn continued_replay_respects_the_stop_and_an_export_in_progress() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut capture = recording(root.path(), 4.5)?;

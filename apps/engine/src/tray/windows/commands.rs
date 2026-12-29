@@ -314,6 +314,55 @@ mod tests {
     }
 
     #[test]
+    fn alternate_hotkeys_dispatch_and_rollback_without_desktop_input() -> Result<()> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT};
+        let commands = Commands::new();
+        let mut settings = clipp_protocol::Settings::default();
+        let mut active = Hotkeys::new(bindings(&settings)?);
+        let second = settings.preferences.get_or_insert_default();
+        second.alternate_key = "Shift+F8".into();
+        second.alternate_seconds = 120;
+        let options = settings.replay_options.get_or_insert_default();
+        options.extra[0].key = "Ctrl+F8".into();
+        options.extra[1].key = "Alt+F8".into();
+        let requested = bindings(&settings)?;
+        let old = active.keys;
+        let error = bind(&commands, &mut active, requested, |old, new| {
+            replace_with(old, new, |_| {}, |_, key| Some(key) != requested[7])
+        })
+        .unwrap_err();
+        assert!(error.contains("fourth replay"));
+        assert_eq!(active.keys, old);
+        bind(&commands, &mut active, requested, |_, _| Ok(()))
+            .unwrap()
+            .unwrap()
+            .commit();
+        for (index, modifier) in [MOD_SHIFT, MOD_CONTROL, MOD_ALT].into_iter().enumerate() {
+            let id = active.id(5 + index) as usize;
+            let chord = ((VK_F8 as isize) << 16) | modifier as isize;
+            assert!(matches!(hotkey_event(&active, None, id, chord),
+                Some(Event::AlternateReplay(slot)) if slot == index));
+        }
+        let retired = active.id(7);
+        let mut cleared = requested;
+        cleared[7] = None;
+        bind(&commands, &mut active, cleared, |_, _| Ok(()))
+            .unwrap()
+            .unwrap()
+            .commit();
+        assert!(
+            hotkey_event(
+                &active,
+                None,
+                retired as usize,
+                ((VK_F8 as isize) << 16) | MOD_ALT as isize
+            )
+            .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn queued_session_stop_survives_an_unrelated_edit_and_rollback() {
         let commands = Commands::new();
         let mut active = Hotkeys::new(Keys::default());

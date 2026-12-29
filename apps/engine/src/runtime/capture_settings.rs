@@ -34,6 +34,11 @@ mod tests {
     fn playback_shortcuts_and_notifications_leave_the_stream_alone() {
         let next = Settings {
             playback_volume: Some(50),
+            replay_seconds: 53,
+            replay_options: Some(clipp_protocol::ReplayOptions {
+                buffer_seconds: Some(600),
+                ..Default::default()
+            }),
             save_hotkey: "Ctrl+F8".into(),
             recording_options: Some(RecordingOptions {
                 recording_sounds: !RecordingOptions::default().recording_sounds,

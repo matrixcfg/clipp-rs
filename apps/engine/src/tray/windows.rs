@@ -1,4 +1,4 @@
-use super::{Chord, Keys, Trigger, bindings};
+use super::{Chord, Keys, SLOT_COUNT, Trigger, bindings};
 mod commands;
 mod menu;
 
@@ -90,7 +90,7 @@ fn native(chord: Chord) -> (u32, u32) {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Hotkeys {
     keys: Keys,
-    generations: [u16; 6],
+    generations: [u16; SLOT_COUNT],
     revision: u64,
     changes_since_drain: u16,
 }
@@ -99,7 +99,7 @@ impl Hotkeys {
     fn new(keys: Keys) -> Self {
         Self {
             keys,
-            generations: [0; 6],
+            generations: [0; SLOT_COUNT],
             revision: 0,
             changes_since_drain: 0,
         }
@@ -165,7 +165,7 @@ fn recorder_event(action: u32) -> Option<Event> {
         5 => Event::Bookmark,
         6 => Event::SaveAndBookmark,
         7 => Event::Screenshot,
-        8 => Event::AlternateReplay,
+        8..=10 => Event::AlternateReplay((action - 8) as usize),
         _ => return None,
     })
 }
@@ -183,7 +183,7 @@ fn hotkey_event(
     if id != active.id(slot) as usize || received != (key << 16) | mods {
         return None;
     }
-    let event = recorder_event([2, 3, 5, 6, 7, 8][slot])?;
+    let event = recorder_event([2, 3, 5, 6, 7, 8, 9, 10][slot])?;
     match edit {
         Some(edit) => edit.hotkey(active, slot, event),
         None => Some(event),
@@ -231,7 +231,9 @@ fn replace_with(
                 "bookmark",
                 "shared replay and bookmark",
                 "screenshot",
-                "alternate replay",
+                "second replay",
+                "third replay",
+                "fourth replay",
             ][i];
             bail!("The {action} shortcut is already in use")
         }
