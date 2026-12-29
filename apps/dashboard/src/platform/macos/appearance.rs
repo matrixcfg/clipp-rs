@@ -104,5 +104,16 @@ fn mac_audio_settings_preserve_the_selected_modifier() -> anyhow::Result<()> {
     let updated = settings::read(&ui, base.clone(), &sources, &choices);
     assert_eq!(updated.preferences, base.preferences);
     assert_eq!(updated.microphone, base.microphone);
+    sources.desktop_audio.push(device(
+        clipp_protocol::APPLICATION_AUDIO,
+        "Selected applications",
+    ));
+    base.desktop_audio = clipp_protocol::APPLICATION_AUDIO.into();
+    base.preferences.as_mut().unwrap().audio_tracks = clipp_protocol::AudioTracks::PerApplication;
+    let choices = settings::populate(&ui, &base, &mut sources);
+    assert!(store.get_supports_app_tracks());
+    assert_eq!(store.get_audio_track_mode(), 2);
+    let updated = settings::read(&ui, base.clone(), &sources, &choices);
+    assert_eq!(updated.preferences, base.preferences);
     Ok(())
 }

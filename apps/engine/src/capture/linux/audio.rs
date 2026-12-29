@@ -43,12 +43,11 @@ pub(super) fn configure(
         settings,
         devices.output.as_ref(),
         devices.microphone.as_ref(),
-        |cmd, name, source| {
+        |cmd, name, source, _| {
             let source = source.clone();
             cmd.args(["-thread_queue_size", "64"]);
-            Track::attach(cmd, name, "s16le", move |pipe, stop| {
-                stream::record(name, &source, pipe, stop)
-            })
+            let pipe = Track::pipe(cmd, "s16le")?;
+            Track::spawn(name, move |stop| stream::record(name, &source, pipe, stop))
         },
     )
 }
