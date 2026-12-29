@@ -150,7 +150,7 @@ pub(crate) fn populate(ui: &Dashboard, settings: &Settings, sources: &mut Source
         store.set_audio_track_mode(match p.audio_tracks {
             AudioTracks::Mixed => 0,
             AudioTracks::Separate => 1,
-            AudioTracks::PerApplication if cfg!(target_os = "macos") => 2,
+            AudioTracks::PerApplication if store.get_supports_app_tracks() => 2,
             AudioTracks::PerApplication => 1,
         });
         store.set_audio_apps(ModelRc::new(VecModel::from(
@@ -335,7 +335,7 @@ pub(crate) fn read(
         );
         p.talk_key = choice(&TALK, store.get_talk_index(), p.talk_key);
         p.audio_tracks = match store.get_audio_track_mode() {
-            2 if cfg!(target_os = "macos")
+            2 if store.get_supports_app_tracks()
                 && store.get_app_audio_index() >= 0
                 && ui.get_system_index() == store.get_app_audio_index() =>
             {

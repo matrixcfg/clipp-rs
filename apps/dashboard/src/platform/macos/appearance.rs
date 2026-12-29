@@ -100,7 +100,6 @@ fn mac_audio_settings_preserve_the_selected_modifier() -> anyhow::Result<()> {
     assert_eq!(store.get_talk_index(), 2);
     snapshot("capture-macos")?;
     store.set_settings_section(SettingsSection::Audio);
-    snapshot("audio-macos")?;
     let updated = settings::read(&ui, base.clone(), &sources, &choices);
     assert_eq!(updated.preferences, base.preferences);
     assert_eq!(updated.microphone, base.microphone);
@@ -113,6 +112,7 @@ fn mac_audio_settings_preserve_the_selected_modifier() -> anyhow::Result<()> {
     let choices = settings::populate(&ui, &base, &mut sources);
     assert!(store.get_supports_app_tracks());
     assert_eq!(store.get_audio_track_mode(), 2);
+    snapshot("audio-macos")?;
     let updated = settings::read(&ui, base.clone(), &sources, &choices);
     assert_eq!(updated.preferences, base.preferences);
     Ok(())
