@@ -11,7 +11,7 @@ use std::{
     io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub(super) fn id() -> String {
@@ -42,23 +42,39 @@ pub(super) fn writer_lease(run: &Path) -> Result<fs::File> {
 }
 
 #[cfg(target_os = "linux")]
-fn wait_for_writer(run: &Path) -> Result<()> {
+pub(super) fn wait_for_writer(run: &Path, deadline: Instant) -> Result<()> {
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
     let path = run.join("writer.lock");
     let Some(meta) = optional_metadata(&path)? else {
         return Ok(()); // Runs from older recorders have no lease.
     };
-    ensure!(meta.is_file(), "Invalid recording writer lease");
-    let file = fs::File::options().read(true).write(true).open(path)?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(4);
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => return Err(e).context("Waiting for the previous recording to finish"),
+    ensure!(
+        meta.is_file() && meta.len() == 0,
+        "Invalid recording writer lease"
+    );
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(&path)?;
+    while let Err(e) = file.try_lock() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !matches!(e, fs::TryLockError::WouldBlock) || remaining.is_zero() {
+            return Err(e).context("Waiting for the previous recording to finish");
         }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
     }
+    let locked = file.metadata()?;
+    let current = fs::symlink_metadata(path)?;
+    ensure!(
+        (meta.dev(), meta.ino()) == (locked.dev(), locked.ino())
+            && (locked.dev(), locked.ino()) == (current.dev(), current.ino())
+            && current.len() == 0,
+        "Recording writer lease changed"
+    );
+    Ok(())
 }
 
 // Only absence permits recovery to proceed without a run, decoder
@@ -429,7 +445,7 @@ impl Job {
             failed: false,
         })
     }
-    pub fn recover(&mut self, run: &Path) -> Result<()> {
+    pub fn recover(&mut self, run: &Path, _writer_deadline: Instant) -> Result<()> {
         // Resolve both locations before persisting a possibly shorter end.
         // Either copy of init.mp4 identifies fragments in both directories.
         let mut segments = Segments::on_disk(&self.dir)?;
@@ -437,7 +453,7 @@ impl Job {
         if let Some(meta) = &run_meta {
             ensure!(meta.is_dir(), "Invalid recording run directory");
             #[cfg(target_os = "linux")]
-            wait_for_writer(run)?;
+            wait_for_writer(run, _writer_deadline)?;
             if Segments::on_disk(run)? == Segments::Fragmented {
                 segments = Segments::Fragmented;
             }
@@ -1526,7 +1542,7 @@ mod tests {
             }
             fs::remove_file(job.dir.join(segments.part(0)))?;
             let mut retry = Job::load(job.dir)?;
-            retry.recover(&run)?;
+            retry.recover(&run, Instant::now())?;
             assert!(retry.ready());
             assert!(retry.dir.join(&last).is_file());
             assert_eq!(
@@ -1799,7 +1815,7 @@ mod tests {
         fs::remove_dir_all(&run)?;
 
         let mut saved = Job::load(job.dir)?;
-        saved.recover(&run)?;
+        saved.recover(&run, Instant::now())?;
         assert!(saved.ready());
         assert_eq!(fs::read(saved.dir.join(INIT))?, b"decoder configuration");
         let _ = export_with_capacity(&saved.dir, parent.path(), parent.path(), 0).unwrap_err();
@@ -1838,7 +1854,7 @@ mod tests {
             Err(fs::TryLockError::WouldBlock)
         ));
         child.stdin.take().unwrap().write_all(&[0; 4])?;
-        wait_for_writer(run)?;
+        wait_for_writer(run, Instant::now() + Duration::from_secs(4))?;
         assert!(child.wait()?.success());
         Ok(())
     }
@@ -1899,7 +1915,7 @@ mod tests {
         fs::write(job.dir.join("p000000008.ts"), b"wrong format")?;
         fs::write(run.join(INIT), b"decoder configuration")?;
         fs::write(run.join("p000000008.m4s"), b"fragment")?;
-        job.recover(&run)?;
+        job.recover(&run, Instant::now())?;
         assert!(job.ready());
         assert_eq!(fs::read(job.dir.join(INIT))?, b"decoder configuration");
         assert_eq!(fs::read(job.dir.join("p000000008.m4s"))?, b"fragment");
@@ -1914,7 +1930,7 @@ mod tests {
         fs::write(job.dir.join("p999999999.ts"), b"far away")?;
         fs::create_dir(job.dir.join("p000000001.ts"))?;
         fs::write(job.dir.join("p000000000.ts"), b"first")?;
-        assert!(job.recover(&run).is_err());
+        assert!(job.recover(&run, Instant::now()).is_err());
         assert_eq!(job.next, 1);
         assert_eq!(job.intent.end, Some(1_000_000_000.0));
         assert!(!job.ready());
@@ -1928,7 +1944,7 @@ mod tests {
         let run = parent.path().join("missing");
         let mut job = Job::create(parent.path(), "Session", id(), 0, None, None)?;
         std::os::unix::fs::symlink("missing", job.dir.join("p000000000.ts"))?;
-        assert!(job.recover(&run).is_err());
+        assert!(job.recover(&run, Instant::now()).is_err());
         assert_eq!(job.next, 0);
         assert!(!job.ready());
         Ok(())
