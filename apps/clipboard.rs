@@ -14,11 +14,11 @@ pub fn sequence() -> Option<u32> {
     None
 }
 
-pub(super) fn write(operation: impl FnOnce(&mut Clipboard) -> Result<(), arboard::Error>) -> bool {
+pub(super) fn write(operation: impl FnOnce(&mut Clipboard) -> bool) -> bool {
     let Ok(mut clipboard) = Clipboard::new() else {
         return false;
     };
-    if operation(&mut clipboard).is_err() {
+    if !operation(&mut clipboard) {
         return false;
     }
     #[cfg(target_os = "linux")]
@@ -32,14 +32,14 @@ pub(super) fn write(operation: impl FnOnce(&mut Clipboard) -> Result<(), arboard
     true
 }
 
-pub fn file(path: &Path) -> bool {
+pub fn file(path: &Path, current: impl Fn() -> bool) -> bool {
     if !path.is_file() {
         return false;
     }
     #[cfg(target_os = "linux")]
     if wayland()
         && let Ok(uri) = gst::glib::filename_to_uri(path, None)
-        && send("text/uri-list", &format!("{uri}\r\n"))
+        && send("text/uri-list", &format!("{uri}\r\n"), &current)
     {
         return true;
     }
@@ -47,7 +47,9 @@ pub fn file(path: &Path) -> bool {
         let data = clipboard.set().exclude_from_history();
         #[cfg(windows)]
         let data = data.exclude_from_cloud();
-        data.file_list(&[path])
+        // On Windows set() retries OpenClipboard and holds it through file_list.
+        // Check for a newer clipboard owner only after those retries.
+        current() && data.file_list(&[path]).is_ok()
     })
 }
 
@@ -57,21 +59,43 @@ pub(super) fn wayland() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn send(mime: &str, data: &str) -> bool {
+pub(super) fn send(mime: &str, data: &str, current: impl Fn() -> bool) -> bool {
+    let mut command = std::process::Command::new("wl-copy");
+    command.args(["--type", mime]);
+    send_with(&mut command, data, current).unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn send_with(
+    command: &mut std::process::Command,
+    data: &str,
+    current: impl Fn() -> bool,
+) -> std::io::Result<bool> {
     use std::{
         io::Write,
-        process::{Command, Stdio},
+        os::{fd::OwnedFd, unix::net::UnixStream},
+        time::{Duration, Instant},
     };
-    let Ok(mut child) = Command::new("wl-copy")
-        .args(["--type", mime])
-        .stdin(Stdio::piped())
-        .spawn()
-    else {
-        return false;
-    };
-    let sent = child
-        .stdin
-        .take()
-        .is_some_and(|mut pipe| pipe.write_all(data.as_bytes()).is_ok());
-    child.wait().is_ok_and(|s| s.success()) && sent
+
+    // Queue the small URI or diagnostic text privately before spawning. Even a
+    // helper that never reads stdin must not block the library worker.
+    let (input, mut output) = UnixStream::pair()?;
+    output.set_nonblocking(true)?;
+    output.write_all(data.as_bytes())?;
+    drop(output);
+    if !current() {
+        return Ok(false);
+    }
+    let mut child = command.stdin(OwnedFd::from(input)).spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while current() && Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.success()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    child.wait()?;
+    Ok(false)
 }

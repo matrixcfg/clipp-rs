@@ -12,7 +12,7 @@ use std::{
     hash::{BuildHasher, RandomState},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -26,17 +26,25 @@ pub(crate) struct CopyRequest {
 }
 
 impl CopyRequest {
-    pub fn new() -> Self {
-        Self {
+    pub fn new(sequence: Option<u32>) -> Arc<Self> {
+        Arc::new(Self {
             requested: Instant::now(),
-            sequence: crate::clipboard::sequence(),
-        }
+            sequence,
+        })
     }
 
-    fn copy(&self, path: &Path) -> bool {
-        self.requested.elapsed() < Duration::from_secs(10)
-            && self.sequence == crate::clipboard::sequence()
-            && crate::clipboard::file(path)
+    pub fn current(request: &Weak<Self>, sequence: Option<u32>) -> bool {
+        request.upgrade().is_some_and(|request| {
+            request.requested.elapsed() < Duration::from_secs(10)
+                && request.sequence == sequence
+                && sequence != Some(0)
+        })
+    }
+
+    fn copy(request: &Weak<Self>, path: &Path) -> bool {
+        crate::clipboard::file(path, || {
+            Self::current(request, crate::clipboard::sequence())
+        })
     }
 }
 
@@ -48,7 +56,7 @@ pub(crate) enum MediaJob {
     Purge(String),
     Restore(String),
     Render(Box<ClipEdit>, Arc<Render>),
-    Recording(PathBuf, String, Option<CopyRequest>),
+    Recording(PathBuf, String, Option<Weak<CopyRequest>>),
     Screenshot { path: PathBuf, game: Option<String> },
     Scan,
     Flush(mpsc::Sender<()>),
@@ -156,7 +164,7 @@ impl Media {
                                 let name = p.file_name().unwrap_or_default().to_string_lossy();
                                 match copy {
                                     None => format!("Saved {name}"),
-                                    Some(request) if request.copy(&p) => {
+                                    Some(request) if CopyRequest::copy(&request, &p) => {
                                         format!("Saved and copied {name}")
                                     }
                                     Some(_) => format!("Saved but couldn't copy {name}"),

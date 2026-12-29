@@ -42,8 +42,9 @@ with bookmarks. All shortcuts work with the dashboard closed.
 Assign a spare shortcut such as Ctrl+F8. Wait for **Saved and copied**, then
 paste into an app that accepts files. This shares the original MP4 with all
 its audio tracks. The replay stays in your library even if copying fails.
-Copying expires after 10 seconds. On Windows, copying something else while
-the clip saves also cancels the copy.
+Only the latest **Clip and copy** request can copy, and it expires after
+10 seconds. On Windows, copying something else while the clip saves also
+cancels the copy.
 
 | Replay | Default key | Suggested length |
 | --- | --- | --- |

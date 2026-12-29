@@ -19,6 +19,7 @@ pub use windows::worker;
 
 pub(crate) const FREE_SPACE_RESERVE: u64 = 256 << 20;
 
+use crate::work::CopyRequest;
 use anyhow::{Context, Result, bail, ensure};
 use clipp_protocol::{Settings, Sources};
 use games::tracking::{Detector, Timeline};
@@ -28,6 +29,7 @@ use spool::{Job, Segments};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -36,7 +38,7 @@ pub enum CaptureEvent {
     Completed {
         path: PathBuf,
         kind: String,
-        copy: Option<crate::work::CopyRequest>,
+        copy: Option<Weak<CopyRequest>>,
     },
     Error(String),
 }
@@ -137,8 +139,8 @@ pub struct Capture {
     tools: PathBuf,
     run: Option<Run>,
     jobs: Vec<Job>,
-    // Only the latest explicit request may copy. Never persist it for recovery.
-    pending_copy: Option<(PathBuf, crate::work::CopyRequest)>,
+    // Keep ownership through indexing. Replacing this invalidates even a queued copy.
+    latest_copy: Option<(PathBuf, Arc<CopyRequest>)>,
     exporter: Option<(PathBuf, Export)>,
     events: Vec<CaptureEvent>,
 }
@@ -192,7 +194,7 @@ impl Capture {
             tools,
             run: None,
             jobs: vec![],
-            pending_copy: None,
+            latest_copy: None,
             exporter: None,
             events: vec![],
         };
@@ -302,6 +304,10 @@ impl Capture {
     }
 
     pub fn save(&mut self, seconds: u32, copy: bool) -> Result<()> {
+        let request = copy.then(|| {
+            self.latest_copy = None;
+            CopyRequest::new(crate::clipboard::sequence())
+        });
         let run = self.run.as_mut().context("Start replay capture first")?;
         ensure!(
             seconds > 0 && seconds <= run.retain,
@@ -326,8 +332,8 @@ impl Capture {
             Some(end),
             run.games.game_between(start as f64, end),
         )?;
-        if copy {
-            self.pending_copy = Some((job.dir.clone(), crate::work::CopyRequest::new()));
+        if let Some(request) = request {
+            self.latest_copy = Some((job.dir.clone(), request));
         }
         self.jobs.push(job);
         Ok(())
@@ -521,9 +527,10 @@ impl Capture {
             {
                 Ok((path, kind, cleanup)) => {
                     let copy = self
-                        .pending_copy
-                        .take_if(|(job, _)| *job == dir)
-                        .map(|(_, request)| request);
+                        .latest_copy
+                        .as_ref()
+                        .filter(|(job, _)| *job == dir)
+                        .map(|(_, request)| Arc::downgrade(request));
                     self.events
                         .push(CaptureEvent::Completed { path, kind, copy });
                     self.jobs.retain(|j| j.dir != dir);
@@ -713,7 +720,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut capture = Capture::new(root.path().into(), root.path().into())?;
         let dir = queue_export(&mut capture)?;
-        capture.pending_copy = Some((dir.clone(), crate::work::CopyRequest::new()));
+        capture.latest_copy = Some((dir.clone(), CopyRequest::new(Some(7))));
         let published = capture
             .media
             .join(dir.file_name().unwrap())
@@ -738,9 +745,24 @@ mod tests {
         assert!(capture.check_update_exports(true).is_err());
         capture.stop()?;
         capture.check_update_exports(true)?;
-        assert!(matches!(capture.poll().as_slice(),
-            [CaptureEvent::Completed { path, kind, copy: Some(_) }] if path == &published && kind == "clip"
-        ));
+        let events = capture.poll();
+        let [
+            CaptureEvent::Completed {
+                path,
+                kind,
+                copy: Some(copy),
+            },
+        ] = events.as_slice()
+        else {
+            panic!("missing completed copy request");
+        };
+        assert_eq!(path, &published);
+        assert_eq!(kind, "clip");
+        // Simulate the library worker waiting to index the first replay.
+        assert!(CopyRequest::current(copy, Some(7)));
+        assert!(!CopyRequest::current(copy, Some(8)));
+        capture.latest_copy = Some((queue_export(&mut capture)?, CopyRequest::new(Some(7))));
+        assert!(!CopyRequest::current(copy, Some(7)));
         assert_eq!(fs::read(published)?, b"published");
         Ok(())
     }
@@ -750,7 +772,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut capture = Capture::new(root.path().into(), root.path().into())?;
         let dir = queue_export(&mut capture)?;
-        capture.pending_copy = Some((dir.clone(), crate::work::CopyRequest::new()));
+        capture.latest_copy = Some((dir.clone(), CopyRequest::new(None)));
         let published = capture
             .media
             .join(dir.file_name().unwrap())
@@ -760,7 +782,7 @@ mod tests {
 
         let mut capture = Capture::new(root.path().into(), root.path().into())?;
         assert!(capture.jobs[0].ready());
-        assert!(capture.pending_copy.is_none());
+        assert!(capture.latest_copy.is_none());
         capture.stop()?;
         assert!(matches!(
             capture.poll().as_slice(),

@@ -238,6 +238,7 @@ fn growing_and_shrinking_live_replay_preserves_pending_saves() -> Result<()> {
     assert!(capture.save(2, false).is_err());
     capture.set_replay_limit(600);
     capture.save(600, true)?;
+    let first_copy = Arc::downgrade(&capture.latest_copy.as_ref().unwrap().1);
     assert_eq!(capture.jobs[1].intent.start, 2); // Only two seconds available.
     let run = capture.run.as_mut().unwrap();
     for n in 4..606 {
@@ -247,15 +248,16 @@ fn growing_and_shrinking_live_replay_preserves_pending_saves() -> Result<()> {
     run.encoder.progress.lock().unwrap().time = 606.;
     run.last_frame_at = Instant::now();
     for seconds in [30, 127, 300, 600] {
-        capture.save(seconds, false)?;
+        capture.save(seconds, seconds == 600)?;
         let job = capture.jobs.last().unwrap();
+        assert_eq!(first_copy.upgrade().is_some(), seconds != 600);
         assert_eq!(job.intent.start, 606 - seconds);
         assert_eq!(job.intent.end, Some(606.));
         assert_eq!(job.intent.run, id);
     }
     assert_eq!(
-        capture.pending_copy.as_ref().unwrap().0,
-        capture.jobs[1].dir
+        capture.latest_copy.as_ref().unwrap().0,
+        capture.jobs.last().unwrap().dir
     );
     capture.set_replay_limit(30);
     let run = capture.run.as_mut().unwrap();
