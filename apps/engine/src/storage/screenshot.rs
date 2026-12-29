@@ -713,6 +713,27 @@ mod tests {
         ids
     }
 
+    fn after_delete(lib: &Library, action: impl Fn(&Path, &str) + Send + 'static) {
+        let media = lib.root.join("media");
+        lib.db
+            .create_scalar_function(
+                "after_delete",
+                1,
+                rusqlite::functions::FunctionFlags::default(),
+                move |ctx| {
+                    action(&media, &ctx.get::<String>(0)?);
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        lib.db
+            .execute_batch(
+                "CREATE TEMP TRIGGER late AFTER DELETE ON clips
+                 BEGIN SELECT after_delete(OLD.id); END;",
+            )
+            .unwrap();
+    }
+
     #[test]
     fn batch_purge_rechecks_links_created_after_the_first_deletion() {
         let dir = tempfile::tempdir().unwrap();
@@ -720,31 +741,18 @@ mod tests {
         let lib = open();
         let media = dir.path().join("media");
         let ids = screenshot_batch(&lib, 3);
-        let late = media.clone();
-        lib.db
-            .create_scalar_function(
-                "late_links",
-                0,
-                rusqlite::functions::FunctionFlags::default(),
-                move |_| {
-                    assert!(!late.join("Screenshot-a.png").exists());
-                    for (token, alias) in [("b", "b"), ("c", "C")] {
-                        fs::hard_link(
-                            late.join(format!("Screenshot-{token}.png")),
-                            late.join(format!("Screenshot-{alias}.part2")),
-                        )
-                        .unwrap();
-                    }
-                    Ok(true)
-                },
-            )
-            .unwrap();
-        lib.db
-            .execute_batch(
-                "CREATE TEMP TRIGGER late AFTER DELETE ON clips WHEN OLD.id='Screenshot-a'
-             BEGIN SELECT late_links(); END;",
-            )
-            .unwrap();
+        after_delete(&lib, |media, id| {
+            if id == "Screenshot-a" {
+                assert!(!media.join("Screenshot-a.png").exists());
+                for (token, alias) in [("b", "b"), ("c", "C")] {
+                    fs::hard_link(
+                        media.join(format!("Screenshot-{token}.png")),
+                        media.join(format!("Screenshot-{alias}.part2")),
+                    )
+                    .unwrap();
+                }
+            }
+        });
         lib.trash_batch(clipp_protocol::TrashAction::Delete(ids))
             .unwrap();
         drop(lib);
@@ -765,35 +773,22 @@ mod tests {
             let ids = screenshot_batch(&lib, 3);
             let media = dir.path().join("media");
             let alias = media.join("Screenshot-C.part2");
-            let late = media.clone();
-            lib.db
-                .create_scalar_function(
-                    "rename_final",
-                    1,
-                    rusqlite::functions::FunctionFlags::default(),
-                    move |ctx| {
-                        let id = ctx.get::<String>(0)?;
-                        if id == rename_after {
-                            fs::rename(
-                                late.join("Screenshot-c.png"),
-                                late.join("Screenshot-C.part2"),
-                            )
-                            .unwrap();
-                        } else if id == "Screenshot-a" {
-                            // Force the shared refresh before the later rename.
-                            fs::hard_link(
-                                late.join("Screenshot-b.png"),
-                                late.join("Screenshot-b.part2"),
-                            )
-                            .unwrap();
-                        }
-                        Ok(true)
-                    },
-                )
-                .unwrap();
-            lib.db.execute_batch(
-                "CREATE TEMP TRIGGER late AFTER DELETE ON clips BEGIN SELECT rename_final(OLD.id); END;"
-            ).unwrap();
+            after_delete(&lib, move |media, id| {
+                if id == rename_after {
+                    fs::rename(
+                        media.join("Screenshot-c.png"),
+                        media.join("Screenshot-C.part2"),
+                    )
+                    .unwrap();
+                } else if id == "Screenshot-a" {
+                    // Force the shared refresh before the later rename.
+                    fs::hard_link(
+                        media.join("Screenshot-b.png"),
+                        media.join("Screenshot-b.part2"),
+                    )
+                    .unwrap();
+                }
+            });
             let result = lib.trash_batch(clipp_protocol::TrashAction::Delete(ids));
             drop(lib);
             for _ in 0..2 {
@@ -829,32 +824,23 @@ mod tests {
             let other = media.join("Clip-d.mp4");
             fs::write(&other, b"saved").unwrap();
             let alias = media.join("Screenshot-C.part2");
-            let late = media.clone();
-            lib.db
-                .create_scalar_function(
-                    "late_alias",
-                    0,
-                    rusqlite::functions::FunctionFlags::default(),
-                    move |_| {
-                        fs::hard_link(
-                            late.join("Screenshot-c.png"),
-                            late.join("Screenshot-C.part2"),
-                        )
-                        .unwrap();
-                        Ok(true)
-                    },
-                )
-                .unwrap();
             lib.db
                 .execute_batch(
                     "UPDATE clips SET created_ms=0;
                  INSERT INTO clips(id,title,filename,kind,duration_ms,created_ms,bytes,ready)
                  VALUES('Clip-d','Other','Clip-d.mp4','clip',1,1,5,1),
-                       ('Clip-e','Latest','Clip-e.mp4','clip',1,2,(1<<30)-5,1);
-                 CREATE TEMP TRIGGER late AFTER DELETE ON clips WHEN OLD.id='Screenshot-b'
-                 BEGIN SELECT late_alias(); END;",
+                       ('Clip-e','Latest','Clip-e.mp4','clip',1,2,(1<<30)-5,1);",
                 )
                 .unwrap();
+            after_delete(&lib, |media, id| {
+                if id == "Screenshot-b" {
+                    fs::hard_link(
+                        media.join("Screenshot-c.png"),
+                        media.join("Screenshot-C.part2"),
+                    )
+                    .unwrap();
+                }
+            });
             if interrupt {
                 // There is still pressure to evict the unrelated recording.
                 lib.db
@@ -898,28 +884,15 @@ mod tests {
         for id in &ids[1..3] {
             fs::hard_link(media.join(format!("{id}.png")), dir.path().join(id)).unwrap();
         }
-        let late = media.clone();
-        lib.db
-            .create_scalar_function(
-                "late_alias",
-                0,
-                rusqlite::functions::FunctionFlags::default(),
-                move |_| {
-                    fs::hard_link(
-                        late.join("Screenshot-d.png"),
-                        late.join("Screenshot-D.part2"),
-                    )
-                    .unwrap();
-                    Ok(true)
-                },
-            )
-            .unwrap();
-        lib.db
-            .execute_batch(
-                "CREATE TEMP TRIGGER late AFTER DELETE ON clips WHEN OLD.id='Screenshot-c'
-             BEGIN SELECT late_alias(); END;",
-            )
-            .unwrap();
+        after_delete(&lib, |media, id| {
+            if id == "Screenshot-c" {
+                fs::hard_link(
+                    media.join("Screenshot-d.png"),
+                    media.join("Screenshot-D.part2"),
+                )
+                .unwrap();
+            }
+        });
         assert!(
             lib.trash_batch(clipp_protocol::TrashAction::Delete(ids))
                 .is_err()
