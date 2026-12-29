@@ -27,7 +27,7 @@ impl WorkerConfig {
         } else if settings
             .preferences
             .as_ref()
-            .is_some_and(|p| p.separate_tracks)
+            .is_some_and(|p| p.audio_tracks != clipp_protocol::AudioTracks::Mixed)
         {
             3
         } else {

@@ -105,10 +105,15 @@ Test the mic for five seconds. Turn both sources off for silent video.
   both channels. **Push to talk** records the mic only while you hold its key.
 - **Microphone noise suppression** reduces steady noise locally. It can soften
   speech, so try turning it off for music. Game audio stays unchanged.
-- **Separate system and microphone tracks** adds isolated tracks alongside
-  the full stereo mix. Choose this before recording if you want to remove
-  your mic later. Each AAC track uses 48 kHz and 256 kbps by default, with
-  160 and 320 kbps options.
+- **Audio tracks** defaults to **Mixed**. **Separate** adds system and microphone
+  tracks alongside the mix. On macOS, **Selected applications** with
+  **Per application** adds the game and microphone when enabled, then
+  up to eight apps in selection order. The game takes priority if you also
+  selected its executable. Each app is captured once.
+- Choose the layout before recording. Missing apps stay silent and return to
+  the same track when they restart. The recording mix plays by default. Each
+  additional stereo AAC track uses more CPU and storage. The default is
+  48 kHz at 256 kbps per track, with 160 and 320 kbps options.
 
 ## Recording settings
 
@@ -194,8 +199,9 @@ also applies to fullscreen. Restore missing files and choose **Retry playback**.
 1. Open a [video](images/playback.png) and choose **Edit clip**.
 2. Drag the [selection handles](images/clip-editor.png) or move the playhead
    and press **I** for start and **O** for end. The end frame is excluded.
-3. Choose **Preview selection**. Space pauses or resumes. Select an audio track
-   or **No audio**. Choose **System and applications** to omit a separately recorded mic.
+3. Choose **Preview selection**. Space pauses or resumes. Select one audio track,
+   **No audio** or **Keep all tracks**. Keeping all previews the first track
+   and includes every track in the new file, even silent or muted ones.
 4. Choose **High** for original resolution, **Balanced** for up to 1080p or
    **Compact** for up to 720p. **Custom** limits size to 1–4096 MB.
    If the clip won't fit, shorten it or raise the limit.

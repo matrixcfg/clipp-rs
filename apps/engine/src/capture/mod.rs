@@ -8,6 +8,7 @@ mod macos;
 mod progress;
 mod recovery;
 mod spool;
+mod tracks;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -51,6 +52,7 @@ pub enum CaptureEvent {
 
 struct Run {
     selector: Selector,
+    audio_tracks: Vec<String>,
     games: Timeline,
     id: String,
     dir: PathBuf,
@@ -244,6 +246,7 @@ impl Capture {
                     games.observe(0., initial_exe, 0., &self.detector);
                     self.run = Some(Run {
                         selector,
+                        audio_tracks: tracks::names(settings),
                         games,
                         id,
                         dir,
@@ -295,13 +298,14 @@ impl Capture {
         );
         ensure!(end > 0.0, "Waiting for the first video frame");
         let start = ((end - seconds as f64).floor().max(0.) as u32).max(run.first);
-        let job = Job::create(
+        let job = Job::with_audio(
             &self.spool.join("jobs"),
             "Clip",
             run.id.clone(),
             start,
             Some(end),
             run.games.game_between(start as f64, end),
+            run.audio_tracks.clone(),
         )?;
         self.jobs.push(job);
         Ok(())
@@ -331,13 +335,14 @@ impl Capture {
         let start = (run.position().floor() as u32).max(run.first);
         run.selector.check()?;
         let exe = self.detector.sample(run.selector);
-        self.jobs.push(Job::create(
+        self.jobs.push(Job::with_audio(
             &self.spool.join("jobs"),
             "Session",
             run.id.clone(),
             start,
             None,
             self.detector.game(exe.as_deref()).map(|g| g.name.clone()),
+            run.audio_tracks.clone(),
         )?);
         Ok(())
     }

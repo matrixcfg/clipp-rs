@@ -30,7 +30,7 @@ impl Library {
     pub(super) fn probe(&self, path: &Path) -> Result<VideoInfo, String> {
         let mut command = media_command(&self.ffprobe);
         command.args(["-v", "error", "-show_entries",
-            "format=format_name,duration:format_tags=clipp_game:stream=codec_type,codec_name,pix_fmt,duration:stream_disposition=attached_pic",
+            "format=format_name,duration:format_tags=clipp_game:stream=codec_type,codec_name,pix_fmt,duration,channels:stream_disposition=attached_pic,default:stream_tags=handler_name",
             "-of", "json"]);
         let output = invoke(
             file_input(&mut command, path, INPUT_FORMATS),
@@ -73,7 +73,12 @@ impl Library {
                 .streams
                 .iter()
                 .filter(|s| s.codec_type == "audio")
-                .count(),
+                .map(|s| AudioInfo {
+                    stereo: s.channels == Some(2),
+                    default: s.disposition.as_ref().is_some_and(|d| d.default != 0),
+                    name: s.tags.handler_name.clone().unwrap_or_default(),
+                })
+                .collect(),
             aac: probed
                 .streams
                 .iter()
@@ -209,11 +214,26 @@ struct Stream {
     duration: Option<String>,
     pix_fmt: Option<String>,
     disposition: Option<Disposition>,
+    channels: Option<u32>,
+    #[serde(default)]
+    tags: StreamTags,
+}
+
+#[derive(Default, Deserialize)]
+struct StreamTags {
+    handler_name: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Disposition {
     attached_pic: u8,
+    default: u8,
+}
+
+pub(super) struct AudioInfo {
+    pub stereo: bool,
+    pub default: bool,
+    pub name: String,
 }
 
 pub(super) struct VideoInfo {
@@ -222,7 +242,7 @@ pub(super) struct VideoInfo {
     pub(super) mov: bool,
     pub(super) h264: bool,
     pub(super) aac: bool,
-    pub(super) audio_tracks: usize,
+    pub(super) audio_tracks: Vec<AudioInfo>,
 }
 
 fn seconds(value: &str) -> Option<f64> {

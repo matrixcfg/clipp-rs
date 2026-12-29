@@ -9,6 +9,7 @@ pub(crate) fn configure(ui: &Dashboard) {
     store.set_has_quit_action(true);
     store.set_has_push_to_talk(true);
     store.set_right_alt_name("right Option".into());
+    store.set_supports_app_tracks(true);
     store.set_audio_apps_label("Running apps".into());
     store.set_capture_access_help(
         "To list windows, select Refresh sources. If macOS asks, allow Screen & System Audio Recording.".into(),
@@ -46,7 +47,7 @@ fn mac_audio_settings_preserve_the_selected_modifier() -> anyhow::Result<()> {
         session_hotkey: "Alt+F7".into(),
         preferences: Some(Preferences {
             talk_key: 0xa5,
-            separate_tracks: true,
+            audio_tracks: clipp_protocol::AudioTracks::Separate,
             alternate_seconds: 30,
             ..Default::default()
         }),

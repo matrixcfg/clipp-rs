@@ -5,7 +5,7 @@ use crate::{
     platform::{client::Job, dialogs},
 };
 use clipp_protocol::{ClipEdit, Command, EditOutput, Quality, RenderState, RenderStatus};
-use slint::{ComponentHandle, Model};
+use slint::ComponentHandle;
 use std::{cell::RefCell, ffi::OsStr, path::PathBuf};
 
 #[derive(Default)]
@@ -74,7 +74,7 @@ impl App {
             Ok(limit) => limit,
             Err(e) => return feedback(ui, e, true),
         };
-        let audio = editor.get_track().max(0) as usize;
+        let count = edit.info.as_ref().map_or(0, |info| info.audio.len());
         let copy = matches!(output, EditOutput::Clipboard);
         let request = ClipEdit {
             id: clip.id.clone(),
@@ -82,7 +82,7 @@ impl App {
             limit_mb,
             start_us: edit.range.start,
             end_us: edit.range.end,
-            audio: (audio + 1 < editor.get_tracks().row_count()).then_some(audio as u8),
+            audio: super::audio_selection(editor.get_track(), count),
             quality: match editor.get_quality() {
                 0 => Quality::High,
                 2 => Quality::Compact,

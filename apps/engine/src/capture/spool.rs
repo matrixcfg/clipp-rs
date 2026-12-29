@@ -111,6 +111,8 @@ pub(super) fn segment_end(dir: &Path, segments: Segments) -> Result<u32> {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Intent {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    audio_tracks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game: Option<String>,
     pub run: String,
@@ -150,6 +152,11 @@ fn read_intent(dir: &Path) -> Result<Intent> {
     intent.game = intent.game.filter(|name| super::games::valid_name(name));
     ensure!(
         valid_id(&intent.run)
+            && intent.audio_tracks.len() <= clipp_protocol::MAX_AUDIO_TRACKS
+            && intent
+                .audio_tracks
+                .iter()
+                .all(|name| super::tracks::valid_name(name))
             && intent.timestamps_ms.len() <= 4096
             && intent
                 .end
@@ -191,6 +198,7 @@ fn pin_file(run: &Path, job: &Path, name: &str) -> Result<()> {
 }
 
 impl Job {
+    #[cfg(test)]
     pub fn create(
         base: &Path,
         kind: &str,
@@ -199,9 +207,22 @@ impl Job {
         end: Option<f64>,
         game: Option<String>,
     ) -> Result<Self> {
+        Self::with_audio(base, kind, run, start, end, game, vec![])
+    }
+
+    pub fn with_audio(
+        base: &Path,
+        kind: &str,
+        run: String,
+        start: u32,
+        end: Option<f64>,
+        game: Option<String>,
+        audio_tracks: Vec<String>,
+    ) -> Result<Self> {
         let dir = base.join(format!("{kind}-{}", id()));
         fs::create_dir(&dir)?;
         let intent = Intent {
+            audio_tracks,
             game,
             run,
             start,
@@ -398,14 +419,17 @@ fn export_with_capacity(
     if !fragmented {
         remux.args(["-bsf:a", "aac_adtstoasc"]);
     }
-    remux.args([
-        "-metadata:s:a:0",
-        "handler_name=Recording mix",
-        "-metadata:s:a:1",
-        "handler_name=System and applications",
-        "-metadata:s:a:2",
-        "handler_name=Microphone",
-    ]);
+    // Older intents predate track names and always used the same ordering.
+    let legacy = ["Recording mix", "System and applications", "Microphone"].map(String::from);
+    let names = if spec.audio_tracks.is_empty() {
+        &legacy[..]
+    } else {
+        remux.args(["-disposition:a", "0", "-disposition:a:0", "default"]);
+        &spec.audio_tracks
+    };
+    for (i, name) in names.iter().enumerate() {
+        remux.args([format!("-metadata:s:a:{i}"), format!("handler_name={name}")]);
+    }
     mp4_metadata(&mut remux, spec.game.as_deref());
     remux.args(["-f", "mp4"]).arg(&temp_path);
     // Scale the deadline for long sessions on slow local drives.
@@ -416,10 +440,8 @@ fn export_with_capacity(
         .args([
             "-v",
             "error",
-            "-select_streams",
-            "v:0",
             "-show_entries",
-            "stream=codec_name:format=duration",
+            "stream=codec_type,codec_name:stream_tags=handler_name:stream_disposition=default:format=duration",
             "-of",
             "json",
         ])
@@ -440,6 +462,24 @@ fn export_with_capacity(
             && length + 1. >= duration,
         "Incomplete encoded capture; saved segments are retained"
     );
+    if !spec.audio_tracks.is_empty() {
+        let streams = info["streams"]
+            .as_array()
+            .context("Missing recorded streams")?;
+        let audio = streams.iter().filter(|s| s["codec_type"] == "audio");
+        ensure!(
+            audio.clone().count() == spec.audio_tracks.len()
+                && audio
+                    .zip(&spec.audio_tracks)
+                    .enumerate()
+                    .all(|(i, (s, name))| {
+                        s["codec_name"] == "aac"
+                            && s["disposition"]["default"] == u8::from(i == 0)
+                            && s["tags"]["handler_name"] == *name
+                    }),
+            "Incomplete audio tracks; saved segments are retained"
+        );
+    }
     if kind == "session" {
         let last_ms = ((length * 1000.0) as u64).saturating_sub(1);
         let timestamps_ms: Vec<_> = spec
@@ -477,6 +517,7 @@ mod tests {
         fs::write(&path, vec![b' '; 128 * 1024 + 1])?;
         assert!(read_intent(&dir).is_err());
         let intent = Intent {
+            audio_tracks: vec![],
             game: None,
             run: id(),
             start: 0,

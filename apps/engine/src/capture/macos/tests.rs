@@ -252,7 +252,7 @@ fn round_trip(format: VideoFormat, encoder: &str) -> Result<()> {
             ..Default::default()
         }),
         preferences: Some(Preferences {
-            separate_tracks: true,
+            audio_tracks: clipp_protocol::AudioTracks::Separate,
             ..Default::default()
         }),
         ..Default::default()

@@ -83,9 +83,13 @@ microphone sound out. If a named device disconnects, select a device again.
 - **Push to talk** can use right Control, right Option or the middle mouse
   button. Use a button your keyboard or mouse has. While recording, the
   microphone stays open and the recorder silences packets outside the hold.
-- Enable **Separate system and microphone tracks** to keep both inputs
-  available for editing alongside the mix. In the editor, choose the track
-  you want to share or export without sound.
+- **Mixed** saves one stereo mix. **Separate** keeps the system and microphone
+  alongside it. With **Selected applications**, **Per application** keeps the
+  game and microphone when enabled, then each selected app in order. If an app
+  is also the game, only the game track receives it. Missing apps return to
+  their original tracks when they restart.
+- Choose one track in the editor, **Keep all tracks** or **No audio**.
+  Keeping all tracks previews the mix and includes every track in the export.
 
 ## Video and playback
 
