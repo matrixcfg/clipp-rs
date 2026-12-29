@@ -64,8 +64,8 @@ fn a_static_desktop_keeps_the_first_frame_only_while_sharing() -> Result<()> {
 }
 
 #[test]
-fn game_audio_waits_only_for_selected_running_sources() {
-    // SAFETY: synthetic PIDs and completion signals, no live stream.
+fn game_audio_waits_for_selected_sources_and_switches_at_the_correct_sample() {
+    // SAFETY: synthetic PIDs, PCM and completion signals, no live stream.
     assert!(unsafe { clipp_audio_start_fixture() });
 }
 

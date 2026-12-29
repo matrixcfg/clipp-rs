@@ -15,7 +15,7 @@ int64_t clipp_audio_clock(void) {
 // Time-stamp the slots so an empty interval never replays old audio.
 @interface CLPCM : NSObject
 @property(atomic, copy) NSString *failure;
-- (void)receive:(CMSampleBufferRef)sample allowed:(BOOL)allowed;
+- (void)receive:(CMSampleBufferRef)sample allowed:(BOOL)allowed at:(int64_t)now;
 - (void)mix:(float *)stereo count:(size_t)count at:(int64_t)start gain:(float)gain;
 @end
 
@@ -84,7 +84,7 @@ int64_t clipp_audio_clock(void) {
     return status != AVAudioConverterOutputStatus_Error && _output.frameLength <= Capacity;
 }
 
-- (void)receive:(CMSampleBufferRef)sample allowed:(BOOL)allowed {
+- (void)receive:(CMSampleBufferRef)sample allowed:(BOOL)allowed at:(int64_t)now {
     if (!allowed) {
         // Gate before conversion and clear the resampler's delayed samples.
         [_converter reset];
@@ -92,7 +92,6 @@ int64_t clipp_audio_clock(void) {
         return;
     }
     if (!CMSampleBufferDataIsReady(sample) || !CMSampleBufferGetNumSamples(sample)) return;
-    int64_t now = clipp_audio_clock();
     if (![self convert:sample]) {
         self.failure = @"Could not convert captured audio to stereo";
         return;
@@ -141,9 +140,6 @@ int64_t clipp_audio_clock(void) {
 @property(nonatomic, strong) SCStream *stream;
 @property(nonatomic, strong) CLPCM *pcm;
 @property(nonatomic, copy) NSSet<NSNumber *> *pids;
-// Updated together when a selected application becomes or stops being the game.
-@property(nonatomic) float gain;
-@property(nonatomic) NSUInteger slot;
 @property(atomic) BOOL started;
 - (void)start:(SCContentFilter *)filter pending:(dispatch_group_t)pending;
 - (void)stop;
@@ -191,7 +187,7 @@ int64_t clipp_audio_clock(void) {
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample
         ofType:(SCStreamOutputType)type {
-    if (type == SCStreamOutputTypeAudio) [_pcm receive:sample allowed:YES];
+    if (type == SCStreamOutputTypeAudio) [_pcm receive:sample allowed:YES at:clipp_audio_clock()];
 }
 
 - (void)stop {
@@ -276,6 +272,9 @@ static BOOL audioOwner(NSString *path, pid_t pid, NSString *game, pid_t gameOwne
     NSDictionary<NSString *, NSNumber *> *_slots;
     NSNumber *_gameVolume;
     NSString *_game;
+    NSString *_previousGame;
+    NSDictionary<NSString *, CLAppStream *> *_previousTaps;
+    int64_t _gameSince, _previousSince;
     pid_t _gameOwner;
     dispatch_queue_t _discovery;
     dispatch_source_t _timer;
@@ -392,9 +391,9 @@ static BOOL audioOwner(NSString *path, pid_t pid, NSString *game, pid_t gameOwne
             allowed = allowTalkPacket(&_talk, events, now, stream.synchronizationClock,
                                       CMSampleBufferGetPresentationTimeStamp(sample));
         }
-        [_mic receive:sample allowed:allowed];
+        [_mic receive:sample allowed:allowed at:clipp_audio_clock()];
     }
-    if (type == SCStreamOutputTypeAudio) [_system receive:sample allowed:YES];
+    if (type == SCStreamOutputTypeAudio) [_system receive:sample allowed:YES at:clipp_audio_clock()];
 }
 
 - (void)stop {
@@ -408,11 +407,23 @@ static BOOL audioOwner(NSString *path, pid_t pid, NSString *game, pid_t gameOwne
     }
 }
 
+- (void)changeGame:(NSString *)game at:(int64_t)sample {
+    // The PCM reader trails capture by 50 ms. Keep buffered samples on
+    // their original tracks, including any muted application levels.
+    @synchronized (self) {
+        _previousGame = _game;
+        _previousSince = _gameSince;
+        _previousTaps = self.taps;
+        _game = game;
+        _gameSince = sample;
+    }
+}
+
 - (void)setGamePath:(NSString *)game {
     if (!_gameVolume || _gameOwner) return;
     dispatch_async(_discovery, ^{
         if (self->_game == game || [self->_game isEqualToString:game]) return;
-        self->_game = game;
+        [self changeGame:game at:clipp_audio_clock()];
         [self refresh];
     });
 }
@@ -421,13 +432,6 @@ static BOOL audioOwner(NSString *path, pid_t pid, NSString *game, pid_t gameOwne
     NSMutableDictionary *levels = [_applications mutableCopy];
     if (_game && _gameVolume) levels[_game] = _gameVolume;
     return levels;
-}
-
-- (void)route:(CLAppStream *)tap path:(NSString *)path level:(NSNumber *)level {
-    @synchronized (tap) {
-        tap.slot = [path isEqualToString:_game] ? 0 : _slots[path].unsignedIntegerValue;
-        tap.gain = level.floatValue / 100;
-    }
 }
 
 - (void)refresh {
@@ -450,8 +454,6 @@ static BOOL audioOwner(NSString *path, pid_t pid, NSString *game, pid_t gameOwne
         if (![tap.pids isEqual:running[path]]) {
             [tap stop];
             [retained removeObjectForKey:path];
-        } else {
-            [self route:tap path:path level:levels[path]];
         }
     }
     self.taps = retained;
@@ -486,7 +488,6 @@ static BOOL audioOwner(NSString *path, pid_t pid, NSString *game, pid_t gameOwne
     SCDisplay *display = content.displays.firstObject;
     if (_allAudio) {
         CLAppStream *tap = [CLAppStream new];
-        tap.gain = 1;
         [tap start:[[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]]
            pending:pending];
         self.taps = @{ @"system": tap };
@@ -516,7 +517,6 @@ static BOOL audioOwner(NSString *path, pid_t pid, NSString *game, pid_t gameOwne
                                                     includingApplications:included
                                                          exceptingWindows:@[]];
         CLAppStream *tap = [CLAppStream new];
-        [self route:tap path:path level:levels[path]];
         tap.pids = pids;
         [tap start:filter pending:pending];
         taps[path] = tap;
@@ -544,17 +544,35 @@ static BOOL audioOwner(NSString *path, pid_t pid, NSString *game, pid_t gameOwne
 - (void)mix:(float *)stereo count:(size_t)count at:(int64_t)start mic:(BOOL)mic slots:(size_t)slots {
     if (mic) {
         [_mic mix:stereo count:count at:start gain:1];
-    } else {
-        [_system mix:stereo count:count at:start gain:1];
-        for (CLAppStream *tap in self.taps.allValues) {
-            @synchronized (tap) {
-                // In Mixed and Separate all taps share the system input.
-                NSUInteger slot = slots == 1 ? 0 : tap.slot;
-                if (slot < slots) {
-                    [tap.pcm mix:stereo + 2 * count * slot count:count at:start gain:tap.gain];
+        return;
+    }
+    if (_system || _allAudio) {
+        CLPCM *pcm = _system ?: self.taps[@"system"].pcm;
+        [pcm mix:stereo count:count at:start gain:1];
+        return;
+    }
+    @synchronized (self) {
+        // A game change can split a batch. All taps switch on the same sample.
+        size_t offset = start < _previousSince ? MIN(count, (size_t)(_previousSince - start)) : 0;
+        while (offset < count) {
+            int64_t frame = start + (int64_t)offset;
+            BOOL previous = frame < _gameSince;
+            size_t frames = count - offset;
+            if (previous) frames = MIN(frames, (size_t)(_gameSince - frame));
+            NSString *game = previous ? _previousGame : _game;
+            NSDictionary<NSString *, CLAppStream *> *taps = previous ? _previousTaps : self.taps;
+            for (NSString *path in taps) {
+                BOOL isGame = [path isEqualToString:game];
+                float gain = (isGame ? _gameVolume : _applications[path]).floatValue / 100;
+                NSUInteger slot = isGame || slots == 1 ? 0 : _slots[path].unsignedIntegerValue;
+                if (gain > 0 && slot < slots) {
+                    [taps[path].pcm mix:stereo + 2 * (count * slot + offset)
+                                  count:frames at:frame gain:gain];
                 }
             }
+            offset += frames;
         }
+        if (start >= _gameSince) _previousTaps = nil;
     }
 }
 @end
@@ -596,6 +614,13 @@ char *clipp_audio_choices(void) {
     }
 }
 
+enum { Frames = 480, PacketStart = Rate };
+static CLPCM *pcmPacket(bool allowed, bool resample, unsigned cycles);
+
+static float fixtureTone(unsigned cycles, size_t frame) {
+    return 0.5 * sin(2 * M_PI * cycles * frame / Frames);
+}
+
 bool clipp_audio_start_fixture(void) {
     @autoreleasepool {
         pid_t game = getpid() + 1, other = game + 1;
@@ -608,25 +633,28 @@ bool clipp_audio_start_fixture(void) {
         char error[512] = {0};
         // An absent app has no tap and must never delay the video.
         if (![audio waitForTaps:pending until:DISPATCH_TIME_NOW error:error]) return false;
-        CLAppStream *tap = [CLAppStream new];
-        tap.pcm = [CLPCM new];
-        // Game takes precedence over a selected app. A replacement tap
-        // recovers the original slot when another game becomes active.
-        NSMutableDictionary *settings = [@{
+        // Switch to the muted app inside a queued packet. Only samples
+        // from the switch onward may use its game level.
+        NSDictionary *settings = @{
             @"game": @"/game", @"gameVolume": @75,
             @"applications": @[@{ @"executable": @"/chat", @"volume": @0 },
                                 @{ @"executable": @"/game", @"volume": @25 }]
-        } mutableCopy];
+        };
         if (![audio configure:nil settings:settings filter:nil error:error]) return false;
-        [audio route:tap path:@"/game" level:[audio levels][@"/game"]];
-        if (tap.slot != 0 || tap.gain != 0.75f) return false;
-        settings[@"game"] = @"/other";
-        if (![audio configure:nil settings:settings filter:nil error:error]) return false;
-        tap = [CLAppStream new];
-        tap.pcm = [CLPCM new];
-        [audio route:tap path:@"/game" level:[audio levels][@"/game"]];
-        if (tap.slot != 2 || tap.gain != 0.25f) return false;
-        audio.taps = @{ @"/game": tap };
+        CLAppStream *tap = [CLAppStream new], *chat = [CLAppStream new];
+        tap.pcm = pcmPacket(true, false, 4);
+        chat.pcm = pcmPacket(true, false, 9);
+        audio.taps = @{ @"/game": tap, @"/chat": chat };
+        enum { Switch = 213, Samples = Frames * 2 };
+        [audio changeGame:@"/chat" at:PacketStart + Switch];
+        float slots[3 * Samples] = {0};
+        [audio mix:slots count:Frames at:PacketStart mic:NO slots:3];
+        for (size_t i = 0; i < Samples; ++i) {
+            BOOL switched = i / 2 >= Switch;
+            if (slots[i] != 0.75f * fixtureTone(switched ? 9 : 4, i / 2) ||
+                slots[Samples + i] != 0 ||
+                slots[2 * Samples + i] != (switched ? 0.25f * fixtureTone(4, i / 2) : 0)) return false;
+        }
         dispatch_group_enter(pending);
         BOOL early = [audio waitForTaps:pending until:DISPATCH_TIME_NOW error:error];
         dispatch_group_leave(pending);
@@ -706,14 +734,12 @@ bool clipp_talk_clock_fixture(void) {
 }
 
 // Use a real CoreMedia packet and converter, without touching any device.
-bool clipp_pcm_fixture(float *output, bool allowed, bool late, bool resample, unsigned cycles) {
+static CLPCM *pcmPacket(bool allowed, bool resample, unsigned cycles) {
     @autoreleasepool {
-        enum { Frames = 480 };
         float samples[Frames * 2];
         for (size_t i = 0; i < Frames; ++i) {
             if (cycles) {
-                float tone = 0.5 * sin(2 * M_PI * cycles * i / Frames);
-                samples[2 * i] = samples[2 * i + 1] = tone;
+                samples[2 * i] = samples[2 * i + 1] = fixtureTone(cycles, i);
             } else {
                 samples[2 * i] = 0.5;
                 samples[2 * i + 1] = -0.25;
@@ -726,36 +752,30 @@ bool clipp_pcm_fixture(float *output, bool allowed, bool late, bool resample, un
             .mChannelsPerFrame = 2, .mBitsPerChannel = 32
         };
         CMAudioFormatDescriptionRef format;
-        if (CMAudioFormatDescriptionCreate(NULL, &asbd, 0, NULL, 0, NULL, NULL, &format)) return false;
+        if (CMAudioFormatDescriptionCreate(NULL, &asbd, 0, NULL, 0, NULL, NULL, &format)) return nil;
         CMBlockBufferRef block;
         if (CMBlockBufferCreateWithMemoryBlock(NULL, samples, sizeof samples, kCFAllocatorNull,
                 NULL, 0, sizeof samples, 0, &block)) {
             CFRelease(format);
-            return false;
+            return nil;
         }
-        int64_t start = clipp_audio_clock();
         CMSampleBufferRef sample;
         OSStatus status = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
-            NULL, block, format, Frames, CMTimeMake(start, Rate), NULL, &sample);
+            NULL, block, format, Frames, CMTimeMake(PacketStart, Rate), NULL, &sample);
         CFRelease(block);
         CFRelease(format);
-        if (status) return false;
+        if (status) return nil;
         CLPCM *pcm = [CLPCM new];
-        [pcm receive:sample allowed:allowed];
+        [pcm receive:sample allowed:allowed at:PacketStart + Frames];
         CFRelease(sample);
-        // Exercise the same native slot offsets and gain as a filtered tap.
-        CLCaptureAudio *audio = [CLCaptureAudio new];
-        CLAppStream *tap = [CLAppStream new];
-        tap.pcm = pcm;
-        tap.slot = 1;
-        tap.gain = 0.5;
-        audio.taps = @{ @"/chat": tap };
-        float slots[Frames * 4] = {0};
-        [audio mix:slots count:Frames at:start + (late ? Capacity : 0) mic:NO slots:2];
-        for (size_t i = 0; i < Frames * 2; ++i) {
-            if (slots[i] != 0) return false;
-            output[i] = slots[Frames * 2 + i];
-        }
-        return pcm.failure == nil;
+        return pcm;
+    }
+}
+
+bool clipp_pcm_fixture(float *output, bool allowed, bool late, bool resample, unsigned cycles) {
+    @autoreleasepool {
+        CLPCM *pcm = pcmPacket(allowed, resample, cycles);
+        [pcm mix:output count:Frames at:PacketStart + (late ? Capacity : 0) gain:0.5];
+        return pcm && !pcm.failure;
     }
 }
