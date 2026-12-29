@@ -170,18 +170,19 @@ fn run_window(
     let closing = app.clone();
     let mut resize = resize::Resize::default();
     ui.window().on_winit_window_event(move |window, event| {
+        let Some(ui) = weak.upgrade() else {
+            return EventResult::Propagate;
+        };
         if matches!(
             event,
             WindowEvent::Focused(false) | WindowEvent::Occluded(true)
-        ) && let Some(ui) = weak.upgrade()
-            && !ui.global::<crate::Store>().get_preview_id().is_empty()
+        ) && !ui.global::<crate::Store>().get_preview_id().is_empty()
             && let Ok(mut state) = app.try_borrow_mut()
         {
             state.stop_preview(&ui);
         }
         if window.has_winit_window()
             && let Some(marker) = marker.take()
-            && let Some(ui) = weak.upgrade()
         {
             ready.set(true);
             match frame::InstanceWindow::attach(&ui, marker) {
@@ -191,14 +192,11 @@ fn run_window(
         }
         #[cfg(target_os = "linux")]
         if let Some(frame) = instance.as_mut()
-            && let Some(ui) = weak.upgrade()
             && frame.handle(&ui, event)
         {
             return EventResult::PreventDefault;
         }
-        if let Some(ui) = weak.upgrade()
-            && resize.defer(&ui, event)
-        {
+        if resize.defer(&ui, event) {
             return EventResult::PreventDefault;
         }
         let _keep_alive = &instance;

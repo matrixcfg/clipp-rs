@@ -57,8 +57,8 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
             }
             return;
         }
-        state.preview_leave.stop();
         if store.get_preview_id() == id {
+            state.preview_leave.stop();
             return;
         }
         state.stop_preview(&ui);

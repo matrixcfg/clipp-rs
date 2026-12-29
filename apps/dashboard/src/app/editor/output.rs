@@ -62,14 +62,16 @@ impl Action {
 }
 
 pub(super) fn export(app: &RefCell<App>, ui: &Dashboard) {
-    let Some(clip) = app.borrow().selected.clone() else {
-        return;
+    let (id, created_ms) = {
+        let app = app.borrow();
+        let Some(clip) = &app.selected else { return };
+        (clip.id.clone(), clip.created_ms)
     };
-    let name = export_name(&ui.global::<Editor>().get_title(), clip.created_ms, false);
+    let name = export_name(&ui.global::<Editor>().get_title(), created_ms, false);
     match dialogs::export_destination(ui, OsStr::new(&name), false) {
         Ok(Some(path)) => {
             let mut app = app.borrow_mut();
-            if app.selected.as_ref().is_some_and(|c| c.id == clip.id) {
+            if app.selected.as_ref().is_some_and(|clip| clip.id == id) {
                 app.render_edit(ui, EditOutput::Export { path });
             }
         }
