@@ -75,7 +75,15 @@ mod tests {
         let spool = restart()?.spool;
         let id = spool::id();
         let run = spool.join("runs").join(&id);
-        let mut job = Job::create(&spool.join("jobs"), "Session", id, 0, Some(6.25), None)?;
+        let mut job = Job::create(
+            &spool.join("jobs"),
+            "Session",
+            id,
+            0,
+            Some(6.25),
+            None,
+            vec![],
+        )?;
         fs::create_dir(&run)?;
         for n in 0..4 {
             fs::write(run.join(Segments::Transport.part(n)), b"pinned")?;
@@ -110,7 +118,7 @@ mod tests {
         let spool = restart()?.spool;
         let id = spool::id();
         let run = spool.join("runs").join(&id);
-        let job = Job::create(&spool.join("jobs"), "Clip", id, 3, Some(4.5), None)?;
+        let job = Job::create(&spool.join("jobs"), "Clip", id, 3, Some(4.5), None, vec![])?;
         fs::write(job.dir.join("init.mp4"), b"decoder")?;
         fs::write(job.dir.join(Segments::Fragmented.part(3)), b"pinned")?;
         fs::write(&run, b"not a directory")?;

@@ -198,19 +198,7 @@ fn pin_file(run: &Path, job: &Path, name: &str) -> Result<()> {
 }
 
 impl Job {
-    #[cfg(test)]
     pub fn create(
-        base: &Path,
-        kind: &str,
-        run: String,
-        start: u32,
-        end: Option<f64>,
-        game: Option<String>,
-    ) -> Result<Self> {
-        Self::with_audio(base, kind, run, start, end, game, vec![])
-    }
-
-    pub fn with_audio(
         base: &Path,
         kind: &str,
         run: String,
@@ -539,7 +527,7 @@ mod tests {
         fs::write(run.join(Segments::Fragmented.part(8)), b"fragment")?;
         fs::write(run.join("p000000009.m4s.tmp"), b"in progress")?;
         assert_eq!(segment_end(&run, Segments::Fragmented)?, 9);
-        let mut job = Job::create(parent.path(), "Clip", id(), 8, Some(8.5), None)?;
+        let mut job = Job::create(parent.path(), "Clip", id(), 8, Some(8.5), None, vec![])?;
         job.pin(&run, 9)?;
         fs::remove_dir_all(&run)?;
 
@@ -560,7 +548,15 @@ mod tests {
         let run = parent.join("input");
         fs::create_dir(&run)?;
         fs::write(run.join(Segments::Transport.part(4)), b"encoded segment")?;
-        let mut job = Job::create(&parent, "Clip", id(), 4, Some(4.5), Some("Fixture".into()))?;
+        let mut job = Job::create(
+            &parent,
+            "Clip",
+            id(),
+            4,
+            Some(4.5),
+            Some("Fixture".into()),
+            vec![],
+        )?;
         job.pin(&run, 5)?;
         fs::remove_dir_all(run)?;
         let err = export_with_capacity(&job.dir, &parent, &parent, 1).unwrap_err();

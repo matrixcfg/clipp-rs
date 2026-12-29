@@ -298,7 +298,7 @@ impl Capture {
         );
         ensure!(end > 0.0, "Waiting for the first video frame");
         let start = ((end - seconds as f64).floor().max(0.) as u32).max(run.first);
-        let job = Job::with_audio(
+        let job = Job::create(
             &self.spool.join("jobs"),
             "Clip",
             run.id.clone(),
@@ -335,7 +335,7 @@ impl Capture {
         let start = (run.position().floor() as u32).max(run.first);
         run.selector.check()?;
         let exe = self.detector.sample(run.selector);
-        self.jobs.push(Job::with_audio(
+        self.jobs.push(Job::create(
             &self.spool.join("jobs"),
             "Session",
             run.id.clone(),

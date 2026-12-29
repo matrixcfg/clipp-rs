@@ -16,6 +16,7 @@ fn recording(root: &Path, time: f64) -> Result<Capture> {
         0,
         None,
         None,
+        vec![],
     )?;
     let segments = Segments::Transport;
     for n in 0..4 {
@@ -265,6 +266,7 @@ fn continued_replay_respects_the_stop_and_an_export_in_progress() -> Result<()> 
         0,
         Some(6.75),
         None,
+        vec![],
     )?;
     clip.pin(&run.dir, 7)?;
     // The exporter already owns the full clip. A shorter visible run
