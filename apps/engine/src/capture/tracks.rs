@@ -1,4 +1,4 @@
-use clipp_protocol::mixer::{RecordedMix, Source};
+use clipp_protocol::mixer::{RecordedMix, Source, valid_track_name};
 use clipp_protocol::{APPLICATION_AUDIO, AudioTracks, Settings};
 
 /// Output order is fixed by the effective settings, never by discovery order.
@@ -121,7 +121,7 @@ pub(super) fn audio(settings: &Settings) -> Audio {
                     .and_then(|s| s.to_str())
                     .unwrap_or("");
                 let base: String = stem.trim().chars().take(42).collect();
-                let base = if valid_name(&base) {
+                let base = if valid_track_name(&base) {
                     base
                 } else {
                     format!("Application {}", index + 1)
@@ -144,13 +144,6 @@ pub(super) fn audio(settings: &Settings) -> Audio {
         names,
         mix: recorded(settings),
     }
-}
-
-pub(super) fn valid_name(name: &str) -> bool {
-    !name.trim().is_empty()
-        && name.chars().count() <= 48
-        && !name.contains(['/', '\\', ':'])
-        && !name.contains(char::is_control)
 }
 
 #[test]

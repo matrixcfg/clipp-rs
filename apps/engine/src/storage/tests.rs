@@ -1225,7 +1225,7 @@ fn edits_keep_sources_and_only_publish_verified_outputs() {
                 "-metadata:s:a:0",
                 "handler_name=Recording mix",
                 "-metadata:s:a:1",
-                "handler_name=Chat",
+                "handler_name=/private/Chat.app/Contents/MacOS/Chat",
                 "-metadata",
                 "clipp_game=Test game",
                 "-movflags",
@@ -1340,7 +1340,7 @@ fn edits_keep_sources_and_only_publish_verified_outputs() {
     assert_eq!(info.audio_tracks.len(), 2);
     assert_eq!(info.audio_tracks[0].name, "Recording mix");
     assert!(info.audio_tracks[0].default && !info.audio_tracks[1].default);
-    assert_eq!(info.audio_tracks[1].name, "Chat");
+    assert_eq!(info.audio_tracks[1].name, "Track 2");
     assert!(info.duration_ms.abs_diff(4000) <= 35);
     assert!(trim.metadata().unwrap().len() <= 1_000_000);
     assert!(info.game.is_none());
@@ -1362,6 +1362,7 @@ fn edits_keep_sources_and_only_publish_verified_outputs() {
         .unwrap()
     };
     assert_eq!(audio_hash(&full), audio_hash(&original));
+    assert_eq!(lib.probe(&full).unwrap().audio_tracks[1].name, "Track 2");
     edit.audio = None;
     edit.limit_mb = None;
     edit.quality = Quality::Compact;

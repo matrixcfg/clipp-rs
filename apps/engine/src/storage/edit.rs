@@ -68,7 +68,12 @@ impl Library {
         let staging = target.with_file_name(format!("{id}.part"));
         let mut journal_started = false;
         let result = (|| {
-            let input = self.probe(&source.path)?;
+            let mut input = self.probe(&source.path)?;
+            for (i, track) in input.audio_tracks.iter_mut().enumerate() {
+                if !clipp_protocol::mixer::valid_track_name(&track.name) {
+                    track.name = format!("Track {}", i + 1);
+                }
+            }
             let audio = AudioPlan::new(edit, &input)?;
             let bytes = self.encode_selection(&source, &staging, edit, job, &input, &audio)?;
             checked(super::files::sync_staging(&staging))?;
@@ -88,9 +93,10 @@ impl Library {
                     || output.audio_tracks.iter().enumerate().any(|(i, track)| {
                         !track.stereo
                             || track.default != (i == 0)
-                            || audio.tracks.get(i).is_some_and(|input| {
-                                !input.name.is_empty() && input.name != track.name
-                            })
+                            || audio
+                                .tracks
+                                .get(i)
+                                .is_some_and(|input| input.name != track.name)
                     })
                     || output.duration_ms.abs_diff(duration) > 125
                 {
@@ -251,11 +257,13 @@ impl Library {
                 &format!("{duration}us"),
                 "-map_metadata",
                 "-1",
+                "-map_metadata:s",
+                "-1",
                 "-map_chapters",
                 "-1",
             ]);
             if audio_only {
-                command.args(["-vn", "-map_metadata:s", "-1"]);
+                command.arg("-vn");
                 if plan.filters.is_none() {
                     command.args(["-af", "aresample=48000:first_pts=0,apad"]);
                 }
@@ -324,12 +332,10 @@ impl Library {
                 }
                 // Restore only the names after dropping private input metadata.
                 for (i, track) in plan.tracks.iter().enumerate() {
-                    if !track.name.is_empty() {
-                        command.args([
-                            format!("-metadata:s:a:{i}"),
-                            format!("handler_name={}", track.name),
-                        ]);
-                    }
+                    command.args([
+                        format!("-metadata:s:a:{i}"),
+                        format!("handler_name={}", track.name),
+                    ]);
                 }
             } else {
                 command.arg("-an");

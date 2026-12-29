@@ -362,7 +362,7 @@ fn read_intent(dir: &Path) -> Result<Intent> {
             && intent
                 .audio_tracks
                 .iter()
-                .all(|name| super::tracks::valid_name(name))
+                .all(|name| clipp_protocol::mixer::valid_track_name(name))
             && intent.timestamps_ms.len() <= 4096
             && intent
                 .output

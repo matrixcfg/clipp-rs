@@ -3,6 +3,13 @@
 use crate::MAX_AUDIO_TRACKS;
 use serde::{Deserialize, Serialize};
 
+pub fn valid_track_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.chars().count() <= 48
+        && !name.contains(['/', '\\', ':'])
+        && !name.contains(char::is_control)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordedMix {

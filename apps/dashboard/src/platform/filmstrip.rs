@@ -245,12 +245,8 @@ fn inspect(media: &Path, path: &Path, stopped: impl Fn() -> bool) -> Result<Info
         let name = ["title", "handler_name"]
             .iter()
             .filter_map(|&key| stream["tags"][key].as_str())
-            .find(|name| {
-                !name.trim().is_empty()
-                    && *name != "SoundHandler"
-                    && !name.contains(char::is_control)
-            })
-            .map(|name| name.chars().take(48).collect())
+            .find(|name| *name != "SoundHandler" && clipp_protocol::mixer::valid_track_name(name))
+            .map(str::to_owned)
             .unwrap_or_else(|| format!("Audio track {}", audio.len() + 1));
         audio.push((index, name));
     }
