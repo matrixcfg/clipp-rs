@@ -736,15 +736,27 @@ mod tests {
             #[cfg(windows)]
             streams: 5,
         };
+        ui.show()?;
+        ui.window().take_snapshot()?;
+        // The switch stays in place but Mixer needs an audio source.
+        ui.move_and_click(1090., 227.);
+        assert!(!editor.get_mixer_open());
         mixer::reset(&editor, &info);
         app.borrow_mut().editor.as_mut().unwrap().info = Some(info);
-        editor.set_mixer_open(true);
-        ui.show()?;
+        ui.window().take_snapshot()?;
+        ui.move_and_click(1090., 227.);
+        assert!(editor.get_mixer_open());
+        // A pointer click should leave Space available for playback.
+        let played = Rc::new(std::cell::Cell::new(false));
+        let toggle = played.clone();
+        ui.on_play_toggle(move || toggle.set(true));
+        ui.press_key(" ");
+        assert!(played.get());
         ui.window().take_snapshot()?;
         // Cross from original playback to processed audio mid-drag. The
         // next movement must update gain before pointer release.
         use slint::platform::{PointerEventButton, WindowEvent};
-        let position = |x| slint::LogicalPosition::new(x, 337.);
+        let position = |x| slint::LogicalPosition::new(x, 368.);
         let button = PointerEventButton::Left;
         ui.window().dispatch_event(WindowEvent::PointerPressed {
             position: position(1002.),
@@ -761,8 +773,23 @@ mod tests {
             position: position(1067.),
             button,
         });
+        let adjusted = mixer::levels(&editor);
+        ui.move_and_click(972., 227.);
+        assert!(!editor.get_mixer_open());
+        assert!(editor.get_adjusted());
+        ui.window().dispatch_event(WindowEvent::PointerExited);
+        if let Some(path) = std::env::var_os("CLIPP_TEST_EDITOR_PNG") {
+            crate::save_snapshot(
+                std::path::Path::new(&path).with_extension("clip.png"),
+                &ui.window().take_snapshot()?,
+            )?;
+        }
+        ui.move_and_click(1090., 227.);
+        assert!(editor.get_mixer_open());
+        assert_eq!(mixer::levels(&editor), adjusted);
         ui.window().dispatch_event(WindowEvent::PointerExited);
         editor.invoke_reset_mix();
+        assert!(!editor.get_adjusted());
         if let Some(path) = std::env::var_os("CLIPP_TEST_EDITOR_PNG") {
             crate::save_snapshot(&path, &ui.window().take_snapshot()?)?;
             ui.window().set_size(slint::LogicalSize::new(910., 640.));
@@ -786,6 +813,13 @@ mod tests {
         assert_eq!(mixer::levels(&editor), [100, 100, 100, 90, 70]);
         editor.invoke_adjust(4, 140);
         editor.invoke_mute(3);
+        editor.set_track(5);
+        editor.invoke_listen(5);
+        assert!(editor.get_mixer_open());
+        assert_eq!(editor.get_visible_faders().row_count(), 0);
+        editor.set_track(0);
+        editor.invoke_listen(0);
+        assert_eq!(editor.get_visible_faders().row_count(), 5);
         assert_eq!(mixer::levels(&editor), [100, 100, 100, 0, 140]);
         editor.invoke_mute(3);
         assert_eq!(mixer::levels(&editor)[3], 90);

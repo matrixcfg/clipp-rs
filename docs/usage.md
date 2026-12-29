@@ -200,8 +200,8 @@ also applies to fullscreen. Restore missing files and choose **Retry playback**.
 2. Drag the [selection handles](images/clip-editor.png) or move the playhead
    and press **I** for start and **O** for end. The end frame is excluded.
 3. Choose **Preview selection**. Space pauses or resumes. Select one audio track,
-   **No audio** or **Keep all tracks**. Open **Mixer** to [adjust audio](#adjust-audio).
-   Choose **Done** to return to the title, quality and file size controls.
+   **No audio** or **Keep all tracks**. Choose **Mixer** to [adjust audio](#adjust-audio).
+   Switch back to **Clip** to edit the title, quality and file size limit.
 4. Choose **High** for original resolution, **Balanced** for up to 1080p or
    **Compact** for up to 720p. **Custom** limits size to 1–4096 MB.
    If the clip won't fit, shorten it or raise the limit.
@@ -217,10 +217,14 @@ Choose **Cancel** during rendering to stop the job.
 
 ### Adjust audio
 
-Open the [mixer](images/clip-mixer-after.png) next to **Audio**. Play the selection
-and drag a slider from 0% to 200%. The speaker beside it mutes that row without
-losing its value. Use the reset arrow beside **Done** to restore the recording
-levels. Closing the editor discards unsaved changes.
+Choose [**Mixer**](images/clip-mixer-after.png) below **Preview selection**.
+Play the selection and drag a slider from 0% to 200%. The speaker beside it
+mutes that row without losing its value. Use the reset arrow beside **Audio**
+to restore the recording levels.
+
+A dot beside **Mixer** shows that you've changed the audio. Switching back to
+[**Clip**](images/clip-mixer-edited.png) keeps your changes. Closing the editor
+discards unsaved changes.
 
 - **Master** changes the whole selection. A mixed recording has only this slider.
   The player's volume and mute controls affect listening only.

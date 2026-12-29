@@ -40,7 +40,7 @@ pub(super) fn reset(editor: &Editor, info: &Info) {
 // order on the wire. A solo selection shows only the controls it uses.
 pub(super) fn show_tracks(editor: &Editor, info: &Info, index: i32) {
     let Some(selection) = audio_selection(index, info.audio.len()) else {
-        editor.set_mixer_open(false);
+        editor.set_visible_faders(Default::default());
         return;
     };
     let solo = match selection {
