@@ -68,6 +68,11 @@ jobs:
         with:
           shared-key: validation
           cache-bin: false
+          # Keep media, installer reports and package staging out of the cache.
+          cache-targets: false
+          cache-directories: |
+            target/debug
+            target/release
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Check release tools
         if: github.event_name != 'pull_request' || steps.scope.outputs.release_tools == '1'
