@@ -14,7 +14,10 @@ import subprocess as sp
 import sys
 import time
 
-from linux_audio import check_app_tracks, check_disconnect, check_monitor_rejected, check_tracks, private_audio, tone
+from linux_audio import (
+    CHAT_TONES, MUSIC_TONE, check_app_tracks, check_disconnect, check_monitor_rejected,
+    check_tracks, private_audio, tone,
+)
 
 if os.environ.get("CLIPP_SCOPE") != "linux-smoke" or Path.home() / "run" != Path(os.environ["XDG_RUNTIME_DIR"]):
     sys.exit("Use scripts/test-linux.sh to create the isolated session")
@@ -286,8 +289,8 @@ def check_applications(mic):
                                      applications=[dict(executable=str(chat), volume=50),
                                                    dict(executable=str(music), volume=100)]))
     previous = set(library.rglob("Clip-*.mp4"))
-    with tone("test", 600, chat), tone("test", 800, chat):
-        with tone("test", 1000, music):
+    with tone("test", CHAT_TONES[0], chat), tone("test", CHAT_TONES[1], chat):
+        with tone("test", MUSIC_TONE, music):
             def discovered():
                 sources = command("sources")
                 return {str(chat), str(music)} <= {a["id"] for a in sources["audio_applications"]}
@@ -295,7 +298,7 @@ def check_applications(mic):
             command("configure", settings=settings)
             time.sleep(2)
         time.sleep(1.5)
-        with tone("test", 1000, music):
+        with tone("test", MUSIC_TONE, music):
             time.sleep(2)
             command("save", seconds=8)
             command("configure", settings={**settings, "replay_enabled": False})
