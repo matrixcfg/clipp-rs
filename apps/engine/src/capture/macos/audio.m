@@ -15,7 +15,8 @@ int64_t clipp_audio_clock(void) {
 // Time-stamp the slots so an empty interval never replays old audio.
 @interface CLPCM : NSObject
 @property(atomic, copy) NSString *failure;
-- (void)receive:(CMSampleBufferRef)sample allowed:(BOOL)allowed at:(int64_t)now;
+- (void)receive:(CMSampleBufferRef)sample allowed:(BOOL)allowed at:(int64_t)now
+       appClock:(CMClockOrTimebaseRef)clock;
 - (void)mix:(float *)stereo count:(size_t)count at:(int64_t)start gain:(float)gain;
 @end
 
@@ -84,7 +85,8 @@ int64_t clipp_audio_clock(void) {
     return status != AVAudioConverterOutputStatus_Error && _output.frameLength <= Capacity;
 }
 
-- (void)receive:(CMSampleBufferRef)sample allowed:(BOOL)allowed at:(int64_t)now {
+- (void)receive:(CMSampleBufferRef)sample allowed:(BOOL)allowed at:(int64_t)now
+       appClock:(CMClockOrTimebaseRef)clock {
     if (!allowed) {
         // Gate before conversion and clear the resampler's delayed samples.
         [_converter reset];
@@ -92,20 +94,27 @@ int64_t clipp_audio_clock(void) {
         return;
     }
     if (!CMSampleBufferDataIsReady(sample) || !CMSampleBufferGetNumSamples(sample)) return;
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
+    if (clock && clock != CMClockGetHostTimeClock() && CMTIME_IS_NUMERIC(pts)) {
+        pts = CMSyncConvertTime(pts, clock, CMClockGetHostTimeClock());
+    }
+    // Never move a late application packet across a game or mute change.
+    CMTimeRoundingMethod rounding = clock ? kCMTimeRoundingMethod_RoundTowardNegativeInfinity
+                                          : kCMTimeRoundingMethod_Default;
+    int64_t start = CMTimeConvertScale(pts, Rate, rounding).value;
+    if (clock && (!CMTIME_IS_NUMERIC(pts) || pts.epoch || start < now - Capacity || start > now)) return;
     if (![self convert:sample]) {
         self.failure = @"Could not convert captured audio to stereo";
         return;
     }
-    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
-    int64_t start = CMTimeConvertScale(pts, Rate, kCMTimeRoundingMethod_Default).value;
-    // Some microphones report a different clock domain or deliver packets
-    // after the normal jitter window. Anchor those to arrival, then bridge
-    // small conversion/clock rounding gaps without hiding real silences.
-    if (!CMTIME_IS_NUMERIC(pts) || start < now - Rate / 25 || start > now + Rate / 25) {
-        start = now - _output.frameLength;
+    if (!clock) {
+        // Some microphones report a different clock domain.
+        if (!CMTIME_IS_NUMERIC(pts) || start < now - Rate / 25 || start > now + Rate / 25) {
+            start = now - _output.frameLength;
+        }
+        if (_next && llabs(start - _next) <= Rate / 200) start = _next;
+        _next = start + _output.frameLength;
     }
-    if (_next && llabs(start - _next) <= Rate / 200) start = _next;
-    _next = start + _output.frameLength;
     const float *left = _output.floatChannelData[0];
     const float *right = _output.floatChannelData[_output.format.channelCount == 1 ? 0 : 1];
     size_t stride = _output.stride;
@@ -187,7 +196,10 @@ int64_t clipp_audio_clock(void) {
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample
         ofType:(SCStreamOutputType)type {
-    if (type == SCStreamOutputTypeAudio) [_pcm receive:sample allowed:YES at:clipp_audio_clock()];
+    if (type != SCStreamOutputTypeAudio) return;
+    CMClockOrTimebaseRef clock = _pids ? stream.synchronizationClock : NULL;
+    if (_pids && !clock) return;
+    [_pcm receive:sample allowed:YES at:clipp_audio_clock() appClock:clock];
 }
 
 - (void)stop {
@@ -274,7 +286,7 @@ static BOOL audioOwner(NSString *path, pid_t pid, NSString *game, pid_t gameOwne
     NSString *_game;
     NSString *_previousGame;
     NSDictionary<NSString *, CLAppStream *> *_previousTaps;
-    int64_t _gameSince, _previousSince;
+    int64_t _gameSince, _previousSince, _previousUntil;
     pid_t _gameOwner;
     dispatch_queue_t _discovery;
     dispatch_source_t _timer;
@@ -391,9 +403,11 @@ static BOOL audioOwner(NSString *path, pid_t pid, NSString *game, pid_t gameOwne
             allowed = allowTalkPacket(&_talk, events, now, stream.synchronizationClock,
                                       CMSampleBufferGetPresentationTimeStamp(sample));
         }
-        [_mic receive:sample allowed:allowed at:clipp_audio_clock()];
+        [_mic receive:sample allowed:allowed at:clipp_audio_clock() appClock:NULL];
     }
-    if (type == SCStreamOutputTypeAudio) [_system receive:sample allowed:YES at:clipp_audio_clock()];
+    if (type == SCStreamOutputTypeAudio) {
+        [_system receive:sample allowed:YES at:clipp_audio_clock() appClock:NULL];
+    }
 }
 
 - (void)stop {
@@ -407,7 +421,7 @@ static BOOL audioOwner(NSString *path, pid_t pid, NSString *game, pid_t gameOwne
     }
 }
 
-- (void)changeGame:(NSString *)game at:(int64_t)sample {
+- (void)changeGame:(NSString *)game at:(CMTime)time {
     // The PCM reader trails capture by 50 ms. Keep buffered samples on
     // their original tracks, including any muted application levels.
     @synchronized (self) {
@@ -415,7 +429,9 @@ static BOOL audioOwner(NSString *path, pid_t pid, NSString *game, pid_t gameOwne
         _previousSince = _gameSince;
         _previousTaps = self.taps;
         _game = game;
-        _gameSince = sample;
+        // Leave the one frame straddling a fractional switch silent.
+        _previousUntil = CMTimeConvertScale(time, Rate, kCMTimeRoundingMethod_RoundTowardNegativeInfinity).value;
+        _gameSince = CMTimeConvertScale(time, Rate, kCMTimeRoundingMethod_RoundTowardPositiveInfinity).value;
     }
 }
 
@@ -423,7 +439,7 @@ static BOOL audioOwner(NSString *path, pid_t pid, NSString *game, pid_t gameOwne
     if (!_gameVolume || _gameOwner) return;
     dispatch_async(_discovery, ^{
         if (self->_game == game || [self->_game isEqualToString:game]) return;
-        [self changeGame:game at:clipp_audio_clock()];
+        [self changeGame:game at:CMClockGetTime(CMClockGetHostTimeClock())];
         [self refresh];
     });
 }
@@ -556,9 +572,13 @@ static BOOL audioOwner(NSString *path, pid_t pid, NSString *game, pid_t gameOwne
         size_t offset = start < _previousSince ? MIN(count, (size_t)(_previousSince - start)) : 0;
         while (offset < count) {
             int64_t frame = start + (int64_t)offset;
-            BOOL previous = frame < _gameSince;
+            BOOL previous = frame < _previousUntil;
+            if (!previous && frame < _gameSince) {
+                ++offset;
+                continue;
+            }
             size_t frames = count - offset;
-            if (previous) frames = MIN(frames, (size_t)(_gameSince - frame));
+            if (previous) frames = MIN(frames, (size_t)(_previousUntil - frame));
             NSString *game = previous ? _previousGame : _game;
             NSDictionary<NSString *, CLAppStream *> *taps = previous ? _previousTaps : self.taps;
             for (NSString *path in taps) {
@@ -615,7 +635,7 @@ char *clipp_audio_choices(void) {
 }
 
 enum { Frames = 480, PacketStart = Rate };
-static CLPCM *pcmPacket(bool allowed, bool resample, unsigned cycles);
+static CLPCM *pcmPacket(bool allowed, bool resample, unsigned cycles, bool app);
 
 static float fixtureTone(unsigned cycles, size_t frame) {
     return 0.5 * sin(2 * M_PI * cycles * frame / Frames);
@@ -642,14 +662,18 @@ bool clipp_audio_start_fixture(void) {
         };
         if (![audio configure:nil settings:settings filter:nil error:error]) return false;
         CLAppStream *tap = [CLAppStream new], *chat = [CLAppStream new];
-        tap.pcm = pcmPacket(true, false, 4);
-        chat.pcm = pcmPacket(true, false, 9);
+        tap.pcm = pcmPacket(true, false, 4, true);
+        chat.pcm = pcmPacket(true, false, 9, true);
         audio.taps = @{ @"/game": tap, @"/chat": chat };
         enum { Switch = 213, Samples = Frames * 2 };
-        [audio changeGame:@"/chat" at:PacketStart + Switch];
+        [audio changeGame:@"/chat" at:CMTimeMake(2 * (PacketStart + Switch) - 1, Rate * 2)];
         float slots[3 * Samples] = {0};
         [audio mix:slots count:Frames at:PacketStart mic:NO slots:3];
         for (size_t i = 0; i < Samples; ++i) {
+            if (i / 2 == Switch - 1) {
+                if (slots[i] || slots[Samples + i] || slots[2 * Samples + i]) return false;
+                continue;
+            }
             BOOL switched = i / 2 >= Switch;
             if (slots[i] != 0.75f * fixtureTone(switched ? 9 : 4, i / 2) ||
                 slots[Samples + i] != 0 ||
@@ -734,7 +758,7 @@ bool clipp_talk_clock_fixture(void) {
 }
 
 // Use a real CoreMedia packet and converter, without touching any device.
-static CLPCM *pcmPacket(bool allowed, bool resample, unsigned cycles) {
+static CLPCM *pcmPacket(bool allowed, bool resample, unsigned cycles, bool app) {
     @autoreleasepool {
         float samples[Frames * 2];
         for (size_t i = 0; i < Frames; ++i) {
@@ -760,13 +784,16 @@ static CLPCM *pcmPacket(bool allowed, bool resample, unsigned cycles) {
             return nil;
         }
         CMSampleBufferRef sample;
+        // Application packets arrive 60 ms late, just before a sample boundary.
+        CMTime pts = app ? CMTimeMake(4 * PacketStart + 3, 4 * Rate) : CMTimeMake(PacketStart, Rate);
         OSStatus status = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
-            NULL, block, format, Frames, CMTimeMake(PacketStart, Rate), NULL, &sample);
+            NULL, block, format, Frames, pts, NULL, &sample);
         CFRelease(block);
         CFRelease(format);
         if (status) return nil;
         CLPCM *pcm = [CLPCM new];
-        [pcm receive:sample allowed:allowed at:PacketStart + Frames];
+        [pcm receive:sample allowed:allowed at:PacketStart + (app ? Rate * 60 / 1000 : Frames)
+            appClock:app ? CMClockGetHostTimeClock() : NULL];
         CFRelease(sample);
         return pcm;
     }
@@ -774,7 +801,7 @@ static CLPCM *pcmPacket(bool allowed, bool resample, unsigned cycles) {
 
 bool clipp_pcm_fixture(float *output, bool allowed, bool late, bool resample, unsigned cycles) {
     @autoreleasepool {
-        CLPCM *pcm = pcmPacket(allowed, resample, cycles);
+        CLPCM *pcm = pcmPacket(allowed, resample, cycles, false);
         [pcm mix:output count:Frames at:PacketStart + (late ? Capacity : 0) gain:0.5];
         return pcm && !pcm.failure;
     }
