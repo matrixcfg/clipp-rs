@@ -819,6 +819,7 @@ fn same_contents(path: &Path, original: &fs::Metadata, reference: &Path) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::Capture;
 
     fn fixture_tools() -> Result<PathBuf> {
         #[cfg(windows)]
@@ -883,6 +884,21 @@ mod tests {
         Ok(job)
     }
 
+    fn spooled_session(root: &Path, tools: &Path, duration: f64) -> Result<(PathBuf, Job)> {
+        let media = root.join("media");
+        let jobs = root.join("spool/jobs");
+        fs::create_dir_all(&jobs)?;
+        fs::create_dir(&media)?;
+        let job = encoded_session(&jobs, tools, "libx264", 0, duration)?;
+        Ok((media, job))
+    }
+
+    fn recover(root: &Path, tools: &Path) -> Result<Capture> {
+        let mut capture = Capture::new(root.to_owned(), tools.to_owned())?;
+        capture.stop()?;
+        Ok(capture)
+    }
+
     #[test]
     fn retirement_never_replaces_an_entry_or_sweeps_unrecognized_jobs() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -921,11 +937,7 @@ mod tests {
     fn restart_reclaims_an_empty_reservation_without_writing_through_links() -> Result<()> {
         let tools = fixture_tools()?;
         let root = tempfile::tempdir()?;
-        let media = root.path().join("media");
-        let jobs = root.path().join("spool/jobs");
-        fs::create_dir_all(&jobs)?;
-        fs::create_dir(&media)?;
-        let job = encoded_session(&jobs, &tools, "libx264", 0, 2.75)?;
+        let (media, job) = spooled_session(root.path(), &tools, 2.75)?;
         let partial = partial_path(&job.dir, &media);
         let path = media
             .join(job.dir.file_name().unwrap())
@@ -942,8 +954,7 @@ mod tests {
         }
         // A crash immediately after create_new leaves no bytes to verify.
         fs::hard_link(&empty, &partial)?;
-        let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
-        capture.stop()?;
+        let capture = recover(root.path(), &tools)?;
         capture.check_update_exports(true)?;
         assert_eq!(fs::metadata(empty)?.len(), 0);
         assert!(!job.dir.exists() && !partial.exists());
@@ -971,11 +982,7 @@ mod tests {
     fn restart_recovers_intact_pins_after_an_interrupted_remux() -> Result<()> {
         let tools = fixture_tools()?;
         let root = tempfile::tempdir()?;
-        let media = root.path().join("media");
-        let jobs = root.path().join("spool/jobs");
-        fs::create_dir_all(&jobs)?;
-        fs::create_dir(&media)?;
-        let job = encoded_session(&jobs, &tools, "libx264", 0, 2.75)?;
+        let (media, job) = spooled_session(root.path(), &tools, 2.75)?;
         let partial = partial_path(&job.dir, &media);
         // Stop an older export after it wrote media but before MP4 finalization.
         let mut writer = media_command(&tools.join(clipp_protocol::media::executable("ffmpeg")))
@@ -1010,8 +1017,7 @@ mod tests {
         assert!(export_with_capacity(&job.dir, &tools, &media, 0).is_err());
         assert_eq!(fs::read(&partial)?, interrupted);
         assert!(read_intent(&job.dir)?.output.is_none());
-        let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
-        capture.stop()?;
+        let capture = recover(root.path(), &tools)?;
         capture.check_update_exports(true)?;
         assert!(!job.dir.exists() && !partial.exists());
         assert_eq!(displaced_partial(&media)?, interrupted);
@@ -1067,8 +1073,7 @@ mod tests {
             library.recover().unwrap();
             assert_eq!(library.detail(id).unwrap().bookmarks_ms, [1000]);
             assert!(!job.dir.exists());
-            let mut restart = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
-            restart.stop()?;
+            let mut restart = recover(root.path(), &tools)?;
             restart.check_update_exports(true)?;
             assert!(restart.poll().is_empty());
             assert_eq!(fs::read_dir(&jobs)?.count(), 0);
@@ -1193,12 +1198,8 @@ mod tests {
     fn competing_bookmarks_cannot_consume_the_journal_on_restart() -> Result<()> {
         let tools = fixture_tools()?;
         let root = tempfile::tempdir()?;
-        let media = &root.path().join("media");
-        let jobs = root.path().join("spool/jobs");
-        fs::create_dir_all(&jobs)?;
-        fs::create_dir(media)?;
-        let job = encoded_session(&jobs, &tools, "libx264", 0, 2.75)?;
-        let (path, _) = export(&job.dir, &tools, media)?;
+        let (media, job) = spooled_session(root.path(), &tools, 2.75)?;
+        let (path, _) = export(&job.dir, &tools, &media)?;
         let sidecar = path.with_extension("bookmarks.json");
         let intent = job.dir.join("intent.json");
         // Restore the state after MP4 publication but before confirming the marks.
@@ -1210,14 +1211,13 @@ mod tests {
         fs::write(&intent, serde_json::to_vec(&pending)?)?;
         for conflict in [b"".as_slice(), br#"{"timestamps_ms":[33]}"#] {
             fs::write(&sidecar, conflict)?;
-            let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
-            capture.stop()?;
+            let capture = recover(root.path(), &tools)?;
             assert!(capture.check_update_exports(true).is_err());
             assert_eq!(fs::read(&sidecar)?, conflict);
             assert_eq!(read_intent(&job.dir)?.timestamps_ms, [1000]);
         }
         fs::remove_file(&sidecar)?;
-        export(&job.dir, &tools, media)?;
+        export(&job.dir, &tools, &media)?;
         assert_eq!(fs::read(&sidecar)?, br#"{"timestamps_ms":[1000]}"#);
         // The confirmation survived, but the library would drop some or all marks.
         let empty = br#"{"timestamps_ms":[]}"#;
@@ -1233,18 +1233,16 @@ mod tests {
             &excessive,
         ] {
             fs::write(&sidecar, damaged)?;
-            let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
-            capture.stop()?;
+            let capture = recover(root.path(), &tools)?;
             assert!(capture.check_update_exports(true).is_err());
             assert_eq!(fs::read(&sidecar)?, damaged);
             assert_eq!(read_intent(&job.dir)?.timestamps_ms, [1000]);
         }
         fs::write(&sidecar, empty)?;
-        export(&job.dir, &tools, media)?;
+        export(&job.dir, &tools, &media)?;
         assert_eq!(fs::read(&sidecar)?, empty);
         fs::write(&sidecar, br#"{"timestamps_ms":[33]}"#)?;
-        let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools)?;
-        capture.stop()?;
+        let capture = recover(root.path(), &tools)?;
         capture.check_update_exports(true)?;
         assert!(!job.dir.exists());
         assert_eq!(fs::read(sidecar)?, br#"{"timestamps_ms":[33]}"#);
@@ -1294,12 +1292,8 @@ mod tests {
         assert_eq!(fs::read(&path)?, competing);
         assert_eq!(fs::read(&sidecar)?, br#"{"timestamps_ms":[33]}"#);
         assert!(library.detail(id).is_err());
-        let recover = || -> Result<_> {
-            let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
-            capture.stop()?;
-            Ok(capture)
-        };
-        assert!(recover()?.check_update_exports(true).is_err());
+        let restart = || recover(root.path(), &tools);
+        assert!(restart()?.check_update_exports(true).is_err());
         assert!(!retired.exists());
         assert!(library.detail(newest).unwrap().path.is_file());
         assert_eq!(fs::read(&path)?, competing);
@@ -1307,7 +1301,7 @@ mod tests {
         assert_eq!(fs::read(&work)?, original);
         fs::write(&path, original)?;
         fs::write(&sidecar, marks)?;
-        recover()?.check_update_exports(true)?;
+        restart()?.check_update_exports(true)?;
         library.recover().unwrap();
         assert_eq!(library.detail(id).unwrap().bookmarks_ms, [1000]);
         library.enforce_budget(1, newest).unwrap();
@@ -1411,11 +1405,7 @@ mod tests {
     fn legacy_retry_preserves_pins_and_marks_when_only_the_seek_index_is_damaged() -> Result<()> {
         let tools = fixture_tools()?;
         let root = tempfile::tempdir()?;
-        let media = root.path().join("media");
-        let jobs = root.path().join("spool/jobs");
-        fs::create_dir_all(&jobs)?;
-        fs::create_dir(&media)?;
-        let mut job = encoded_session(&jobs, &tools, "libx264", 0, 5.)?;
+        let (media, mut job) = spooled_session(root.path(), &tools, 5.)?;
         job.bookmark(4.5)?;
         let (path, _) = export(&job.dir, &tools, &media)?;
         persist(&job.dir, &job.intent)?;
@@ -1439,21 +1429,17 @@ mod tests {
             zero_based[pos..pos + 4].copy_from_slice(&(sample - 1).to_be_bytes());
         }
         shifted[entries + 16..entries + 20].copy_from_slice(&122u32.to_be_bytes());
-        let recover = || -> Result<_> {
-            let mut capture = crate::capture::Capture::new(root.path().to_owned(), tools.clone())?;
-            capture.stop()?;
-            Ok(capture)
-        };
+        let restart = || recover(root.path(), &tools);
         for damaged in [missing, shifted, zero_based] {
             fs::write(&path, &damaged)?;
-            assert!(recover()?.check_update_exports(true).is_err());
+            assert!(restart()?.check_update_exports(true).is_err());
             assert_eq!(fs::read(&path)?, damaged);
             assert!(!sidecar.exists());
             assert!(job.dir.join("p000000004.ts").is_file());
             assert_eq!(read_intent(&job.dir)?.timestamps_ms, [1000, 4500]);
         }
         fs::write(&path, &original)?;
-        recover()?.check_update_exports(true)?;
+        restart()?.check_update_exports(true)?;
         assert!(!job.dir.exists());
         assert_eq!(fs::read(sidecar)?, br#"{"timestamps_ms":[1000,4500]}"#);
         Ok(())
@@ -1783,19 +1769,11 @@ mod tests {
         let mut bytes = br#"{"run":"1-2-3","start":0,"end":2}"#.to_vec();
         bytes.resize(128 * 1024, b' ');
         fs::write(&path, &bytes)?;
-        read_intent(dir)?;
+        let mut intent = read_intent(dir)?;
         bytes.push(b' ');
         fs::write(&path, bytes)?;
         assert!(read_intent(dir).is_err());
-        let intent = Intent {
-            game: None,
-            run: id(),
-            start: 0,
-            end: Some(2.),
-            timestamps_ms: vec![0; 4097],
-            output: None,
-            bookmarks_published: false,
-        };
+        intent.timestamps_ms = vec![0; 4097];
         fs::write(path, serde_json::to_vec(&intent)?)?;
         assert!(read_intent(dir).is_err());
         parent.close().map_err(Into::into)
