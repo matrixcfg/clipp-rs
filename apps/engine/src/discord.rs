@@ -22,7 +22,7 @@ use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 const APP_ID: &str = "1581331849207353538";
 const IO_LIMIT: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct CaptureState {
     active: bool,
     recording: bool,
@@ -189,11 +189,12 @@ async fn connect() -> Result<NamedPipeClient> {
 }
 
 async fn send(out: &mut (impl AsyncWrite + Unpin), opcode: u32, body: &Value) -> Result<()> {
-    let bytes = serde_json::to_vec(body)?;
-    let mut frame = Vec::with_capacity(8 + bytes.len());
+    let mut frame = Vec::with_capacity(512);
     frame.extend(opcode.to_le_bytes());
-    frame.extend((bytes.len() as u32).to_le_bytes());
-    frame.extend(bytes);
+    frame.extend([0; 4]);
+    serde_json::to_writer(&mut frame, body)?;
+    let len = u32::try_from(frame.len() - 8)?;
+    frame[4..8].copy_from_slice(&len.to_le_bytes());
     timeout(IO_LIMIT, out.write_all(&frame)).await??;
     Ok(())
 }
@@ -260,14 +261,17 @@ async fn session(
         let frame = receive(&mut input);
         tokio::pin!(frame);
         loop {
-            let Some(state) = changes.borrow_and_update().clone() else {
+            let activity = changes
+                .borrow_and_update()
+                .as_ref()
+                .map(|state| (state.resolve(&cache.catalog), state.game.is_some()));
+            let Some((mut next, has_game_key)) = activity else {
                 send(&mut out, 1, &command(None, nonce + 1)).await?;
                 return Ok(());
             };
-            if state.game.is_none() {
+            if !has_game_key {
                 cache.cancel();
             }
-            let mut next = state.resolve(&cache.catalog);
             // If Discord rejects external artwork, retry with our registered asset.
             if let Some(game) = &mut next.game {
                 if rejected_name.as_ref() == Some(&game.name) {
@@ -282,7 +286,7 @@ async fn session(
                 due = Instant::now();
             }
             tokio::select! {
-                _ = cache.refresh(), if state.game.is_some() => {}
+                _ = cache.refresh(), if has_game_key => {}
                 result = &mut frame => {
                     let (op, body) = result?;
                     match op {
@@ -387,8 +391,7 @@ mod tests {
         let state = capture_state(&settings, true, false, Some(&key), None).unwrap();
         let started = state.started_ms;
         assert!(started > 1_000_000_000_000);
-        let mut recording = state.clone();
-        recording.recording = true;
+        let recording = capture_state(&settings, true, true, Some(&key), Some(&state)).unwrap();
         let payload = command(Some(&recording.resolve(&cache.catalog)), 1);
         assert_eq!(
             payload["args"]["activity"]["details"],
@@ -491,8 +494,9 @@ mod tests {
                     info["buttons"],
                     json!([{"label":"Free Download","url":"https://ohne-b.github.io/clipp-rs/"}])
                 );
-                send(&mut discord, 3, &json!({"ping":1})).await.unwrap();
-                assert_eq!(receive(&mut discord).await.unwrap(), (4, json!({"ping":1})));
+                let ping = json!({"ping":1,"text":"café"});
+                send(&mut discord, 3, &ping).await.unwrap();
+                assert_eq!(receive(&mut discord).await.unwrap(), (4, ping));
                 if active {
                     state.send_replace(None);
                     let (_, clear) = receive(&mut discord).await.unwrap();

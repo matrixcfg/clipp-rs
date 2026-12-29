@@ -368,7 +368,10 @@ mod tests {
         fs::create_dir_all(&install).unwrap();
         fs::write(
             install.join("goggame-1.info"),
-            br#"{"name":"Sky Pilot","playTasks":[{"isPrimary":true,"path":"Game.exe"}]}"#,
+            br#"{"name":"Sky Pilot","playTasks":[
+                {"isPrimary":true,"path":"Game.exe"},
+                {"isPrimary":true,"path":"Game-Win64-Shipping.exe"}
+            ]}"#,
         )
         .unwrap();
         assert_eq!(
