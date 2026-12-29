@@ -174,17 +174,26 @@ fn send_packet(out: &mut impl Write, pending: &mut VecDeque<u8>, bytes: &[u8]) -
     Ok(())
 }
 
-// Bound the entire drain. A succession of partial writes would otherwise
-// reset a socket timeout each time a few bytes fit.
-fn drain(out: &mut impl Write, pending: &mut VecDeque<u8>, deadline: Instant) -> Result<()> {
-    while !pending.is_empty() {
+// FFmpeg can wait for another input's last packet or EOF before reading
+// a full socket. Service every queue and close each writer as soon as it
+// empties, with one deadline for the entire drain.
+fn drain(pipes: &mut Vec<(impl Write, VecDeque<u8>)>, deadline: Instant) -> Result<()> {
+    loop {
+        pipes.retain(|(_, pending)| !pending.is_empty());
+        if pipes.is_empty() {
+            return Ok(());
+        }
         ensure!(Instant::now() < deadline, "FFmpeg did not drain audio");
-        send_packet(out, pending, &[])?;
-        if !pending.is_empty() {
+        let mut progressed = false;
+        for (writer, pending) in pipes.iter_mut() {
+            let before = pending.len();
+            send_packet(writer, pending, &[])?;
+            progressed |= pending.len() < before;
+        }
+        if !progressed {
             thread::sleep(Duration::from_millis(5));
         }
     }
-    Ok(())
 }
 
 pub(super) fn choices() -> Result<(Vec<Choice>, Vec<Choice>, Vec<Choice>)> {
@@ -328,10 +337,7 @@ pub(super) fn configure(
                     offset += count as i64;
                 }
                 if input.clock.end.load(Ordering::Acquire) != 0 {
-                    let deadline = Instant::now() + Duration::from_secs(2);
-                    for (writer, pending) in &mut pipes {
-                        drain(writer, pending, deadline)?;
-                    }
+                    drain(&mut pipes, Instant::now() + Duration::from_secs(2))?;
                 }
                 Ok(())
             })
@@ -384,15 +390,64 @@ mod tests {
         send_packet(&mut sink, &mut pending, &second)?;
         let error = send_packet(&mut sink, &mut pending, &[0]).unwrap_err();
         assert!(error.is::<EncoderFailure>());
-        assert!(drain(&mut sink, &mut pending, Instant::now()).is_err());
-        assert_eq!(pending.len(), 2 * second.len());
-        sink.space = pending.len();
+        let mut pipes = vec![(sink, pending)];
+        assert!(drain(&mut pipes, Instant::now()).is_err());
+        assert_eq!(pipes[0].1.len(), 2 * second.len());
+        pipes[0].0.space = 2 * second.len();
+        drain(&mut pipes, Instant::now() + Duration::from_secs(1))?;
+        assert!(pipes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn drain_closes_finished_pipes_while_another_is_blocked() -> Result<()> {
+        use std::cell::Cell;
+
+        // The muxer won't read the first input until the second reaches EOF.
+        struct Pipe<'a> {
+            first: bool,
+            second_closed: &'a Cell<bool>,
+            data: &'a mut Vec<u8>,
+        }
+        impl Write for Pipe<'_> {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if self.first && !self.second_closed.get() {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.data.write(data)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for Pipe<'_> {
+            fn drop(&mut self) {
+                if !self.first {
+                    self.second_closed.set(true);
+                }
+            }
+        }
+        let closed = Cell::new(false);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        let first = Pipe {
+            first: true,
+            second_closed: &closed,
+            data: &mut a,
+        };
+        let second = Pipe {
+            first: false,
+            second_closed: &closed,
+            data: &mut b,
+        };
         drain(
-            &mut sink,
-            &mut pending,
+            &mut vec![
+                (first, VecDeque::from([1, 2])),
+                (second, VecDeque::from([3, 4])),
+            ],
             Instant::now() + Duration::from_secs(1),
         )?;
-        assert!(pending.is_empty());
+        assert_eq!(a, [1, 2]);
+        assert_eq!(b, [3, 4]);
         Ok(())
     }
 
