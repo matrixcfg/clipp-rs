@@ -240,6 +240,7 @@ impl App {
             .as_u64()
             .unwrap_or(u64::from(current.replay_seconds));
         ui.set_replay_duration(seconds as i32);
+        store.set_effective_buffer(current.replay_buffer_for(seconds as u32) as i32);
         store.set_recording_quality(status.capture["effective_quality"].as_str().map_or_else(
             || format!("{}p · {} FPS", current.height, current.fps).into(),
             Into::into,
@@ -338,7 +339,11 @@ impl App {
 
     pub(super) fn save_shortcuts(&self, ui: &Dashboard) {
         if ui.get_connected() && !ui.get_shortcuts_pending() {
-            ui.set_shortcuts_pending(self.send(ui, Job::SaveShortcuts(ui.get_shortcut_draft())));
+            if self.send(ui, Job::SaveShortcuts(ui.get_shortcut_draft())) {
+                ui.set_shortcuts_pending(true);
+            } else {
+                ui.set_shortcut_draft(ui.get_saved_shortcuts());
+            }
         }
     }
 }
@@ -1035,6 +1040,65 @@ mod tests {
         legacy.trash_retention_days = None;
         settings::populate(&ui, &legacy, &mut state.borrow_mut().sources);
         assert_eq!(store.get_retention_index(), -1);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_custom_seconds_and_presets_use_the_shortcut_editor() -> anyhow::Result<()> {
+        let ui = dashboard(SettingsSection::Shortcuts)?;
+        let (tx, jobs) = mpsc::sync_channel(2);
+        let state = app::bind_dashboard(&ui, None, tx, mpsc::channel().1);
+        let mut current = microphone_status("");
+        current.settings.preferences = Some(Default::default());
+        current.settings.replay_options = Some(Default::default());
+        current.settings.encoding = Some(Default::default());
+        current.settings.recording_options = Some(Default::default());
+        state.borrow_mut().update_status(&ui, *current, None);
+        slint::platform::update_timers_and_animations();
+        ui.window().take_snapshot()?;
+        choose(&ui, 741., 235., Key::End);
+        for digit in ["6", "0", "1"] {
+            ui.press_key(digit);
+        }
+        ui.press_key(Key::Return);
+        assert!(jobs.try_recv().is_err());
+        ui.press_key(Key::Backspace);
+        ui.press_key("0");
+        ui.press_key(Key::Return);
+        let Job::SaveShortcuts(draft) = jobs.try_recv().expect("custom submission") else {
+            panic!("Missing custom duration")
+        };
+        assert_eq!(draft.replay_seconds, 600);
+        ui.set_shortcuts_pending(false);
+        choose(&ui, 741., 403., Key::Home);
+        let Job::SaveShortcuts(draft) = jobs.try_recv().expect("preset submission") else {
+            panic!("Missing preset")
+        };
+        assert_eq!(draft.fourth_seconds, 15);
+        assert_eq!(draft.replay_seconds, 600);
+
+        ui.set_shortcuts_pending(false);
+        let store = ui.global::<Store>();
+        store.set_settings_section(SettingsSection::Quality);
+        slint::platform::update_timers_and_animations();
+        ui.window().take_snapshot()?;
+        choose(&ui, 741., 520., Key::End);
+        ui.press_key("9");
+        ui.press_key("3");
+        ui.press_key(Key::Return);
+        let Job::Settings(edit) = jobs.try_recv().expect("custom buffer") else {
+            panic!("Missing buffer edit")
+        };
+        assert_eq!(
+            edit.1.replay_options.as_ref().unwrap().buffer_seconds,
+            Some(93)
+        );
+        assert_eq!(edit.1.replay_seconds, 30);
+        choose(&ui, 741., 520., Key::Home);
+        let Job::Settings(edit) = jobs.try_recv().expect("automatic buffer") else {
+            panic!("Missing automatic buffer edit")
+        };
+        assert_eq!(edit.1.replay_options.as_ref().unwrap().buffer_seconds, None);
         Ok(())
     }
 }

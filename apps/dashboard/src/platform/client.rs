@@ -446,6 +446,7 @@ fn decode_status(reply: serde_json::Value) -> Result<Status> {
     status.settings.trash_retention_days = status.trash_retention_days;
     status.settings.dashboard_hardware_acceleration = status.dashboard_hardware_acceleration;
     status.settings.preferences = status.preferences.take();
+    status.settings.replay_options = status.replay_options.take();
     status.settings.recording_options = status.recording_options;
     status.settings.encoding = status.encoding;
     Ok(status)
@@ -585,7 +586,7 @@ fn normalized_status_detects_independent_changes_from_legacy_replies() -> Result
         "screenshot_hotkey": "", "recording_options": {}, "encoding": {},
         "discord_presence": false, "discord_game": false, "start_clips_muted": false,
         "playback_volume": 0, "theme": "oled", "dashboard_hardware_acceleration": false,
-        "trash_retention_days": 0
+        "trash_retention_days": 0, "replay_options": {"buffer_seconds": 367}
     });
     for (field, value) in changes.as_object().unwrap() {
         let mut reply = legacy.clone();

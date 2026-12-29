@@ -70,7 +70,10 @@ def check_live_replay_length(portal):
     resize(1, alternate=4)
     wait_for(lambda: command("status")["capture"]["buffered_seconds"] == 4, "Replay did not grow")
     wait_for(lambda: command("status")["capture"]["frames"] >= frame + 100, "Session stalled")
-    assert "exceeds" in command("save", seconds=2, expect_error=True)
+    assert "exceeds" in command("save", seconds=5, expect_error=True)
+    before = set(library.rglob("Clip-*.mp4"))
+    command("save", seconds=2)
+    wait_for(lambda: set(library.rglob("Clip-*.mp4")) - before, "Missing shared-buffer replay")
     assert resize(3) == 3
     before = set(library.rglob("Clip-*.mp4"))
     command("save", seconds=3)

@@ -76,6 +76,7 @@ impl Engine {
         Status {
             game_presets: Some(std::mem::take(&mut settings.game_presets)),
             preferences: Some(settings.preferences.take().unwrap_or_default()),
+            replay_options: Some(settings.replay_options.take().unwrap_or_default()),
             pid: std::process::id(),
             discord_game: Some(settings.discord_game.take().unwrap_or(true)),
             discord_presence: Some(settings.discord_presence.take().unwrap_or(true)),
@@ -138,6 +139,10 @@ impl Engine {
             .preferences
             .or_else(|| self.settings.preferences.clone())
             .filter(|p| *p != Default::default());
+        next.replay_options = next
+            .replay_options
+            .or_else(|| self.settings.replay_options.clone())
+            .filter(|r| *r != Default::default());
         next.recording_options = next
             .recording_options
             .or(self.settings.recording_options)
@@ -166,12 +171,7 @@ impl Engine {
                 return Ok(());
             }
         }
-        tray::validate(
-            &next.save_hotkey,
-            &next.session_hotkey,
-            &next.bookmark_hotkey,
-            next.screenshot_hotkey.as_deref().unwrap_or_default(),
-        )?;
+        tray::bindings(&next)?;
         #[cfg(windows)]
         if let Some(window) = &self.selected_window {
             window.normalize(&mut next.target);
@@ -387,10 +387,7 @@ impl Engine {
                 return Ok(json!({"registered":true}));
             }
             Command::Save { seconds } => {
-                ensure!(
-                    seconds > 0 && seconds <= self.replay_length(),
-                    "Replay length exceeds configured buffer"
-                );
+                // The live run validates against the shared limit, including game overrides.
                 self.capture.save(seconds)?;
                 self.last = "Saving replay".into();
             }

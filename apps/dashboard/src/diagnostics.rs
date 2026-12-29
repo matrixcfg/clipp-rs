@@ -119,6 +119,7 @@ fn recorder(settings: &Settings, capture: &Value) -> String {
         let length = capture["effective_replay_seconds"]
             .as_u64()
             .unwrap_or(settings.replay_seconds.into());
+        let length = settings.replay_buffer_for(length as u32);
         if let Some(seconds) = capture["buffered_seconds"].as_u64().filter(|_| active) {
             let _ = writeln!(report, "Replay: {seconds} of {length} s buffered");
         } else {
@@ -143,12 +144,14 @@ fn recorder(settings: &Settings, capture: &Value) -> String {
 }
 
 fn snapshot() -> String {
-    let Some(status) = clipp_protocol::request(&clipp_protocol::Command::Status)
+    let Some(mut status) = clipp_protocol::request(&clipp_protocol::Command::Status)
         .ok()
         .and_then(|value| serde_json::from_value::<Status>(value).ok())
     else {
         return "Engine status unavailable\n".into();
     };
+    status.settings.replay_options = status.replay_options;
+    status.settings.preferences = status.preferences;
     let mut report = recorder(&status.settings, &status.capture);
     if let Some(encoding) = status.encoding {
         let _ = writeln!(report, "Codec: {:?}", encoding.format);
@@ -167,7 +170,7 @@ fn snapshot() -> String {
         level(&status.settings.desktop_audio, options.system_volume),
         level(&status.settings.microphone, options.mic_volume)
     );
-    if let Some(prefs) = status.preferences {
+    if let Some(prefs) = status.settings.preferences {
         if prefs.separate_tracks {
             report.push_str(", separate tracks");
         }

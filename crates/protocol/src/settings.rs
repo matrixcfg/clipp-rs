@@ -10,6 +10,8 @@ pub enum AppTheme {
 }
 
 pub const AUTO_GAME: &str = "game:auto";
+pub const MAX_REPLAY_SECONDS: u32 = 600;
+const DEFAULT_EXTRA_SECONDS: [u32; 2] = [300, 600];
 pub const DEFAULT_SCREENSHOT_HOTKEY: &str = "F7";
 
 fn valid_target(target: &str) -> bool {
@@ -59,6 +61,34 @@ impl RecordingOptions {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayShortcut {
+    pub key: String,
+    pub seconds: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReplayOptions {
+    /// An optional minimum. Bound actions can always extend the buffer.
+    pub buffer_seconds: Option<u32>,
+    // The first two shortcuts keep their original settings and wire format.
+    pub extra: [ReplayShortcut; 2],
+}
+
+impl Default for ReplayOptions {
+    fn default() -> Self {
+        Self {
+            buffer_seconds: None,
+            extra: DEFAULT_EXTRA_SECONDS.map(|seconds| ReplayShortcut {
+                key: String::new(),
+                seconds,
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
@@ -91,6 +121,8 @@ pub struct Settings {
     pub height: u32,
     pub bitrate_kbps: u32,
     pub replay_seconds: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_options: Option<ReplayOptions>,
     pub encoder: String,
     pub desktop_audio: String,
     pub microphone: String,
@@ -130,6 +162,7 @@ impl Default for Settings {
             height: 1080,
             bitrate_kbps: 20000,
             replay_seconds: 30,
+            replay_options: None,
             encoder: "auto".into(),
             desktop_audio: "default".into(),
             microphone: String::new(),
@@ -151,13 +184,42 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    pub fn replay_buffer_seconds(&self) -> u32 {
-        let alternate = self
+    pub fn alternate_replays(&self) -> [(&str, u32); 3] {
+        // Legacy settings use zero when a second length was never chosen.
+        let second = self
             .preferences
             .as_ref()
-            .filter(|p| !p.alternate_key.is_empty())
-            .map_or(0, |p| p.alternate_seconds);
-        self.replay_seconds.max(alternate)
+            .filter(|p| p.alternate_seconds > 0)
+            .map_or(("", 120), |p| {
+                (p.alternate_key.as_str(), p.alternate_seconds)
+            });
+        let [third, fourth] =
+            self.replay_options
+                .as_ref()
+                .map_or(DEFAULT_EXTRA_SECONDS.map(|s| ("", s)), |r| {
+                    r.extra
+                        .each_ref()
+                        .map(|action| (action.key.as_str(), action.seconds))
+                });
+        [second, third, fourth]
+    }
+
+    pub fn replay_buffer_seconds(&self) -> u32 {
+        self.replay_buffer_for(self.replay_seconds)
+    }
+
+    pub fn replay_buffer_for(&self, primary: u32) -> u32 {
+        let minimum = self
+            .replay_options
+            .as_ref()
+            .and_then(|r| r.buffer_seconds)
+            .unwrap_or(0);
+        self.alternate_replays()
+            .into_iter()
+            .filter(|(key, _)| !key.trim().is_empty())
+            .fold(primary.max(minimum), |length, (_, seconds)| {
+                length.max(seconds)
+            })
     }
 
     pub fn retention_days(&self) -> u32 {
@@ -223,7 +285,8 @@ impl Settings {
             }
             ensure!(
                 p.alternate_key.len() <= 64
-                    && p.alternate_seconds <= 300
+                    && !p.alternate_key.contains('\0')
+                    && p.alternate_seconds <= MAX_REPLAY_SECONDS
                     && (p.alternate_key.is_empty() || p.alternate_seconds > 0),
                 "Choose a valid second replay length"
             );
@@ -251,9 +314,25 @@ impl Settings {
             "Bitrate must be 500–100000 kb/s"
         );
         ensure!(
-            (1..=300).contains(&self.replay_seconds),
-            "Replay length must be 1–300 seconds"
+            (1..=MAX_REPLAY_SECONDS).contains(&self.replay_seconds),
+            "Replay length must be 1–{MAX_REPLAY_SECONDS} seconds"
         );
+        if let Some(options) = &self.replay_options {
+            ensure!(
+                options
+                    .buffer_seconds
+                    .is_none_or(|s| (1..=MAX_REPLAY_SECONDS).contains(&s)),
+                "Replay buffer must be automatic or 1–{MAX_REPLAY_SECONDS} seconds"
+            );
+            for action in &options.extra {
+                ensure!(
+                    action.key.len() <= 64
+                        && !action.key.contains('\0')
+                        && (1..=MAX_REPLAY_SECONDS).contains(&action.seconds),
+                    "Choose a valid replay shortcut and a length of 1–{MAX_REPLAY_SECONDS} seconds"
+                );
+            }
+        }
         ensure!(
             matches!(
                 self.encoder.as_str(),
@@ -285,6 +364,66 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_enabled_actions_extend_the_shared_buffer() {
+        let mut settings = Settings::default();
+        assert_eq!(
+            (settings.save_hotkey.as_str(), settings.replay_seconds),
+            ("F8", 30)
+        );
+        assert_eq!(
+            settings.alternate_replays(),
+            [("", 120), ("", 300), ("", 600)]
+        );
+        assert_eq!(settings.replay_buffer_seconds(), 30);
+        settings.replay_options = Some(ReplayOptions::default());
+        settings.preferences = Some(Preferences {
+            alternate_key: "Shift+F8".into(),
+            alternate_seconds: 127,
+            ..Default::default()
+        });
+        settings.save_hotkey.clear();
+        settings.replay_options.as_mut().unwrap().buffer_seconds = Some(43);
+        assert_eq!(settings.replay_buffer_seconds(), 127);
+        settings.replay_options.as_mut().unwrap().extra[1].key = "Alt+F8".into();
+        assert_eq!(settings.replay_buffer_seconds(), 600);
+        settings.replay_options.as_mut().unwrap().extra[1]
+            .key
+            .clear();
+        settings.preferences.as_mut().unwrap().alternate_key.clear();
+        assert_eq!(settings.replay_buffer_seconds(), 43);
+        settings.replay_seconds = 58;
+        assert_eq!(settings.replay_buffer_seconds(), 58);
+    }
+
+    #[test]
+    fn replay_durations_are_bounded_including_custom_and_unassigned_actions() {
+        for seconds in [0, 1, 299, 301, 599, 600, 601, u32::MAX] {
+            let valid = (1..=600).contains(&seconds);
+            let mut s = Settings {
+                replay_seconds: seconds,
+                ..Default::default()
+            };
+            assert_eq!(s.validate().is_ok(), valid);
+            s.replay_seconds = 30;
+            s.preferences = Some(Preferences {
+                alternate_key: "F9".into(),
+                alternate_seconds: seconds,
+                ..Default::default()
+            });
+            assert_eq!(s.validate().is_ok(), valid);
+            s.preferences = None;
+            s.replay_options.get_or_insert_default().buffer_seconds = Some(seconds);
+            assert_eq!(s.validate().is_ok(), valid);
+            s.replay_options.as_mut().unwrap().buffer_seconds = None;
+            for index in 0..2 {
+                s.replay_options.as_mut().unwrap().extra[index].seconds = seconds;
+                assert_eq!(s.validate().is_ok(), valid);
+                s.replay_options.as_mut().unwrap().extra[index].seconds = 60;
+            }
+        }
+    }
 
     #[test]
     fn named_displays_are_bounded_linux_targets() {

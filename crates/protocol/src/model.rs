@@ -60,6 +60,8 @@ pub struct Status {
     pub game_presets: Option<Vec<crate::GamePreset>>,
     #[serde(default)]
     pub preferences: Option<crate::Preferences>,
+    #[serde(default)]
+    pub replay_options: Option<crate::ReplayOptions>,
     pub pid: u32,
     pub settings: Settings,
     #[serde(default)]

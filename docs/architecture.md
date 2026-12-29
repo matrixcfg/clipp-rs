@@ -82,9 +82,18 @@ contains the video format, performance preference, AAC rate and microphone
 filter. The optional `theme` and `dashboard_hardware_acceleration` fields identify
 dashboard preferences. Configure accepts these fields inside `settings`.
 Omitted fields keep their saved values.
+The optional `replay_options` block carries the buffer minimum and the two
+additional replay actions. The first two retain their original settings fields.
 This keeps the strict `status.settings` schema readable by older dashboards.
 
 ## Capture and replay
+
+The engine registers all four replay actions. The Clip button and first
+shortcut use the active game's clip length or the global default. One run
+retains the longest of that length, the bound extra actions and the optional
+buffer minimum. A settings change updates the live retention limit. The next
+tick pins pending saves before pruning. Increasing the limit cannot restore
+segments already pruned.
 
 ### Windows
 

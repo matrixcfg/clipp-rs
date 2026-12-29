@@ -21,7 +21,7 @@ pub(crate) enum Event {
     PendingHotkey(Box<Event>, std::sync::Arc<std::sync::OnceLock<bool>>),
     Save,
     SaveAndBookmark,
-    AlternateReplay,
+    AlternateReplay(usize),
     Toggle,
     Bookmark,
     Screenshot,
@@ -295,12 +295,9 @@ pub(crate) fn run() -> Result<()> {
         .screenshot_hotkey
         .get_or_insert_with(|| DEFAULT_SCREENSHOT_HOTKEY.to_owned());
     if let Err(e) = tray.bind(&settings) {
-        // A newly introduced F7 binding must never block legacy recording shortcuts.
-        if settings
-            .screenshot_hotkey
-            .as_ref()
-            .is_some_and(|key| !key.is_empty())
-        {
+        // Retry only for a conflicting saved chord. Windows already kept every
+        // available binding when a different application owned a shortcut.
+        if tray::bindings(&settings).is_err() {
             let screenshot = settings.screenshot_hotkey.replace(String::new());
             if tray.bind(&settings).is_err() {
                 settings.screenshot_hotkey = screenshot;
@@ -410,16 +407,13 @@ pub(crate) fn run() -> Result<()> {
                     Event::Save => engine.command(Command::Save {
                         seconds: engine.replay_length(),
                     }),
-                    Event::AlternateReplay => engine
-                        .capture
-                        .save(
-                            engine
-                                .settings
-                                .preferences
-                                .as_ref()
-                                .map_or(0, |p| p.alternate_seconds),
-                        )
-                        .map(|_| serde_json::Value::Null),
+                    Event::AlternateReplay(index) => {
+                        let (key, seconds) = engine.settings.alternate_replays()[index];
+                        if key.trim().is_empty() {
+                            continue;
+                        }
+                        engine.command(Command::Save { seconds })
+                    }
                     Event::Bookmark => engine.command(Command::Bookmark),
                     Event::Screenshot => engine.command(Command::Screenshot),
                     Event::Toggle if state.recording => engine.command(Command::StopSession),
