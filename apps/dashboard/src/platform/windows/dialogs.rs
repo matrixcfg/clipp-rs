@@ -22,6 +22,47 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, w};
 
+fn file_data(path: &Path) -> Result<windows::Win32::System::Com::IDataObject> {
+    use windows::Win32::UI::Shell::{BHID_DataObject, SHCreateItemFromParsingName};
+    let path = wide(path.as_os_str());
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None)?;
+        Ok(item.BindToHandler(None, &BHID_DataObject)?)
+    }
+}
+
+pub fn drag_file(ui: &Dashboard, path: &Path) -> Result<()> {
+    use slint::ComponentHandle;
+    use windows::Win32::{
+        System::Ole::DROPEFFECT_COPY,
+        UI::{
+            Input::KeyboardAndMouse::{GetCapture, ReleaseCapture},
+            Shell::SHDoDragDrop,
+        },
+    };
+    let data = file_data(path)?;
+    let weak = ui.as_weak();
+    // Let Slint paint the source before entering the shell's drag loop.
+    slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let Ok(window) = hwnd(&ui) else { return };
+        let result = unsafe {
+            if GetCapture() != window {
+                return;
+            }
+            let _ = ReleaseCapture();
+            SHDoDragDrop(Some(window), &data, None, DROPEFFECT_COPY)
+        };
+        // The shell consumed the button release.
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerExited);
+        if result.is_err() {
+            crate::app::message(&ui, "Couldn’t drag the file. Try again.");
+        }
+    });
+    Ok(())
+}
+
 pub fn game_executable(ui: &Dashboard) -> Result<Option<PathBuf>> {
     pick_path(ui, false)
 }

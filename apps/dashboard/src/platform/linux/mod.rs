@@ -1,4 +1,5 @@
 pub(crate) mod dialogs;
+pub(crate) mod drag;
 pub(crate) mod frame;
 mod instance;
 pub(crate) mod microphone;
