@@ -7,8 +7,9 @@ use crate::capture::{
 use anyhow::Result;
 use clipp_protocol::{
     APPLICATION_AUDIO, ApplicationAudio, AudioTracks, MAX_AUDIO_TRACKS, Preferences, Settings,
+    media::media_command,
 };
-use std::{path::Path, process::Command, ptr, sync::mpsc, time::Instant};
+use std::{path::Path, ptr, sync::mpsc, time::Instant};
 
 // Use a child for the native HLS writer's relative filenames. No device,
 // desktop, microphone or running application is opened.
@@ -43,7 +44,7 @@ fn multitrack_replay_survives_recovery() -> Result<()> {
     let root = tempfile::tempdir()?;
     let run = root.path().join("run");
     std::fs::create_dir(&run)?;
-    let status = Command::new(std::env::current_exe()?)
+    let status = media_command(&std::env::current_exe()?)
         .current_dir(&run)
         .env("CLIPP_AUDIO_TEST_CHILD", "1")
         .arg("multitrack_replay_survives_recovery")
@@ -54,7 +55,7 @@ fn multitrack_replay_survives_recovery() -> Result<()> {
     job.recover(&run, Instant::now())?;
     let (path, _) = spool::export(&job.dir, &tools, root.path())?;
     for (track, hz) in [(0, 800), (1, 400), (2, 600), (3, 0), (10, 800)] {
-        let out = Command::new(tools.join("ffmpeg.exe"))
+        let out = media_command(&tools.join("ffmpeg.exe"))
             .args(["-v", "error", "-i"])
             .arg(&path)
             .args([
@@ -73,7 +74,12 @@ fn multitrack_replay_survives_recovery() -> Result<()> {
                 "-",
             ])
             .output()?;
-        assert!(out.status.success());
+        assert!(
+            out.status.success(),
+            "track {track}, {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert_eq!(out.stdout.len(), 64000);
         let samples: Vec<_> = out
             .stdout
