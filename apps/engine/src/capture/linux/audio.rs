@@ -1,20 +1,36 @@
 //! Pin recording devices and output monitors through libpulse, then mix
 //! their PCM streams in FFmpeg without changing desktop routing.
 use anyhow::{Result, ensure};
-use clipp_protocol::Settings;
-use std::process::Command;
+use clipp_protocol::{APPLICATION_AUDIO, Choice, Settings};
+use std::{
+    path::PathBuf,
+    process::Command,
+    sync::{Arc, Mutex},
+};
 
+mod applications;
 mod client;
 mod devices;
 mod stream;
-pub(super) use devices::{Inputs, choices};
+pub(super) use devices::Inputs;
 pub(super) use stream::Track;
 
+pub(super) type Game = Arc<Mutex<Option<PathBuf>>>;
+
+pub(super) fn choices() -> (Vec<Choice>, Vec<Choice>, Vec<Choice>) {
+    let (mut output, mics) = devices::choices();
+    let apps = applications::choices()
+        .inspect(|_| {
+            output.push(Choice {
+                id: APPLICATION_AUDIO.into(),
+                label: "Specific applications".into(),
+            });
+        })
+        .unwrap_or_default();
+    (output, mics, apps)
+}
+
 pub(super) fn prepare(settings: &Settings) -> Result<Inputs> {
-    ensure!(
-        settings.desktop_audio != clipp_protocol::APPLICATION_AUDIO,
-        "Application-only audio is unavailable. Select an output or turn off system audio"
-    );
     ensure!(
         settings
             .preferences
@@ -22,7 +38,12 @@ pub(super) fn prepare(settings: &Settings) -> Result<Inputs> {
             .is_none_or(|p| p.talk_key == 0),
         "Push to talk requires a supported input binding"
     );
-    Inputs::open(&settings.desktop_audio, &settings.microphone)
+    let output = if settings.desktop_audio == APPLICATION_AUDIO {
+        ""
+    } else {
+        &settings.desktop_audio
+    };
+    Inputs::open(output, &settings.microphone)
 }
 
 pub(super) fn configure(
@@ -33,25 +54,39 @@ pub(super) fn configure(
     let mut tracks = Vec::new();
     let output = devices.output.as_ref();
     let mic = devices.microphone.as_ref();
-    if output.is_none() && mic.is_none() {
+    let apps = settings.desktop_audio == APPLICATION_AUDIO;
+    if !apps && output.is_none() && mic.is_none() {
         cmd.args(["-map", "0:v:0", "-an"]);
         return Ok(tracks);
     }
     let encoding = settings.encoding.unwrap_or_default();
     let options = settings.recording_options.unwrap_or_default();
-    let separate = settings
-        .preferences
-        .as_ref()
-        .is_some_and(|p| p.audio_tracks != clipp_protocol::AudioTracks::Mixed);
+    let layout = crate::capture::tracks::layout(settings);
+    let separate = layout.len() > 1;
     let mut chains = Vec::new();
     let mut mix = String::new();
+    let mut inputs = 0;
+    if apps {
+        let (worker, slots) = applications::attach(cmd, settings, devices.game.clone())?;
+        tracks.push(worker);
+        for label in slots {
+            inputs += 1;
+            let mut chain = format!("[{inputs}:a]aformat=channel_layouts=stereo");
+            if separate && !label.is_empty() {
+                chain.push_str(&format!(",asplit=2[{label}]"));
+            }
+            chain.push_str(&format!("[appmix{inputs}]"));
+            chains.push(chain);
+            mix.push_str(&format!("[appmix{inputs}]"));
+        }
+    }
     for (name, device, gain) in [
         ("system", output, options.system_volume),
         ("mic", mic, options.mic_volume),
     ] {
         let Some(source) = device else { continue };
         tracks.push(Track::attach(cmd, name, source)?);
-        let inputs = tracks.len();
+        inputs += 1;
         let mut chain = format!("[{inputs}:a]aresample=48000:async=1000:first_pts=0");
         if name == "mic" {
             if options.mono_mic {
@@ -71,17 +106,19 @@ pub(super) fn configure(
         chains.push(chain);
         mix.push_str(&format!("[{name}mix]"));
     }
-    if separate && tracks.len() == 1 {
+    use crate::capture::tracks::Track as Output;
+    if layout.contains(&Output::System) && inputs == 1 {
         // Keep the disabled track silent and exactly as long as the input.
         // All pipes now end on stop, so FFmpeg can drain without -shortest
         // buffering live audio while it waits for the next video frame.
-        let off = if output.is_some() { "mic" } else { "system" };
+        let off = if output.is_some() || apps {
+            "mic"
+        } else {
+            "system"
+        };
         chains.push(format!("{mix}asplit=2[mix][mute];[mute]volume=0[{off}]"));
     } else {
-        chains.push(format!(
-            "{mix}amix=inputs={}:normalize=0[mix]",
-            tracks.len()
-        ));
+        chains.push(format!("{mix}amix=inputs={inputs}:normalize=0[mix]"));
     }
     cmd.args([
         "-filter_complex",
@@ -91,8 +128,15 @@ pub(super) fn configure(
         "-map",
         "[mix]",
     ]);
-    if separate {
-        cmd.args(["-map", "[system]", "-map", "[mic]"]);
+    for track in layout.iter().skip(1) {
+        let label = match track {
+            Output::Microphone => "mic".into(),
+            Output::System => "system".into(),
+            Output::Game => "game".into(),
+            Output::Application(i) => format!("app{i}"),
+            Output::Mix => unreachable!(),
+        };
+        cmd.args(["-map", &format!("[{label}]")]);
     }
     cmd.args([
         "-c:a",
@@ -116,13 +160,7 @@ mod tests {
             desktop_audio: clipp_protocol::APPLICATION_AUDIO.into(),
             ..Default::default()
         };
-        let message = prepare(&settings)
-            .err()
-            .expect("application audio rejected")
-            .to_string();
-        assert!(
-            message.starts_with("Application-only audio is unavailable"),
-            "{message}"
-        );
+        let inputs = prepare(&settings).unwrap();
+        assert!(inputs.output.is_none() && inputs.microphone.is_none());
     }
 }

@@ -11,7 +11,7 @@ import tempfile
 
 
 @contextmanager
-def tone(sink, frequency):
+def tone(sink, frequency, executable="pacat"):
     # A finite file bounds playback even if the test runner exits unexpectedly.
     second = array("h", (int(4000 * sin(tau * frequency * i / 48000)) for i in range(48000)))
     with tempfile.TemporaryFile() as samples:
@@ -19,7 +19,8 @@ def tone(sink, frequency):
             samples.write(second)
         samples.seek(0)
         with sp.Popen(["pacat", "--playback", "--raw", "--rate=48000", "--channels=1",
-                       "--format=s16le", "--latency-msec=50", "--device", sink], stdin=samples) as player:
+                       "--format=s16le", "--latency-msec=50", "--device", sink],
+                      executable=executable, stdin=samples) as player:
             try:
                 yield
             finally:
@@ -97,3 +98,27 @@ def check_tracks(video, off=None):
     else:
         assert mix[1] * 8 < mix[0], levels
     print(f"{video.name.split('-')[0]} track levels at 400 and 1200 Hz: {levels}")
+
+
+def check_app_tracks(video, streams, mic, restart):
+    names = ["Recording mix", "Game"] + (["Microphone"] if mic else []) + ["Chat", "Music"]
+    assert [s["tags"]["handler_name"] for s in streams[1:]] == names, streams
+    expected = [[600, 800, 1000] + ([1200] if mic else []), []]
+    if mic:
+        expected.append([1200])
+    expected += [[600, 800], [1000]]
+    for i, (stream, tones) in enumerate(zip(streams[1:], expected)):
+        assert stream["codec_name"] == "aac" and stream["channels"] == 2
+        assert stream["disposition"]["default"] == int(i == 0)
+        assert abs(float(stream["duration"]) - float(streams[0]["duration"])) < 0.25, stream
+        raw = sp.check_output(["ffmpeg", "-v", "error", "-nostdin", "-i", video,
+                               "-map", f"0:a:{i}", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"])
+        samples = memoryview(raw).cast("h")
+        # 400 Hz is playing on the very same output but was never selected.
+        levels = {f: round(peak(samples, f)) for f in (400, 600, 800, 1000, 1200)}
+        print(video.name.split("-")[0], names[i], levels, flush=True)
+        for f, level in levels.items():
+            assert level > 350 if f in tones else level < 150, (names[i], levels)
+        if restart and names[i] == "Music":
+            assert peak(samples[:12000], 1000) > 350 and peak(samples[-12000:], 1000) > 350
+            assert min(peak(samples[n:n+4000], 1000) for n in range(12000, len(samples)-12000, 2000)) < 100

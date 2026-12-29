@@ -37,11 +37,15 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
         let store = ui.global::<crate::Store>();
         let mut apps: Vec<_> = store.get_audio_apps().iter().collect();
         let path = p.to_string_lossy();
-        if apps.iter().any(|a| a.path.eq_ignore_ascii_case(&path)) {
+        let key = clipp_protocol::executable_key(p);
+        if apps
+            .iter()
+            .any(|a| clipp_protocol::executable_key(a.path.as_str().as_ref()) == key)
+        {
             message(ui, "This application is already in the audio mix.");
             return;
         }
-        if apps.len() >= 8 {
+        if apps.len() >= clipp_protocol::MAX_AUDIO_APPLICATIONS {
             message(ui, "Remove an application before adding another.");
             return;
         }

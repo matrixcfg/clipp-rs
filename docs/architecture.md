@@ -123,7 +123,10 @@ This keeps the strict `status.settings` schema readable by older dashboards.
    receives BGRx video over stdin. The [audio backend](../apps/engine/src/capture/linux/audio/stream.rs)
    opens each selected device directly through libpulse and feeds stereo PCM
    over a private socket. It disables stream moves and checks the device name
-   and index before forwarding samples. Losing a device stops capture. Encoder
+   and index before forwarding samples. Losing a device stops capture.
+   [Application capture](../apps/engine/src/capture/linux/audio/applications.rs)
+   monitors individual sink inputs on their output monitors, matches local
+   process trees and writes fixed stereo slots on one clock. Encoder
    progress drives the same controller as on Windows.
 3. **Publish and drain.** FFmpeg renames complete one-second segments into the
    shared spool. H.264 uses MPEG-TS. HEVC and AV1 use fragmented MP4 with an

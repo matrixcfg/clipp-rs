@@ -49,6 +49,7 @@ pub(in crate::capture) struct Encoder {
     pub name: String,
     pub(super) input: Arc<Input>,
     audio: Vec<audio::Track>,
+    game: audio::Game,
     writer: Option<thread::JoinHandle<Result<()>>>,
     stop: mpsc::Sender<()>,
 }
@@ -80,15 +81,21 @@ fn feed(input: Arc<Input>, mut pipe: ChildStdin, fps: u32, stop: Receiver<()>) -
 }
 
 impl Encoder {
+    pub fn set_audio_game(&self, exe: Option<std::path::PathBuf>) {
+        *self.game.lock().unwrap() = exe;
+    }
+
     pub fn spawn(
         dir: &Path,
         settings: &Settings,
         prepared: &Prepared,
         name: &str,
-        _game: Option<&Path>,
+        initial_game: Option<&Path>,
     ) -> Result<Self> {
         let path = clipp_protocol::media::media_dir()?.join("ffmpeg");
         let input = &prepared.video;
+        let game = prepared.audio.game.clone();
+        *game.lock().unwrap() = initial_game.map(Path::to_owned);
         let (mut cmd, audio) =
             encoding::command(&path, &input.snapshot(), settings, &prepared.audio, name)?;
         let mut child = cmd
@@ -111,6 +118,7 @@ impl Encoder {
             name: name.into(),
             input: input.clone(),
             audio,
+            game,
             writer: None,
             stop,
         };
