@@ -32,6 +32,7 @@ impl Client {
     }
 
     pub fn wait<T: ?Sized>(&mut self, mut operation: Operation<T>) -> Result<()> {
+        self.deadline = Instant::now() + Duration::from_secs(2);
         while operation.get_state() == State::Running {
             if let Err(error) = self.discover() {
                 if operation.get_state() == State::Running {
@@ -53,8 +54,13 @@ impl Client {
     }
 
     pub fn poll(&mut self) -> Result<()> {
+        self.poll_for(Duration::from_millis(50))
+    }
+
+    pub fn poll_for(&mut self, timeout: Duration) -> Result<()> {
         // Bound the wait even if a server stops sending data during shutdown.
-        self.mainloop.prepare(Some(MicroSeconds(50_000)))?;
+        self.mainloop
+            .prepare(Some(MicroSeconds(timeout.as_micros() as u64)))?;
         self.mainloop.poll()?;
         self.mainloop.dispatch()?;
         ensure!(

@@ -45,7 +45,12 @@ pub(super) fn sources(
     })
 }
 
-pub(super) fn prepare(tools: &Path, selector: Selector, _settings: &Settings) -> Result<Selector> {
+pub(super) fn prepare(tools: &Path, selector: Selector, settings: &Settings) -> Result<Selector> {
+    ensure!(
+        settings.desktop_audio != clipp_protocol::APPLICATION_AUDIO
+            || desktop::build_number()? >= 20348,
+        "Application audio requires Windows build 20348 or later"
+    );
     let tool = tools.join(clipp_protocol::media::executable("ffmpeg"));
     ensure!(
         tool.is_file()

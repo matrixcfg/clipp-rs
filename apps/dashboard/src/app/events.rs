@@ -11,15 +11,19 @@ use clipp_protocol::{Clip, Command, TrashAction};
 use slint::ComponentHandle;
 use std::{cell::RefCell, ffi::OsStr, rc::Rc};
 
-fn export_details(clip: &Clip) -> (String, String, bool) {
-    let screenshot = clip.kind == "screenshot";
-    let name = export_name(&clip.title, clip.created_ms, screenshot);
-    (clip.id.clone(), name, screenshot)
+fn export_details(clip: &Clip) -> (String, String, &'static str) {
+    let ext = if clip.kind == "screenshot" {
+        "png"
+    } else {
+        "mp4"
+    };
+    let name = export_name(&clip.title, clip.created_ms, ext);
+    (clip.id.clone(), name, ext)
 }
 
-fn export_clip(app: &RefCell<App>, ui: &Dashboard, details: (String, String, bool)) {
-    let (id, name, screenshot) = details;
-    match dialogs::export_destination(ui, OsStr::new(&name), screenshot) {
+fn export_clip(app: &RefCell<App>, ui: &Dashboard, details: (String, String, &str)) {
+    let (id, name, ext) = details;
+    match dialogs::export_destination(ui, OsStr::new(&name), ext) {
         Ok(Some(path)) => app.borrow().request(ui, Command::Export { id, path }),
         Ok(None) => {}
         Err(error) => message(
@@ -37,11 +41,15 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
         let store = ui.global::<crate::Store>();
         let mut apps: Vec<_> = store.get_audio_apps().iter().collect();
         let path = p.to_string_lossy();
-        if apps.iter().any(|a| a.path.eq_ignore_ascii_case(&path)) {
+        let key = clipp_protocol::executable_key(p);
+        if apps
+            .iter()
+            .any(|a| clipp_protocol::executable_key(a.path.as_str().as_ref()) == key)
+        {
             message(ui, "This application is already in the audio mix.");
             return;
         }
-        if apps.len() >= 8 {
+        if apps.len() >= clipp_protocol::MAX_AUDIO_APPLICATIONS {
             message(ui, "Remove an application before adding another.");
             return;
         }

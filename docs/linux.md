@@ -51,6 +51,17 @@ system audio selector. If a selected device disconnects, capture stops and
 the recorder saves the completed part of the session. Reconnect the device
 or choose another input before starting again.
 
+With a local PulseAudio or PipeWire-Pulse server, choose **Specific applications**
+to include only selected playback streams. Pick a running app or its executable.
+For a Steam game, select the game executable itself. On X11, **Include game
+audio** follows the recognized game, including Proton games whose Windows
+executable resolves to a local file. On Wayland, select the app explicitly
+because the sharing portal does not identify a game process.
+
+**Per application** keeps each selected app on its own track. Multiple streams
+from one app share that track. Unavailable or unidentifiable applications stay
+silent. Use **Keep all tracks** when trimming to preserve the separate tracks.
+
 | Feature | Wayland | X11 |
 | --- | --- | --- |
 | Display | Pick one display in the ScreenCast dialog. | Pick a monitor in Capture settings. |
@@ -79,7 +90,7 @@ In [Video & replay](images/linux-video.png), **Automatic** tries available
 NVIDIA NVENC and VA-API encoders before software.
 Start with H.264 and a lower resolution if recording falls behind. HEVC and
 AV1 require corresponding FFmpeg encoders and GStreamer decoders. This preview
-records SDR. Application-only audio, push to talk and HDR are unavailable.
+records SDR. Push to talk and HDR are unavailable.
 
 On Wayland, **Record mouse cursor** includes the pointer when the desktop
 can embed it in the video. A desktop that sends the pointer separately

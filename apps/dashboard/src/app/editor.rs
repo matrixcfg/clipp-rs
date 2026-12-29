@@ -1,5 +1,7 @@
 mod copy_tick;
+mod mixer;
 mod output;
+mod preview;
 mod retry;
 pub(super) use output::Output;
 pub(super) use retry::Retry;
@@ -11,11 +13,32 @@ use crate::{
     platform::filmstrip::{self, Filmstrip, Info, Sample},
 };
 use anyhow::Result;
-use clipp_protocol::MAX_EDIT_TITLE_CHARS;
+use clipp_protocol::{EditAudio, MAX_EDIT_TITLE_CHARS};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{cell::RefCell, rc::Rc};
 
 type Frames = Rc<VecModel<slint::Image>>;
+
+#[test]
+fn all_tracks_precedes_no_audio_only_for_multitrack_clips() {
+    assert_eq!(audio_selection(0, 0), None);
+    assert_eq!(audio_selection(0, 1), Some(EditAudio::Track(0)));
+    assert_eq!(audio_selection(1, 1), None);
+    assert_eq!(audio_selection(10, 11), Some(EditAudio::Track(10)));
+    assert_eq!(audio_selection(11, 11), Some(EditAudio::All));
+    assert_eq!(audio_selection(12, 11), None);
+}
+
+fn audio_selection(index: i32, count: usize) -> Option<EditAudio> {
+    let index = usize::try_from(index).ok()?;
+    if index < count {
+        Some(EditAudio::Track(index.try_into().ok()?))
+    } else if count > 1 && index == count {
+        Some(EditAudio::All)
+    } else {
+        None
+    }
+}
 
 pub(super) struct Session {
     strip: Option<Filmstrip>,
@@ -23,6 +46,7 @@ pub(super) struct Session {
     cache: std::collections::VecDeque<((u64, u64), Frames)>,
     frames: Rc<VecModel<slint::Image>>,
     info: Option<Info>,
+    pub(super) preview: Option<preview::Preview>,
     range: Range,
     pending_scrub: bool,
     view: (u64, u64),
@@ -170,6 +194,7 @@ impl App {
             range,
             pending_scrub: false,
             info: None,
+            preview: None,
             frames: Rc::new(VecModel::from(vec![poster; filmstrip::CELLS])),
             view: (0, duration),
         };
@@ -180,6 +205,9 @@ impl App {
         editor.set_quality(1);
         editor.set_size_index(0);
         editor.set_custom_size("25".into());
+        editor.set_mixer_open(false);
+        editor.set_adjusted(false);
+        editor.set_faders(Default::default());
         editor.set_track(0);
         editor.set_tracks(Default::default());
         editor.set_active(true);
@@ -188,10 +216,11 @@ impl App {
     }
 
     pub(super) fn close_editor(&mut self, ui: &Dashboard) {
-        let Some(edit) = self.editor.take() else {
+        let Some(mut edit) = self.editor.take() else {
             return;
         };
         let editor = ui.global::<Editor>();
+        edit.preview = None;
         self.editor_retry.close_editor(edit.range.cursor);
         if ui.get_playback_ready()
             && let (Some(info), Some(player)) = (edit.info, &mut self.player)
@@ -274,9 +303,11 @@ impl App {
                         .audio
                         .iter()
                         .map(|(_, name)| slint::SharedString::from(name.as_str()))
+                        .chain((info.audio.len() > 1).then(|| "Keep all tracks".into()))
                         .chain(["No audio".into()])
                         .collect::<Vec<_>>();
                     editor.set_tracks(ModelRc::new(VecModel::from(tracks)));
+                    mixer::reset(&editor, &info);
                     edit.range.frame = info.frame_us;
                     edit.info = Some(info);
                     edit.show_view(&editor);
@@ -502,6 +533,12 @@ impl App {
     }
 
     fn listen(&mut self, ui: &Dashboard, index: i32) {
+        if let Some(edit) = &mut self.editor {
+            edit.preview = None;
+            if let Some(info) = &edit.info {
+                mixer::show_tracks(&ui.global::<Editor>(), info, index);
+            }
+        }
         if !ui.get_playback_ready() {
             return;
         }
@@ -519,14 +556,20 @@ impl App {
         info: &Info,
         index: i32,
     ) {
-        if player
-            .select_audio(info, index as usize, ui.get_muted())
-            .is_err()
-        {
+        let preview = if mixer::route(&ui.global::<Editor>(), info, index).is_some() {
+            info.audio.len()
+        } else {
+            match audio_selection(index, info.audio.len()) {
+                Some(EditAudio::All) => 0,
+                Some(EditAudio::Track(track)) => usize::from(track),
+                None => info.audio.len(),
+            }
+        };
+        if player.select_audio(info, preview, ui.get_muted()).is_err() {
             let _ = player.select_audio(info, info.audio.len(), true);
             message(
                 ui,
-                "Windows can’t preview this track. The export will use your selection.",
+                "The player can’t preview this track. The export will use your selection.",
             );
         }
     }
@@ -598,6 +641,13 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
     on!(on_preview, |app, ui| app
         .borrow_mut()
         .preview_edit(&ui, true));
+    on!(on_adjust, |app, ui, i, level| app
+        .borrow_mut()
+        .adjust(&ui, Some((i, Some(level)))));
+    on!(on_mute, |app, ui, i| app
+        .borrow_mut()
+        .adjust(&ui, Some((i, None))));
+    on!(on_reset_mix, |app, ui| app.borrow_mut().adjust(&ui, None));
     on!(on_listen, |app, ui, index| app
         .borrow_mut()
         .listen(&ui, index));
@@ -607,7 +657,9 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
             title: ui.global::<Editor>().get_title().trim().into()
         }
     ));
-    on!(on_export_mp4, |app, ui| output::export(app, &ui));
+    on!(on_export_file, |app, ui, ext| output::export(
+        app, &ui, &ext
+    ));
     on!(on_copy, |app, ui| app
         .borrow_mut()
         .render_edit(&ui, clipp_protocol::EditOutput::Clipboard));
@@ -620,6 +672,174 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_mixer_uses_clip_levels_and_only_edits_the_render_request() -> Result<()> {
+        use std::sync::mpsc;
+        let ui = crate::test_dashboard()?;
+        let (tx, jobs) = mpsc::sync_channel(2);
+        let app = crate::app::bind_dashboard(&ui, None, tx, mpsc::channel().1);
+        let store = ui.global::<Store>();
+        ui.window().set_size(slint::LogicalSize::new(1170., 800.));
+        ui.set_connected(true);
+        ui.set_player_open(true);
+        ui.set_playback_ready(true);
+        store.set_playback_has_audio(true);
+        store.set_playback_rate(1.);
+        let image = if let Some(frame) = std::env::var_os("CLIPP_TEST_EDITOR_FRAME") {
+            slint::Image::load_from_path(std::path::Path::new(&frame))?
+        } else {
+            slint::Image::default()
+        };
+        store.set_playback_frame(image.clone());
+        store.set_selected_clip(crate::ClipCard {
+            title: "Practice session".into(),
+            thumbnail: image,
+            ..Default::default()
+        });
+        app.borrow_mut().selected = Some(serde_json::from_value(serde_json::json!({
+            "id": "test", "title": "Practice session", "kind": "clip",
+            "path": "", "duration_ms": 18000, "created_ms": 0, "bytes": 0
+        }))?);
+        app.borrow_mut().start_editor(&ui, None, 4_000_000);
+        let editor = ui.global::<Editor>();
+        editor.set_ready(true);
+        editor.set_tracks(ModelRc::new(VecModel::from(
+            [
+                "Recording mix",
+                "Game",
+                "Microphone",
+                "Discord",
+                "Keep all tracks",
+                "No audio",
+            ]
+            .map(slint::SharedString::from)
+            .to_vec(),
+        )));
+        let info = Info {
+            frame_us: 33333.,
+            audio: ["Recording mix", "Game", "Microphone", "Discord"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| ((i + 1) as u32, name.into()))
+                .collect(),
+            mix: clipp_protocol::mixer::RecordedMix {
+                system: Some(100),
+                sources: [100, 90, 70]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, level)| clipp_protocol::mixer::Source {
+                        level,
+                        grouped: i != 1,
+                        pre_fader: true,
+                    })
+                    .collect(),
+            },
+            #[cfg(windows)]
+            streams: 5,
+        };
+        ui.show()?;
+        ui.window().take_snapshot()?;
+        // The switch stays in place but Mixer needs an audio source.
+        ui.move_and_click(1090., 227.);
+        assert!(!editor.get_mixer_open());
+        mixer::reset(&editor, &info);
+        app.borrow_mut().editor.as_mut().unwrap().info = Some(info);
+        ui.window().take_snapshot()?;
+        ui.move_and_click(1090., 227.);
+        assert!(editor.get_mixer_open());
+        // A pointer click should leave Space available for playback.
+        let played = Rc::new(std::cell::Cell::new(false));
+        let toggle = played.clone();
+        ui.on_play_toggle(move || toggle.set(true));
+        ui.press_key(" ");
+        assert!(played.get());
+        ui.window().take_snapshot()?;
+        // Cross from original playback to processed audio mid-drag. The
+        // next movement must update gain before pointer release.
+        use slint::platform::{PointerEventButton, WindowEvent};
+        let position = |x| slint::LogicalPosition::new(x, 368.);
+        let button = PointerEventButton::Left;
+        ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position: position(1002.),
+            button,
+        });
+        for (x, expected) in [(1043., 150), (1067., 180)] {
+            ui.window().dispatch_event(WindowEvent::PointerMoved {
+                position: position(x),
+            });
+            ui.window().take_snapshot()?;
+            assert!(mixer::levels(&editor)[0].abs_diff(expected) <= 3);
+        }
+        ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position: position(1067.),
+            button,
+        });
+        let adjusted = mixer::levels(&editor);
+        ui.move_and_click(972., 227.);
+        assert!(!editor.get_mixer_open());
+        assert!(editor.get_adjusted());
+        ui.window().dispatch_event(WindowEvent::PointerExited);
+        if let Some(path) = std::env::var_os("CLIPP_TEST_EDITOR_PNG") {
+            crate::save_snapshot(
+                std::path::Path::new(&path).with_extension("clip.png"),
+                &ui.window().take_snapshot()?,
+            )?;
+        }
+        ui.move_and_click(1090., 227.);
+        assert!(editor.get_mixer_open());
+        assert_eq!(mixer::levels(&editor), adjusted);
+        ui.window().dispatch_event(WindowEvent::PointerExited);
+        editor.invoke_reset_mix();
+        assert!(!editor.get_adjusted());
+        if let Some(path) = std::env::var_os("CLIPP_TEST_EDITOR_PNG") {
+            crate::save_snapshot(&path, &ui.window().take_snapshot()?)?;
+            ui.window().set_size(slint::LogicalSize::new(910., 640.));
+            crate::save_snapshot(
+                std::path::Path::new(&path).with_extension("small.png"),
+                &ui.window().take_snapshot()?,
+            )?;
+        }
+        assert_eq!(
+            editor.get_visible_faders().iter().collect::<Vec<_>>(),
+            [0, 1, 2, 4, 3]
+        );
+        editor.set_track(3);
+        editor.invoke_listen(3);
+        assert_eq!(
+            editor.get_visible_faders().iter().collect::<Vec<_>>(),
+            [0, 1, 4]
+        );
+        editor.set_track(0);
+        editor.invoke_listen(0);
+        assert_eq!(mixer::levels(&editor), [100, 100, 100, 90, 70]);
+        editor.invoke_adjust(4, 140);
+        editor.invoke_mute(3);
+        editor.set_track(5);
+        editor.invoke_listen(5);
+        assert!(editor.get_mixer_open());
+        assert_eq!(editor.get_visible_faders().row_count(), 0);
+        editor.set_track(0);
+        editor.invoke_listen(0);
+        assert_eq!(editor.get_visible_faders().row_count(), 5);
+        assert_eq!(mixer::levels(&editor), [100, 100, 100, 0, 140]);
+        editor.invoke_mute(3);
+        assert_eq!(mixer::levels(&editor)[3], 90);
+        editor.invoke_reset_mix();
+        assert_eq!(mixer::levels(&editor), [100, 100, 100, 90, 70]);
+        assert!(!editor.get_adjusted());
+        editor.invoke_adjust(0, 210);
+        editor.invoke_mute(4);
+        editor.set_track(4);
+        editor.invoke_copy();
+        let crate::platform::client::Job::Render(request, _) = jobs.try_recv()? else {
+            panic!()
+        };
+        assert_eq!(request.audio, Some(EditAudio::All));
+        assert_eq!(request.levels, [200, 100, 100, 90, 0]);
+        assert!(jobs.try_recv().is_err());
+        Ok(())
+    }
 
     fn range() -> Range {
         Range {
@@ -704,6 +924,7 @@ mod tests {
             edit.show_view(&editor);
             edit.info = Some(Info {
                 frame_us: edit.range.frame,
+                mix: Default::default(),
                 audio: vec![(1, "Game".into())],
                 #[cfg(windows)]
                 streams: 2,

@@ -226,6 +226,26 @@ pub(in crate::capture) struct WindowProcess {
 }
 
 impl WindowProcess {
+    pub(super) fn parent(&self) -> Option<u32> {
+        use std::io::Read;
+        let stat = openat(
+            &self.directory,
+            "stat",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        let mut data = String::new();
+        File::from(stat).take(4096).read_to_string(&mut data).ok()?;
+        // The parenthesized comm field can itself contain spaces and parentheses.
+        data.rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    }
+
     pub(in crate::capture) fn open(pid: u32) -> Option<Self> {
         let directory = File::open(format!("/proc/{pid}")).ok()?;
         Some(Self { directory, pid })

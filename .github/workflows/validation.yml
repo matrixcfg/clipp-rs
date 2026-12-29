@@ -171,6 +171,15 @@ jobs:
       - name: Record synthetic clips on a private X11 display
         if: github.event_name == 'pull_request'
         run: scripts/test-linux.sh
+      - name: Verify application isolation on private PipeWire-Pulse
+        if: github.event_name == 'pull_request'
+        run: |
+          sudo apt-get install -y --no-install-recommends pipewire-bin wireplumber
+          # Extract only the config. Installing pipewire-pulse would replace PulseAudio.
+          apt-get download pipewire-pulse
+          dpkg-deb -x pipewire-pulse_*.deb target/pulse
+          export CLIPP_TEST_PULSE_CONFIG="$PWD/target/pulse/usr/share/pipewire/pipewire-pulse.conf"
+          scripts/test-linux.sh --engine-only
       - name: Exercise both Linux packages without installing them
         if: github.event_name != 'pull_request'
         env:

@@ -95,8 +95,13 @@ export component AudioSettings inherits VerticalLayout {
                 current-index <=> Store.talk-index;
             }
         }
-        ToggleRow {
-            label: "Separate system and microphone tracks"; checked <=> Store.separate-tracks; last: true;
+        SettingRow {
+            label: "Audio tracks"; last: true;
+            SettingChoice {
+                accessible-label: "Audio tracks";
+                model: root.app-audio ? ["Mixed", "Separate", "Per application"] : ["Mixed", "Separate"];
+                current-index <=> Store.audio-track-mode;
+            }
         }
     }
 

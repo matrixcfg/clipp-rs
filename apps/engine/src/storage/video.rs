@@ -15,7 +15,11 @@ pub(super) enum VideoInput<'a> {
 }
 
 impl VideoInput<'_> {
-    fn attach(self, command: &mut Command) -> Result<&mut Command, String> {
+    fn attach<'a>(
+        self,
+        command: &'a mut Command,
+        formats: &str,
+    ) -> Result<&'a mut Command, String> {
         let path = match self {
             Self::Path(path) => path,
             #[cfg(unix)]
@@ -29,7 +33,7 @@ impl VideoInput<'_> {
                 Path::new("/dev/fd/0")
             }
         };
-        Ok(file_input(command, path, INPUT_FORMATS))
+        Ok(file_input(command, path, formats))
     }
 }
 
@@ -38,13 +42,36 @@ impl Library {
         self.probe_input(VideoInput::Path(path))
     }
 
-    pub(super) fn probe_input(&self, input: VideoInput<'_>) -> Result<VideoInfo, String> {
+    fn inspect(&self, input: VideoInput<'_>, formats: &str) -> Result<Probe, String> {
         let mut command = media_command(&self.ffprobe);
         command.args(["-v", "error", "-show_entries",
-            "format=format_name,duration:format_tags=clipp_game:stream=codec_type,codec_name,pix_fmt,duration:stream_disposition=attached_pic",
+            "format=format_name,duration:format_tags=clipp_game,clipp_mix_v1:stream=height,codec_type,codec_name,pix_fmt,duration,channels:stream_disposition=attached_pic,default:stream_tags=handler_name",
             "-of", "json"]);
-        let output = invoke(input.attach(&mut command)?, "FFprobe", QUICK_JOB)?;
-        let probed: Probe = checked(serde_json::from_slice(&output))?;
+        let output = invoke(input.attach(&mut command, formats)?, "FFprobe", QUICK_JOB)?;
+        checked(serde_json::from_slice(&output))
+    }
+
+    pub(super) fn verify_audio(
+        &self,
+        path: &Path,
+        codec: &str,
+        duration_ms: u64,
+    ) -> Result<(), String> {
+        let probe = self.inspect(VideoInput::Path(path), "wav,flac,mov")?;
+        if let [stream] = probe.streams.as_slice()
+            && stream.codec_type == "audio"
+            && stream.codec_name == codec
+            && stream.channels == Some(2)
+            && let Some(duration) = probe.format.duration.as_deref().and_then(seconds)
+            && (duration * 1000.0 - duration_ms as f64).abs() <= 125.0
+        {
+            return Ok(());
+        }
+        Err("Could not verify the exported audio. Try adjusting the selection.".into())
+    }
+
+    pub(super) fn probe_input(&self, input: VideoInput<'_>) -> Result<VideoInfo, String> {
+        let probed = self.inspect(input, INPUT_FORMATS)?;
         let video = probed
             .streams
             .iter()
@@ -63,7 +90,22 @@ impl Library {
             .and_then(seconds)
             .or_else(|| video.duration.as_deref().and_then(seconds))
             .ok_or("File has no valid video duration")?;
+        let audio: Vec<_> = probed
+            .streams
+            .iter()
+            .filter(|s| s.codec_type == "audio")
+            .collect();
+        let mix = clipp_protocol::mixer::RecordedMix::read(
+            probed.format.tags.clipp_mix_v1.as_deref(),
+            audio.len(),
+            audio
+                .first()
+                .and_then(|s| s.tags.handler_name.as_deref())
+                .unwrap_or_default(),
+        );
         Ok(VideoInfo {
+            mix,
+            height: video.height,
             game: probed
                 .format
                 .tags
@@ -76,11 +118,14 @@ impl Library {
                 .split(',')
                 .any(|name| name == "mov"),
             h264: video.codec_name == "h264" && video.pix_fmt.as_deref() == Some("yuv420p"),
-            audio_tracks: probed
-                .streams
-                .iter()
-                .filter(|s| s.codec_type == "audio")
-                .count(),
+            audio_tracks: audio
+                .into_iter()
+                .map(|s| AudioInfo {
+                    stereo: s.channels == Some(2),
+                    default: s.disposition.as_ref().is_some_and(|d| d.default != 0),
+                    name: s.tags.handler_name.clone().unwrap_or_default(),
+                })
+                .collect(),
             aac: probed
                 .streams
                 .iter()
@@ -108,7 +153,7 @@ impl Library {
             "2",
         ]);
         source
-            .attach(&mut command)?
+            .attach(&mut command, INPUT_FORMATS)?
             .args(["-map", "0:V:0", "-map", "0:a?", "-threads", "2"]);
         if info.h264 {
             command.args(["-c:v", "copy"]);
@@ -136,7 +181,11 @@ impl Library {
                 .saturating_mul(8)
                 .clamp(60, 12 * 3600),
         );
-        mp4_metadata(&mut command, info.game.as_deref());
+        mp4_metadata(
+            &mut command,
+            info.game.as_deref(),
+            info.mix.valid(info.audio_tracks.len()).then_some(&info.mix),
+        );
         invoke(command.args(["-f", "mp4"]).arg(staging), "FFmpeg", timeout)?;
         Ok(())
     }
@@ -207,30 +256,49 @@ struct Format {
 struct Tags {
     #[serde(alias = "CLIPP_GAME")]
     clipp_game: Option<String>,
+    clipp_mix_v1: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Stream {
+    height: Option<u32>,
     codec_type: String,
     #[serde(default)]
     codec_name: String,
     duration: Option<String>,
     pix_fmt: Option<String>,
     disposition: Option<Disposition>,
+    channels: Option<u32>,
+    #[serde(default)]
+    tags: StreamTags,
+}
+
+#[derive(Default, Deserialize)]
+struct StreamTags {
+    handler_name: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Disposition {
     attached_pic: u8,
+    default: u8,
+}
+
+pub(super) struct AudioInfo {
+    pub stereo: bool,
+    pub default: bool,
+    pub name: String,
 }
 
 pub(super) struct VideoInfo {
+    pub(super) mix: clipp_protocol::mixer::RecordedMix,
+    pub(super) height: Option<u32>,
     pub(super) game: Option<String>,
     pub(super) duration_ms: u64,
     pub(super) mov: bool,
     pub(super) h264: bool,
     pub(super) aac: bool,
-    pub(super) audio_tracks: usize,
+    pub(super) audio_tracks: Vec<AudioInfo>,
 }
 
 fn seconds(value: &str) -> Option<f64> {

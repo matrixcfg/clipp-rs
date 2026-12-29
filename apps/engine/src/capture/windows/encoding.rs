@@ -25,17 +25,7 @@ pub(super) struct WorkerConfig {
 
 impl WorkerConfig {
     pub fn new(settings: &Settings, target: Selector, device: &str, epoch: u128) -> Self {
-        let tracks = if settings.desktop_audio.is_empty() && settings.microphone.is_empty() {
-            0
-        } else if settings
-            .preferences
-            .as_ref()
-            .is_some_and(|p| p.separate_tracks)
-        {
-            3
-        } else {
-            1
-        };
+        let tracks = crate::capture::tracks::layout(settings).len();
         Self {
             target,
             device: device.into(),
@@ -61,7 +51,7 @@ impl WorkerConfig {
                 && self.height.is_multiple_of(2)
                 && (1..=120).contains(&self.fps)
                 && (500..=100000).contains(&self.bitrate)
-                && matches!(self.tracks, 0 | 1 | 3),
+                && self.tracks <= clipp_protocol::MAX_AUDIO_TRACKS,
             "Invalid capture format"
         );
         self.target.check()

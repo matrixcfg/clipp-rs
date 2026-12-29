@@ -1,3 +1,4 @@
+use super::audio::STEREO_BYTES;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::VecDeque,
@@ -34,7 +35,8 @@ struct WriterOptions {
 type Writer = unsafe extern "C" fn(Handle, *const c_char, *const WriterOptions, *mut Handle) -> i32;
 type Video = unsafe extern "C" fn(Handle, Handle, i64) -> i32;
 type VideoWithSequence = unsafe extern "C" fn(Handle, Handle, i64, u64) -> i32;
-type Audio = unsafe extern "C" fn(Handle, *const i16, i64) -> i32;
+const AAC_BYTES: usize = 1024 * STEREO_BYTES;
+type Audio = unsafe extern "C" fn(Handle, *const u8, i64) -> i32;
 type Finish = unsafe extern "C" fn(Handle) -> i32;
 type Error = unsafe extern "C" fn(i32, *mut c_char, usize);
 struct Api {
@@ -84,7 +86,7 @@ impl Api {
                 writer: function!("media_writer_v3", Writer),
                 video: function!("media_video_written", Video),
                 video_with_sequence: function!(optional "media_video_written_v2", VideoWithSequence),
-                audio: function!("media_audio_tracks", Audio),
+                audio: function!("media_audio_f32", Audio),
                 finish: function!("media_finish", Finish),
                 error: function!("media_error", Error),
             })
@@ -100,16 +102,19 @@ impl Api {
         }
         Ok(())
     }
-    fn write_audio(&self, writer: Handle, block: Vec<u8>, samples: &mut i64) -> Result<()> {
-        let mut pcm = [0i16; 1024 * 2 * 3];
+    fn write_audio(
+        &self,
+        writer: Handle,
+        block: Vec<u8>,
+        tracks: usize,
+        samples: &mut i64,
+    ) -> Result<()> {
         ensure!(
-            matches!(block.len(), 4096 | 12288),
+            (1..=clipp_protocol::MAX_AUDIO_TRACKS).contains(&tracks)
+                && block.len() == AAC_BYTES * tracks,
             "Invalid AAC input size"
         );
-        for (out, bytes) in pcm.iter_mut().zip(block.chunks_exact(2)) {
-            *out = i16::from_le_bytes([bytes[0], bytes[1]]);
-        }
-        self.check(unsafe { (self.audio)(writer, pcm.as_ptr(), *samples) })?;
+        self.check(unsafe { (self.audio)(writer, block.as_ptr(), *samples) })?;
         *samples += 1024;
         Ok(())
     }
@@ -257,11 +262,13 @@ fn forward_audio(
     tx: mpsc::SyncSender<Vec<u8>>,
 ) -> std::io::Result<()> {
     std::io::copy(
-        &mut input.by_ref().take(skip_frames * 4 * tracks as u64),
+        &mut input
+            .by_ref()
+            .take(skip_frames * (STEREO_BYTES * tracks) as u64),
         &mut std::io::sink(),
     )?;
     loop {
-        let mut pcm = vec![0; 4096 * tracks];
+        let mut pcm = vec![0; AAC_BYTES * tracks];
         let mut filled = 0;
         while filled < pcm.len() {
             let read = input.read(&mut pcm[filled..])?;
@@ -270,7 +277,7 @@ fn forward_audio(
             }
             filled += read;
         }
-        if filled == 0 || tx.send(pcm).is_err() || filled < 4096 * tracks {
+        if filled == 0 || tx.send(pcm).is_err() || filled < AAC_BYTES * tracks {
             return Ok(());
         }
     }
@@ -388,7 +395,7 @@ pub fn worker(args: &[OsString]) -> Result<()> {
         if !input_closed && !wait.is_zero() {
             match audio_rx.recv_timeout(wait) {
                 Ok(block) => {
-                    api.write_audio(writer, block, &mut samples)?;
+                    api.write_audio(writer, block, tracks, &mut samples)?;
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => input_closed = true,
@@ -403,7 +410,7 @@ pub fn worker(args: &[OsString]) -> Result<()> {
         let stop = clock.stop_time(origin, cutoff.deadline(), input_closed);
         if scheduled.duration_since(start) >= stop {
             for block in &audio_rx {
-                api.write_audio(writer, block, &mut samples)?;
+                api.write_audio(writer, block, tracks, &mut samples)?;
             }
             break;
         }
@@ -456,7 +463,7 @@ pub fn worker(args: &[OsString]) -> Result<()> {
         count += 1;
         for _ in 0..8 {
             match audio_rx.try_recv() {
-                Ok(block) => api.write_audio(writer, block, &mut samples)?,
+                Ok(block) => api.write_audio(writer, block, tracks, &mut samples)?,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     input_closed = true;
                     break;
@@ -486,6 +493,8 @@ pub fn worker(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod audio_test;
 #[cfg(test)]
 mod hdr_test;
 
@@ -637,14 +646,14 @@ mod tests {
     #[test]
     fn audio_starts_at_video_origin_and_keeps_the_final_partial_block() {
         let (tx, rx) = mpsc::sync_channel(3);
-        let mut data = vec![1; 12];
-        data.extend(std::iter::repeat_n(2, 4096));
-        data.extend([3; 4]);
+        let mut data = vec![1; 3 * STEREO_BYTES];
+        data.extend(std::iter::repeat_n(2, AAC_BYTES));
+        data.extend([3; STEREO_BYTES]);
         forward_audio(&data[..], 3, 1, tx).unwrap();
-        assert_eq!(rx.recv().unwrap(), [2; 4096]);
+        assert_eq!(rx.recv().unwrap(), [2; AAC_BYTES]);
         let last = rx.recv().unwrap();
-        assert_eq!(&last[..4], &[3; 4]);
-        assert!(last[4..].iter().all(|v| *v == 0));
+        assert_eq!(&last[..STEREO_BYTES], &[3; STEREO_BYTES]);
+        assert!(last[STEREO_BYTES..].iter().all(|v| *v == 0));
         assert!(rx.recv().is_err());
     }
 }

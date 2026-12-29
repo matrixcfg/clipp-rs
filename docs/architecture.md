@@ -105,7 +105,9 @@ segments already pruned.
    the codec and input layout. The C adapter handles [encoder options](../apps/engine/src/capture/windows/encoding.h)
    and [HDR conversion](../apps/engine/src/capture/windows/hdr.h). WASAPI supplies
    device or process-tree loopback and microphone audio. Apply [mic filtering](../apps/engine/src/capture/windows/audio/denoise.rs)
-   before mixing. See [media tools](media-tools.md) for clocks and limits.
+   before mixing. [Track order](../apps/engine/src/capture/tracks.rs) follows
+   the run settings. The save intent carries track names and recording levels
+   across recovery without executable paths. See [media tools](media-tools.md) for clocks and limits.
 3. **Save.** Pin the requested range in the [spool](../apps/engine/src/capture/spool.rs)
    before pruning. Sessions pin the same stream until stopped. The exporter
    remuxes to MP4 without re-encoding. [Recovery](../apps/engine/src/capture/recovery.rs)
@@ -130,7 +132,10 @@ segments already pruned.
    receives BGRx video over stdin. The [audio backend](../apps/engine/src/capture/linux/audio/stream.rs)
    opens each selected device directly through libpulse and feeds stereo PCM
    over a private socket. It disables stream moves and checks the device name
-   and index before forwarding samples. Losing a device stops capture. Encoder
+   and index before forwarding samples. Losing a device stops capture.
+   [Application capture](../apps/engine/src/capture/linux/audio/applications.rs)
+   monitors individual sink inputs on their output monitors, matches local
+   process trees and writes fixed stereo slots on one clock. Encoder
    progress drives the same controller as on Windows.
 3. **Publish and drain.** FFmpeg renames complete one-second segments into the
    shared spool. H.264 uses MPEG-TS. HEVC and AV1 use fragmented MP4 with an
@@ -222,13 +227,42 @@ or running. Its token and progress travel in Status independently of recorder
 notices. Closing the dashboard releases the preview and leaves the job with the
 library worker.
 
-The worker encodes H.264 and optional stereo AAC into a staging file. It checks
+The worker encodes H.264 and optional stereo AAC into a staging file. Keeping
+all tracks copies compatible AAC for full-length, uncapped exports. Trims and
+size limits use the selected AAC rate per track. The worker checks track layout,
 size and duration before publishing. Library saves use the import journal and
 shift retained bookmarks to the new origin. External exports and clipboard files
 omit game metadata. The dashboard handles editor copies. The recorder's
 **Clip and copy** hotkey copies the original file after indexing. The request
 is tied to one replay job in memory and never restored during recovery. [Editor](../apps/dashboard/src/app/editor.rs) ·
 [Rendering](../apps/engine/src/storage/edit.rs)
+
+### Editor audio
+
+For full-length uncapped edits, the worker can copy compatible H.264 at High
+or at Balanced up to 1080p. Copying stereo AAC requires an unchanged route and
+gain. A trim always re-encodes to avoid including audio before the selection.
+
+The MP4 tag `clipp_mix_v1` stores the optional system group, isolated source
+levels and whether each stream precedes its fader. Windows and Linux gate zero
+levels before splitting. Process selection, microphone gating and filtering
+remain upstream. An aggregate system track retains the balance of its members.
+Only separate streams following **Recording mix** are treated as isolated.
+Missing metadata means unity relative to the stored samples. Backends that
+apply gain before the split must mark those tracks as post-fader. In that case
+each slider applies the ratio between the new and recorded levels. A recorded
+zero stays silent.
+
+[Routing](../crates/protocol/src/mixer.rs) is shared by the dashboard and engine.
+Track zero supplies the original balance. Changing a source replaces that route
+with the weighted isolated tracks. Adjusted all-track exports apply the mix to
+each retained stream and mark those gains as baked in. Single-track exports drop
+the routing tag. The [preview](../apps/dashboard/src/app/editor/preview.rs)
+mutes the native player during processing, aligns a bounded queue of stereo
+samples to its video clock and changes weights at the output buffer. Device
+startup or a seek can briefly silence audio while decoding catches up.
+The [export filters](../apps/engine/src/storage/edit/audio.rs) use the same
+linear gain and soft knee above 0.9.
 
 ## Dashboard
 

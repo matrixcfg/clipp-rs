@@ -6,6 +6,7 @@ use linux as platform;
 mod progress;
 mod recovery;
 mod spool;
+mod tracks;
 #[cfg(windows)]
 mod windows;
 pub(crate) use platform::{
@@ -55,6 +56,7 @@ impl Encoder {
 
 struct Run {
     selector: Selector,
+    audio_tracks: tracks::Audio,
     games: Timeline,
     id: String,
     dir: PathBuf,
@@ -65,7 +67,6 @@ struct Run {
     closed: u32,
     retain: u32,
     disk_check: Instant,
-    #[cfg(windows)]
     audio_game_check: Option<Instant>,
     last_frame: u64,
     last_frame_at: Instant,
@@ -264,6 +265,7 @@ impl Capture {
                     games.observe(0., initial_exe, 0., &self.detector);
                     self.run = Some(Run {
                         selector,
+                        audio_tracks: tracks::audio(settings),
                         games,
                         id,
                         dir,
@@ -274,7 +276,6 @@ impl Capture {
                         closed: 0,
                         retain: settings.replay_buffer_seconds(),
                         disk_check: Instant::now(),
-                        #[cfg(windows)]
                         audio_game_check: (settings.desktop_audio
                             == clipp_protocol::APPLICATION_AUDIO
                             && settings
@@ -324,13 +325,14 @@ impl Capture {
         );
         ensure!(end > 0.0, "Waiting for the first video frame");
         let start = ((end - seconds as f64).floor().max(0.) as u32).max(run.first);
-        let job = Job::create(
+        let job = Job::with_audio(
             &self.spool.join("jobs"),
             "Clip",
             run.id.clone(),
             start,
             Some(end),
             run.games.game_between(start as f64, end),
+            run.audio_tracks.clone(),
         )?;
         if let Some(request) = request {
             self.latest_copy = Some((job.dir.clone(), request));
@@ -363,13 +365,14 @@ impl Capture {
         let start = (run.position().floor() as u32).max(run.first);
         run.selector.check()?;
         let exe = self.detector.sample(run.selector);
-        self.jobs.push(Job::create(
+        self.jobs.push(Job::with_audio(
             &self.spool.join("jobs"),
             "Session",
             run.id.clone(),
             start,
             None,
             self.detector.game(exe.as_deref()).map(|g| g.name.clone()),
+            run.audio_tracks.clone(),
         )?);
         Ok(())
     }
@@ -493,7 +496,6 @@ impl Capture {
             return self.finish_run();
         }
         let exe = self.detector.sample(run.selector);
-        #[cfg(windows)]
         if let Some(next) = &mut run.audio_game_check
             && Instant::now() >= *next
         {

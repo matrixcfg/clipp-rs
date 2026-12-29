@@ -27,13 +27,15 @@ typedef struct {
   AVFilterGraph *graph;
   AVFilterContext *sink;
 } Source;
+// Recording mix, game, microphone and up to eight selected applications.
+#define MAX_AUDIO_TRACKS 11
 typedef struct {
   AVFormatContext *out;
-  AVCodecContext *video, *audio[3];
+  AVCodecContext *video, *audio[MAX_AUDIO_TRACKS];
   int tracks;
-  AVStream *vstream, *astream[3];
+  AVStream *vstream, *astream[MAX_AUDIO_TRACKS];
   AVPacket *packet;
-  AVFrame *audio_frame[3];
+  AVFrame *audio_frame[MAX_AUDIO_TRACKS];
   int video_started;
   Hdr hdr;
   AVBufferRef *readback_pool;
@@ -266,6 +268,8 @@ typedef struct {
 
 API int media_writer_v3(AVFrame *sample, const char *name,
                         const WriterOptions *options, Writer **output) {
+  if (options->tracks < 0 || options->tracks > MAX_AUDIO_TRACKS)
+    return AVERROR(EINVAL);
   const int fps = options->fps, hdr = options->hdr;
   Writer *w = av_mallocz(sizeof(*w));
   if (!w || !(w->packet = av_packet_alloc()))
@@ -317,8 +321,6 @@ API int media_writer_v3(AVFrame *sample, const char *name,
   if (codec->id == AV_CODEC_ID_HEVC)
     w->vstream->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');
   w->vstream->avg_frame_rate = v->framerate;
-  if (options->tracks != 0 && options->tracks != 1 && options->tracks != 3)
-    return AVERROR(EINVAL);
   w->tracks = options->tracks;
   for (int t = 0; t < w->tracks; ++t) {
     const AVCodec *aac = avcodec_find_encoder_by_name("aac");
@@ -338,6 +340,7 @@ API int media_writer_v3(AVFrame *sample, const char *name,
     if (a->frame_size != 1024)
       return AVERROR(EINVAL);
     TRY(stream_for(w, a, &w->astream[t]));
+    w->astream[t]->disposition = t == 0 ? AV_DISPOSITION_DEFAULT : 0;
     AVFrame *f = w->audio_frame[t] = av_frame_alloc();
     if (!f)
       return AVERROR(ENOMEM);
@@ -424,14 +427,16 @@ API int media_video_written_v2(Writer *w, AVFrame *sample, int64_t index,
 API int media_video_written(Writer *w, AVFrame *sample, int64_t index) {
   return media_video_written_v2(w, sample, index, 0);
 }
-API int media_audio_tracks(Writer *w, const int16_t *pcm, int64_t index) {
+API int media_audio_f32(Writer *w, const uint8_t *pcm, int64_t index) {
   for (int t = 0; t < w->tracks; ++t) {
     AVFrame *f = w->audio_frame[t];
     TRY(av_frame_make_writable(f));
     for (int c = 0; c < 2; ++c) {
       float *plane = (float *)f->data[c];
-      for (int n = 0; n < 1024; ++n)
-        plane[n] = pcm[(n * w->tracks + t) * 2 + c] / 32768.0f;
+      for (int n = 0; n < 1024; ++n) {
+        int sample = (n * w->tracks + t) * 2 + c;
+        memcpy(&plane[n], pcm + sample * sizeof(float), sizeof(float));
+      }
     }
     f->pts = index;
     TRY(emit(w, w->audio[t], w->astream[t], f));

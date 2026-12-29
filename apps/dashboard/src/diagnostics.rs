@@ -171,8 +171,12 @@ fn snapshot() -> String {
         level(&status.settings.microphone, options.mic_volume)
     );
     if let Some(prefs) = status.settings.preferences {
-        if prefs.separate_tracks {
-            report.push_str(", separate tracks");
+        match prefs.audio_tracks {
+            clipp_protocol::AudioTracks::Separate => report.push_str(", separate tracks"),
+            clipp_protocol::AudioTracks::PerApplication => {
+                report.push_str(", per-application tracks")
+            }
+            clipp_protocol::AudioTracks::Mixed => {}
         }
         if prefs.talk_key != 0 && !status.settings.microphone.is_empty() {
             report.push_str(", push to talk");

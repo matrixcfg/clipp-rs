@@ -172,29 +172,28 @@ fn recorded_at(time: &NaiveDateTime) -> String {
     time.format("%Y-%m-%d-%H-%M-%S").to_string()
 }
 
-pub(crate) fn export_name(title: &str, created_ms: u64, screenshot: bool) -> String {
+pub(crate) fn export_name(title: &str, created_ms: u64, ext: &str) -> String {
     // Use the time shown in the Library, even when exporting days later.
     let stamp = local_time(created_ms)
         .as_ref()
         .map(recorded_at)
         .unwrap_or_else(|| created_ms.to_string());
     let prefix = "clipp-rs-";
-    let extension = if screenshot { ".png" } else { ".mp4" };
     let mut slug = title.to_kebab_case();
     if let Some((end, _)) = slug.char_indices().nth(80) {
         slug.truncate(end);
     }
     if cfg!(unix) {
         // Unix filesystems commonly limit each filename to 255 bytes.
-        let budget = 255 - prefix.len() - stamp.len() - 1 - extension.len();
+        let budget = 255 - prefix.len() - stamp.len() - 2 - ext.len();
         slug.truncate(slug.floor_char_boundary(budget));
     }
     let label = match slug.trim_end_matches('-') {
-        "" if screenshot => "screenshot",
+        "" if ext == "png" => "screenshot",
         "" => "clip",
         label => label,
     };
-    format!("{prefix}{stamp}-{label}{extension}")
+    format!("{prefix}{stamp}-{label}.{ext}")
 }
 
 pub(crate) fn timestamp(seconds: u64) -> SharedString {
@@ -226,28 +225,28 @@ mod tests {
         let local = local_time(created_ms).unwrap();
         let prefix = local.format("clipp-rs-%Y-%m-%d-%H-%M-%S").to_string();
         assert_eq!(
-            export_name("Replay clip", created_ms, false),
+            export_name("Replay clip", created_ms, "mp4"),
             format!("{prefix}-replay-clip.mp4")
         );
         assert_ne!(
-            export_name("Replay clip", created_ms, false),
-            export_name("Replay clip", created_ms + 1000, false)
+            export_name("Replay clip", created_ms, "mp4"),
+            export_name("Replay clip", created_ms + 1000, "mp4")
         );
         assert_eq!(
-            export_name("Café: GamePlay / TEST_1", created_ms, false),
+            export_name("Café: GamePlay / TEST_1", created_ms, "mp4"),
             format!("{prefix}-café-game-play-test-1.mp4")
         );
         assert_eq!(
-            export_name("Screenshot", created_ms, true),
+            export_name("Screenshot", created_ms, "png"),
             format!("{prefix}-screenshot.png")
         );
         assert_eq!(
-            export_name("?!...", created_ms, false),
+            export_name("?!...", created_ms, "mp4"),
             format!("{prefix}-clip.mp4")
         );
         let long = format!("{} extra", "a".repeat(79));
         assert_eq!(
-            export_name(&long, created_ms, false),
+            export_name(&long, created_ms, "mp4"),
             format!("{prefix}-{}.mp4", "a".repeat(79))
         );
     }
@@ -262,7 +261,7 @@ mod tests {
         for (tail, unix_tail) in [("é", "é"), ("界", "界"), ("𠀀", ""), ("é-界", "é")] {
             let expected = if cfg!(unix) { unix_tail } else { tail };
             assert_eq!(
-                export_name(&format!("{stem}{tail}"), created_ms, false),
+                export_name(&format!("{stem}{tail}"), created_ms, "mp4"),
                 format!("{prefix}-{stem}{expected}.mp4")
             );
         }
@@ -270,11 +269,11 @@ mod tests {
         let long = "界".repeat(80);
         let expected = "界".repeat(if cfg!(unix) { 73 } else { 80 });
         assert_eq!(
-            export_name(&long, u64::MAX, true),
+            export_name(&long, u64::MAX, "png"),
             format!("clipp-rs-{}-{expected}.png", u64::MAX)
         );
         assert_eq!(
-            export_name("?!...", u64::MAX, true),
+            export_name("?!...", u64::MAX, "png"),
             format!("clipp-rs-{}-screenshot.png", u64::MAX)
         );
     }

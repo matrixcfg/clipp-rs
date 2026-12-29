@@ -37,12 +37,12 @@ pub(super) fn sources(
     settings: &Settings,
 ) -> Result<Sources> {
     let targets = target::targets(offers, root, settings)?;
-    let (desktop_audio, microphones) = audio::choices();
+    let (desktop_audio, microphones, audio_applications) = audio::choices();
     Ok(Sources {
         targets,
         desktop_audio,
         microphones,
-        audio_applications: Vec::new(),
+        audio_applications,
     })
 }
 

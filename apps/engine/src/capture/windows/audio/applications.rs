@@ -1,4 +1,4 @@
-use super::{Packet, RATE, Stereo, mix_packets};
+use super::{Block, Packet, RATE, Stereo, mix_packets};
 use crate::capture::games::{process_path, same_path};
 use anyhow::{Context, Result, ensure};
 use clipp_protocol::ApplicationAudio;
@@ -65,11 +65,21 @@ fn decode_packet(data: &[u8], info: wasapi::BufferInfo, epoch: u64, acquired: Du
 }
 
 struct Pending {
+    slot: usize,
     gain: f32,
     packets: VecDeque<Packet>,
 }
 
 impl Pending {
+    fn route(&mut self, start: u64, system: &mut [Stereo], processes: &mut [Block], level: u8) {
+        let output = if processes.is_empty() {
+            system
+        } else {
+            &mut processes[self.slot][..system.len()]
+        };
+        self.mix(start, output, level);
+    }
+
     fn truncate_at(&mut self, cutoff: u64) {
         self.packets.retain_mut(|p| {
             p.samples.truncate(cutoff.saturating_sub(p.start) as usize);
@@ -190,23 +200,45 @@ fn game_snapshot(game: &Mutex<Option<PathBuf>>, volume: Option<u8>) -> Option<Ap
     Some(ApplicationAudio { executable, volume })
 }
 
-fn roots<T>(matches: Vec<(u32, T, u8)>, parents: &HashMap<u32, u32>) -> Vec<(u32, T, u8)> {
+// A selected game can also appear in the application list. Give its tree
+// to Game once, leaving the application's own slot available when it changes.
+fn route(
+    game: Option<&ApplicationAudio>,
+    apps: &[ApplicationAudio],
+    path: &Path,
+) -> Option<(usize, u8)> {
+    game.map(|app| (0, app))
+        .into_iter()
+        .chain(apps.iter().enumerate().map(|(i, app)| (i + 1, app)))
+        .find(|(_, app)| matches_image(&app.executable, path))
+        .map(|(slot, app)| (slot, app.volume))
+}
+
+type Match<T = OwnedHandle> = (u32, T, (usize, u8));
+
+fn roots<T>(matches: Vec<Match<T>>, parents: &HashMap<u32, u32>) -> Vec<Match<T>> {
     let selected: HashSet<_> = matches.iter().map(|(pid, ..)| *pid).collect();
     let parent = |pid: &u32| parents.get(pid).copied().filter(|p| *p != 0);
+    let ancestors = |pid: &u32| std::iter::successors(parent(pid), parent).take(128);
+    // WASAPI includes all descendants. A muted child cannot be subtracted
+    // from a parent's loopback, so leave that entire tree silent.
+    let mut muted = HashSet::new();
+    for (pid, _, (_, level)) in &matches {
+        if *level == 0 {
+            muted.insert(*pid);
+            muted.extend(ancestors(pid));
+        }
+    }
     matches
         .into_iter()
-        .filter(|(pid, ..)| {
-            // A parent's WASAPI loopback already contains all its children.
-            !std::iter::successors(parent(pid), parent)
-                .take(128)
-                .any(|p| selected.contains(&p))
-        })
+        .filter(|(pid, ..)| !muted.contains(pid) && !ancestors(pid).any(|p| selected.contains(&p)))
         .take(32)
         .collect()
 }
 
 pub(super) struct ProcessMix {
     game: Arc<Mutex<Option<PathBuf>>>,
+    last_game: Option<ApplicationAudio>,
     game_volume: Option<u8>,
     apps: Vec<ApplicationAudio>,
     sources: HashMap<u32, (Loopback, Pending)>,
@@ -237,6 +269,7 @@ impl ProcessMix {
         Ok(Self {
             apps,
             game,
+            last_game: None,
             game_volume,
             sources: HashMap::new(),
             draining: Vec::new(),
@@ -248,12 +281,11 @@ impl ProcessMix {
         })
     }
 
-    fn discover(&self) -> Result<Vec<(u32, OwnedHandle, u8)>> {
-        let game = game_snapshot(&self.game, self.game_volume);
+    fn discover(&self, game: Option<&ApplicationAudio>) -> Result<Vec<Match>> {
         if game.is_none() && self.apps.is_empty() {
             return Ok(Vec::new());
         }
-        let apps = || game.iter().chain(&self.apps);
+        let apps = || game.into_iter().chain(&self.apps);
         let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         ensure!(
             handle != INVALID_HANDLE_VALUE,
@@ -288,9 +320,9 @@ impl ProcessMix {
                 if !handle.is_null() {
                     let proc = unsafe { OwnedHandle::from_raw_handle(handle) };
                     if let Some(path) = process_path(proc.as_raw_handle())
-                        && let Some(app) = apps().find(|a| matches_image(&a.executable, &path))
+                        && let Some(route) = route(game, &self.apps, &path)
                     {
-                        matches.push((pid, proc, app.volume));
+                        matches.push((pid, proc, route));
                     }
                 }
             }
@@ -299,16 +331,23 @@ impl ProcessMix {
         Ok(roots(matches, &parents))
     }
 
-    fn refresh_sources(&mut self, matches: Vec<(u32, OwnedHandle, u8)>) -> Result<()> {
+    fn refresh_sources(&mut self, matches: Vec<Match>) -> Result<()> {
         let mut roots = HashSet::new();
-        for (pid, process, volume) in matches {
+        for (pid, process, (slot, volume)) in matches {
             roots.insert(pid);
             if !running(&process) {
                 continue;
             }
             let gain = f32::from(volume) / 100.;
-            if let Some((_, pending)) = self.sources.get_mut(&pid) {
-                pending.gain = gain;
+            let pending = Pending {
+                slot,
+                gain,
+                packets: VecDeque::new(),
+            };
+            if let Some((_, current)) = self.sources.get_mut(&pid) {
+                if current.slot != slot {
+                    self.draining.push(std::mem::replace(current, pending));
+                }
                 continue;
             }
             let client = AudioClient::new_application_loopback_client(pid, true);
@@ -333,19 +372,23 @@ impl ProcessMix {
                 capture,
                 process,
             };
-            let pending = Pending {
-                gain,
-                packets: VecDeque::new(),
-            };
             self.sources.insert(pid, (source, pending));
         }
         self.sources.retain(|pid, _| roots.contains(pid));
         Ok(())
     }
 
-    pub fn mix(&mut self, start: u64, output: &mut [Stereo], level: u8) -> Result<()> {
-        let matches = (Instant::now() >= self.refresh)
-            .then(|| self.discover())
+    pub fn mix(
+        &mut self,
+        start: u64,
+        output: &mut [Stereo],
+        processes: &mut [Block],
+        level: u8,
+    ) -> Result<()> {
+        let game = game_snapshot(&self.game, self.game_volume);
+        let watch_mutes = self.game_volume == Some(0) || self.apps.iter().any(|a| a.volume == 0);
+        let matches = (Instant::now() >= self.refresh || game != self.last_game)
+            .then(|| self.discover(game.as_ref()))
             .transpose()?;
         // Check the old handles after taking the snapshot and before replacing
         // or removing any PID, even when the new selection is empty.
@@ -357,14 +400,27 @@ impl ProcessMix {
         );
         if let Some(matches) = matches {
             self.refresh_sources(matches)?;
-            self.refresh = Instant::now() + Duration::from_secs(2);
+            // Recheck muted children inside the mixer's 80 ms capture delay.
+            self.last_game = game;
+            self.refresh = Instant::now()
+                + if watch_mutes && !self.sources.is_empty() {
+                    Duration::from_millis(50)
+                } else {
+                    Duration::from_secs(2)
+                };
+        }
+        // A retired tree can no longer be checked for muted descendants.
+        if watch_mutes {
+            self.draining.clear();
         }
         for (source, pending) in self.sources.values_mut() {
             // Exit during polling must use this block's cutoff, even though
             // the next pass will detach the client from the PID map.
             let live = |pending: &mut Pending| {
                 let alive = running(&source.process);
-                if !alive {
+                if !alive && watch_mutes {
+                    pending.packets.clear();
+                } else if !alive {
                     pending.truncate_at(elapsed_frames(self.origin.elapsed()));
                 }
                 alive
@@ -399,10 +455,10 @@ impl ProcessMix {
                     pending.packets.push_back(packet);
                 }
             }
-            pending.mix(start, output, level);
+            pending.route(start, output, processes, level);
         }
         self.draining.retain_mut(|pending| {
-            pending.mix(start, output, level);
+            pending.route(start, output, processes, level);
             !pending.packets.is_empty()
         });
         Ok(())
@@ -414,12 +470,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn game_overlap_and_restarts_keep_the_same_application_slots() {
+        let app = |exe: &str, volume| ApplicationAudio {
+            executable: exe.into(),
+            volume,
+        };
+        let apps = [app("chat.exe", 50), app("music.exe", 25)];
+        let game = app("chat.exe", 80);
+        assert_eq!(route(Some(&game), &apps, Path::new("other.exe")), None);
+        assert_eq!(
+            route(Some(&game), &apps, Path::new("chat.exe")),
+            Some((0, 80))
+        );
+        assert_eq!(route(None, &apps, Path::new("chat.exe")), Some((1, 50)));
+        let mut blocks = vec![[[0.; 2]; super::super::BLOCK]; 3];
+        let mut system = [[0.; 2]; super::super::BLOCK];
+        for (start, name) in [
+            (0, "music.exe"),
+            (0, "music.exe"),
+            (3, "chat.exe"),
+            (5, "music.exe"),
+        ] {
+            let (slot, level) = route(None, &apps, Path::new(name)).unwrap();
+            let mut pending = Pending {
+                slot,
+                gain: f32::from(level) / 100.,
+                packets: VecDeque::from([Packet {
+                    start,
+                    samples: vec![[1., -1.]; 2],
+                }]),
+            };
+            pending.route(0, &mut system, &mut blocks, 50);
+        }
+        assert_eq!(blocks[2][0], [0.25, -0.25]);
+        assert_eq!(blocks[2][3], [0., 0.]);
+        assert_eq!(blocks[1][3], [0.25, -0.25]);
+        assert_eq!(blocks[2][5], [0.125, -0.125]);
+        assert_eq!(blocks[0], system);
+    }
+
+    #[test]
     fn retirement_keeps_only_the_frames_before_the_exclusive_cutoff() {
         let packet = |start| Packet {
             start,
             samples: (0..480).map(|i| [i as f32, -(i as f32) - 1.]).collect(),
         };
         let old = Pending {
+            slot: 1,
             gain: 1.,
             packets: VecDeque::from([packet(48_000), packet(48_064), packet(48_096)]),
         };
@@ -473,6 +570,7 @@ mod tests {
             samples: vec![[1., -0.5]; 4],
         };
         let old = Pending {
+            slot: 1,
             gain: 0.5,
             packets: VecDeque::from([packet(48_000), packet(48_002), packet(96_000)]),
         };
@@ -480,6 +578,7 @@ mod tests {
         retire_exited(&mut sources, &mut mix.draining, |&alive| alive, 48_006);
         assert!(sources.is_empty());
         let replacement = Pending {
+            slot: 2,
             gain: 1.,
             packets: VecDeque::new(),
         };
@@ -489,17 +588,34 @@ mod tests {
 
         // The first refresh has no selected apps. Only the old queue is audible.
         let mut delay = [[0.; 2]; 3840];
-        mix.mix(44_160, &mut delay, 50)?;
+        mix.mix(44_160, &mut delay, &mut [], 50)?;
         assert!(delay.iter().all(|s| *s == [0.; 2]));
         let mut first = [[0.; 2]; 3];
-        mix.mix(48_000, &mut first, 50)?;
+        mix.mix(48_000, &mut first, &mut [], 50)?;
         assert_eq!(first, [[0.25, -0.125]; 3]);
         let mut last = [[0.; 2]; 4];
-        mix.mix(48_003, &mut last, 50)?;
+        mix.mix(48_003, &mut last, &mut [], 50)?;
         assert_eq!(
             last,
             [[0.25, -0.125], [0.25, -0.125], [0.25, -0.125], [0.; 2]]
         );
+        assert!(mix.draining.is_empty());
+
+        // The parent exited between snapshots. Its tail could contain a
+        // muted child, even if the child has also exited by the next scan.
+        mix.apps.push(ApplicationAudio {
+            executable: "muted.exe".into(),
+            volume: 0,
+        });
+        let replacement = sources.get_mut(&7).unwrap();
+        replacement.0 = false;
+        replacement.1.packets.push_back(packet(48_008));
+        retire_exited(&mut sources, &mut mix.draining, |&alive| alive, 48_012);
+        let mut blocks = vec![[[0.; 2]; super::super::BLOCK]; 3];
+        let mut output = [[0.; 2]; 4];
+        mix.mix(48_008, &mut output, &mut blocks, 100)?;
+        assert_eq!(output, [[0.; 2]; 4]);
+        assert_eq!(blocks[2][..4], [[0.; 2]; 4]);
         assert!(mix.draining.is_empty());
         Ok(())
     }
@@ -550,17 +666,21 @@ mod tests {
             (7, 7),
             (8, 9),
         ]);
-        let selected = [1, 2, 4, 7, 8, 10].map(|pid| (pid, (), 100));
-        let roots = roots(selected.into(), &parents);
-        assert_eq!(
-            roots,
-            [(1, (), 100), (4, (), 100), (8, (), 100), (10, (), 100)]
-        );
+        let mut selected = [1, 2, 4, 7, 8, 10].map(|pid| (pid, (), (pid as usize, 100)));
+        let audible = |matches| {
+            roots(matches, &parents)
+                .into_iter()
+                .map(|m| m.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(audible(selected.into()), [1, 4, 8, 10]);
+        selected[1] = (2, (), (2, 0));
+        assert_eq!(audible(selected.into()), [4, 8, 10]);
     }
 
     #[test]
     fn root_limit_counts_only_independent_trees_in_discovery_order() {
-        let selected = (1..=35).map(|pid| (pid, (), 100)).collect();
+        let selected = (1..=35).map(|pid| (pid, (), (0, 100))).collect();
         let roots = roots(selected, &HashMap::from([(2, 1)]));
         assert_eq!(roots.len(), 32);
         assert_eq!(roots[31].0, 33);

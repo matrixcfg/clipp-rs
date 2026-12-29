@@ -18,7 +18,7 @@ pub(super) fn same_stream(current: &Settings, next: &Settings) -> bool {
         && audio.applications == next_audio.applications
         && audio.game_volume == next_audio.game_volume
         && audio.talk_key == next_audio.talk_key
-        && audio.separate_tracks == next_audio.separate_tracks
+        && audio.audio_tracks == next_audio.audio_tracks
         && current
             .recording_options
             .unwrap_or_default()
@@ -75,7 +75,10 @@ mod tests {
             |s| s.recording_options.get_or_insert_default().capture_cursor = false,
             |s| s.preferences.get_or_insert_default().game_volume = Some(80),
             |s| s.preferences.get_or_insert_default().talk_key = 0xA3,
-            |s| s.preferences.get_or_insert_default().separate_tracks = true,
+            |s| {
+                s.preferences.get_or_insert_default().audio_tracks =
+                    clipp_protocol::AudioTracks::Separate
+            },
         ];
         for change in changes {
             let mut next = current.clone();

@@ -19,12 +19,16 @@ pub(super) fn select(target: Selector) -> Result<Option<Desktop>> {
     let Selector::Display(handle) = target else {
         return Ok(None);
     };
+    for_build(handle, build_number()?)
+}
+
+pub(super) fn build_number() -> Result<u32> {
     let mut version = OSVERSIONINFOW {
         dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
         ..Default::default()
     };
     unsafe { RtlGetVersion(&mut version).ok()? };
-    for_build(handle, version.dwBuildNumber)
+    Ok(version.dwBuildNumber)
 }
 
 // A monitor can move to another output between enumeration and opening the source.

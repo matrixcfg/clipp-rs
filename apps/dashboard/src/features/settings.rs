@@ -1,7 +1,8 @@
 use crate::platform::{ENCODERS, FORMATS};
 use crate::{Dashboard, Shortcuts, Store};
 use clipp_protocol::{
-    AUTO_GAME, AudioBitrate, Choice, DEFAULT_SCREENSHOT_HOTKEY, Settings, Sources, VideoFormat,
+    AUTO_GAME, AudioBitrate, AudioTracks, Choice, DEFAULT_SCREENSHOT_HOTKEY, Settings, Sources,
+    VideoFormat,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
@@ -169,7 +170,11 @@ pub(crate) fn populate(ui: &Dashboard, settings: &Settings, sources: &mut Source
                 .position(|v| *v == p.talk_key)
                 .unwrap_or_default() as i32,
         );
-        store.set_separate_tracks(p.separate_tracks);
+        store.set_audio_track_mode(match p.audio_tracks {
+            AudioTracks::Mixed => 0,
+            AudioTracks::Separate => 1,
+            AudioTracks::PerApplication => 2,
+        });
         store.set_audio_apps(ModelRc::new(VecModel::from(
             p.applications
                 .iter()
@@ -347,12 +352,23 @@ pub(crate) fn read(
     if let Some(days) = &mut settings.trash_retention_days {
         *days = choice(&RETENTION, store.get_retention_index(), *days);
     }
+    settings.desktop_audio = picked(
+        &sources.desktop_audio,
+        ui.get_system_index(),
+        &settings.desktop_audio,
+    );
     if let Some(p) = &mut settings.preferences {
         let path = store.get_storage_folder();
         p.library_folder = (!path.is_empty()).then(|| std::path::PathBuf::from(path.as_str()));
         p.budget_gib = choice(&BUDGET, store.get_budget_index(), saved.budget_gib);
         p.talk_key = choice(&TALK, store.get_talk_index(), p.talk_key);
-        p.separate_tracks = store.get_separate_tracks();
+        p.audio_tracks = match store.get_audio_track_mode() {
+            2 if settings.desktop_audio == clipp_protocol::APPLICATION_AUDIO => {
+                AudioTracks::PerApplication
+            }
+            1 | 2 => AudioTracks::Separate,
+            _ => AudioTracks::Mixed,
+        };
         p.game_volume = store
             .get_include_game_audio()
             .then(|| store.get_game_volume().round() as u8);
@@ -399,11 +415,6 @@ pub(crate) fn read(
     )
     .into();
     settings.target = picked(&sources.targets, ui.get_target_index(), &settings.target);
-    settings.desktop_audio = picked(
-        &sources.desktop_audio,
-        ui.get_system_index(),
-        &settings.desktop_audio,
-    );
     settings.microphone = picked(
         &sources.microphones,
         ui.get_mic_index(),
@@ -438,7 +449,7 @@ pub(crate) fn apply_edit(current: &mut Settings, before: &Settings, after: Setti
         after.preferences,
     ) {
         copy_changes!(c, b, a; library_folder, budget_gib, applications,
-            game_volume, talk_key, separate_tracks);
+            game_volume, talk_key, audio_tracks);
     }
     if let (Some(c), Some(b), Some(a)) = (
         &mut current.recording_options,
@@ -495,16 +506,19 @@ fn populate_sources(ui: &Dashboard, sources: &mut Sources, target: &str, desktop
         mode(&sources.targets[index as usize]),
         Some(index),
     );
-    let (index, options) =
-        source_options(&mut sources.desktop_audio, desktop, "Current system audio");
-    ui.set_system_options(options);
     ui.global::<Store>().set_app_audio_index(
         sources
             .desktop_audio
             .iter()
-            .position(|choice| choice.id == clipp_protocol::APPLICATION_AUDIO)
+            .position(|choice| {
+                choice.id == clipp_protocol::APPLICATION_AUDIO
+                    && choice.label != "Current system audio"
+            })
             .map_or(-1, |i| i as i32),
     );
+    let (index, options) =
+        source_options(&mut sources.desktop_audio, desktop, "Current system audio");
+    ui.set_system_options(options);
     ui.set_system_index(index);
     let (index, options) = source_options(&mut sources.microphones, mic, "Current microphone");
     ui.set_mic_options(options);
@@ -694,7 +708,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_storage_and_replay_choices_survive_unrelated_edits() -> anyhow::Result<()> {
+    fn custom_choices_survive_unrelated_edits_before_source_discovery() -> anyhow::Result<()> {
         use slint::Model;
         let ui = crate::test_dashboard()?;
         let store = ui.global::<Store>();
@@ -705,7 +719,10 @@ mod tests {
             height: 900,
             bitrate_kbps: 9000,
             replay_seconds: 50,
+            desktop_audio: clipp_protocol::APPLICATION_AUDIO.into(),
             preferences: Some(clipp_protocol::Preferences {
+                audio_tracks: AudioTracks::PerApplication,
+                game_volume: Some(40),
                 budget_gib: 42,
                 alternate_seconds: 45,
                 alternate_key: "F9".into(),

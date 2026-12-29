@@ -4,14 +4,22 @@ from array import array
 from cmath import exp
 from contextlib import contextmanager
 from math import sin, tau
+import json
 import os
 from pathlib import Path
 import subprocess as sp
 import tempfile
 
 
+# A short packet or a restart can cut a tone mid-cycle in a 50 ms block.
+# Keep the test tones at least 700 Hz apart, including the 400 Hz output
+# and 1200 Hz microphone, so those edges don't register as another source.
+CHAT_TONES = (1900, 2600)
+MUSIC_TONE = 3300
+
+
 @contextmanager
-def tone(sink, frequency):
+def tone(sink, frequency, executable="pacat"):
     # A finite file bounds playback even if the test runner exits unexpectedly.
     second = array("h", (int(4000 * sin(tau * frequency * i / 48000)) for i in range(48000)))
     with tempfile.TemporaryFile() as samples:
@@ -19,7 +27,8 @@ def tone(sink, frequency):
             samples.write(second)
         samples.seek(0)
         with sp.Popen(["pacat", "--playback", "--raw", "--rate=48000", "--channels=1",
-                       "--format=s16le", "--latency-msec=50", "--device", sink], stdin=samples) as player:
+                       "--format=s16le", "--latency-msec=50", "--device", sink],
+                      executable=executable, stdin=samples) as player:
             try:
                 yield
             finally:
@@ -97,3 +106,41 @@ def check_tracks(video, off=None):
     else:
         assert mix[1] * 8 < mix[0], levels
     print(f"{video.name.split('-')[0]} track levels at 400 and 1200 Hz: {levels}")
+
+
+def check_app_tracks(video, streams, mic, restart):
+    names = ["Recording mix", "Game"] + (["Microphone"] if mic else []) + ["Chat", "Music"]
+    assert [s["tags"]["handler_name"] for s in streams[1:]] == names, streams
+    tags = json.loads(sp.check_output([
+        "ffprobe", "-v", "error", "-show_entries", "format_tags=clipp_mix_v1", "-of", "json", video,
+    ]))["format"]["tags"]
+    mix = json.loads(tags["clipp_mix_v1"])
+    assert mix["system"] == 100
+    assert [s["level"] for s in mix["sources"]] == [100] + ([100] if mic else []) + [50, 100]
+    assert all(s["pre_fader"] for s in mix["sources"])
+    expected = [[*CHAT_TONES, MUSIC_TONE] + ([1200] if mic else []), []]
+    if mic:
+        expected.append([1200])
+    expected += [CHAT_TONES, [MUSIC_TONE]]
+    for i, (stream, tones) in enumerate(zip(streams[1:], expected)):
+        assert stream["codec_name"] == "aac" and stream["channels"] == 2
+        assert stream["disposition"]["default"] == int(i == 0)
+        assert abs(float(stream["duration"]) - float(streams[0]["duration"])) < 0.25, stream
+        raw = sp.check_output(["ffmpeg", "-v", "error", "-nostdin", "-i", video,
+                               "-map", f"0:a:{i}", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"])
+        samples = memoryview(raw).cast("h")
+        # 400 Hz is playing on the very same output but was never selected.
+        levels = {f: round(peak(samples, f)) for f in (400, 1200, *CHAT_TONES, MUSIC_TONE)}
+        print(video.name.split("-")[0], names[i], levels, flush=True)
+        for f, level in levels.items():
+            assert level > 350 if f in tones else level < 150, (names[i], levels)
+        # Both chat tones should be at 50% in the recording mix and full
+        # strength in the isolated stream, including after an unadjusted trim.
+        if i == 0:
+            recorded = levels
+        if names[i] == "Chat":
+            for f in CHAT_TONES:
+                assert 0.4 < recorded[f] / levels[f] < 0.6, (recorded, levels)
+        if restart and names[i] == "Music":
+            assert peak(samples[:12000], MUSIC_TONE) > 350 and peak(samples[-12000:], MUSIC_TONE) > 350
+            assert min(peak(samples[n:n+4000], MUSIC_TONE) for n in range(12000, len(samples)-12000, 2000)) < 100
