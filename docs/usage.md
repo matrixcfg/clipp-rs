@@ -124,7 +124,9 @@ Test the mic for five seconds. Turn both sources off for silent video.
   up to eight apps in selection order. The game takes priority if you also
   selected its executable. Each process tree is recorded once. Windows captures
   child processes together, so muting a selected child also silences its
-  selected parent while they overlap.
+  selected parent while they overlap. A child that starts and exits between
+  process scans can still be heard through a running parent. If you need to
+  exclude a child reliably, leave its parent out of the recording.
 - Choose the layout before recording. Missing apps stay silent and return to
   the same track when they restart. The recording mix plays by default. Each
   additional stereo AAC track uses more CPU and storage. The default is

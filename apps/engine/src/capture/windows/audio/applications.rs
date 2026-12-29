@@ -386,6 +386,7 @@ impl ProcessMix {
         level: u8,
     ) -> Result<()> {
         let game = game_snapshot(&self.game, self.game_volume);
+        let watch_mutes = self.game_volume == Some(0) || self.apps.iter().any(|a| a.volume == 0);
         let matches = (Instant::now() >= self.refresh || game != self.last_game)
             .then(|| self.discover(game.as_ref()))
             .transpose()?;
@@ -400,22 +401,26 @@ impl ProcessMix {
         if let Some(matches) = matches {
             self.refresh_sources(matches)?;
             // Recheck muted children inside the mixer's 80 ms capture delay.
-            let watch_mutes = !self.sources.is_empty()
-                && game.iter().chain(&self.apps).any(|app| app.volume == 0);
             self.last_game = game;
             self.refresh = Instant::now()
-                + if watch_mutes {
+                + if watch_mutes && !self.sources.is_empty() {
                     Duration::from_millis(50)
                 } else {
                     Duration::from_secs(2)
                 };
+        }
+        // A retired tree can no longer be checked for muted descendants.
+        if watch_mutes {
+            self.draining.clear();
         }
         for (source, pending) in self.sources.values_mut() {
             // Exit during polling must use this block's cutoff, even though
             // the next pass will detach the client from the PID map.
             let live = |pending: &mut Pending| {
                 let alive = running(&source.process);
-                if !alive {
+                if !alive && watch_mutes {
+                    pending.packets.clear();
+                } else if !alive {
                     pending.truncate_at(elapsed_frames(self.origin.elapsed()));
                 }
                 alive
@@ -594,6 +599,23 @@ mod tests {
             last,
             [[0.25, -0.125], [0.25, -0.125], [0.25, -0.125], [0.; 2]]
         );
+        assert!(mix.draining.is_empty());
+
+        // The parent exited between snapshots. Its tail could contain a
+        // muted child, even if the child has also exited by the next scan.
+        mix.apps.push(ApplicationAudio {
+            executable: "muted.exe".into(),
+            volume: 0,
+        });
+        let replacement = sources.get_mut(&7).unwrap();
+        replacement.0 = false;
+        replacement.1.packets.push_back(packet(48_008));
+        retire_exited(&mut sources, &mut mix.draining, |&alive| alive, 48_012);
+        let mut blocks = vec![[[0.; 2]; super::super::BLOCK]; 3];
+        let mut output = [[0.; 2]; 4];
+        mix.mix(48_008, &mut output, &mut blocks, 100)?;
+        assert_eq!(output, [[0.; 2]; 4]);
+        assert_eq!(blocks[2][..4], [[0.; 2]; 4]);
         assert!(mix.draining.is_empty());
         Ok(())
     }
