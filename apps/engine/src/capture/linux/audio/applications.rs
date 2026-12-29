@@ -302,7 +302,7 @@ fn record(selection: Selection, mut outputs: Vec<UnixStream>, stop: &AtomicBool)
 #[test]
 fn game_precedes_selected_wine_program_and_its_parent() -> Result<()> {
     use clipp_protocol::ApplicationAudio;
-    use std::{fs, os::unix::process::CommandExt, process::Stdio};
+    use std::{fs, io::Read, os::unix::process::CommandExt, process::Stdio};
 
     let dir = tempfile::tempdir()?;
     let loader = dir.path().join("wine64-preloader");
@@ -312,7 +312,11 @@ fn game_precedes_selected_wine_program_and_its_parent() -> Result<()> {
     let mut child = Command::new(loader)
         .arg0(format!("Z:{}", game.display()))
         .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()?;
+    // Wait for cat to run before reading the Wine command line from /proc.
+    child.stdin.as_mut().unwrap().write_all(b"x")?;
+    child.stdout.as_mut().unwrap().read_exact(&mut [0])?;
     let mut selection = Selection {
         prefs: Preferences {
             game_volume: Some(40),
