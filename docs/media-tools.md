@@ -141,10 +141,10 @@ timestamps to MP4 with stream copy, checks the codec and verifies duration
 with ffprobe. Publish `Session-<id>.bookmarks.json` before the MP4.
 
 **Restart.** Windows job objects stop child encoders on exit. On Linux and
-macOS, FFmpeg holds a run lock while it finishes writing. If a custom
-recording volume lacks advisory locks, the recorder marks the run and uses
-a lock beside `engine.lock`. Startup allows four seconds total for previous
-writers to exit before deferring affected saves to the next launch. Older
+macOS, FFmpeg holds a lock in each run until it finishes writing. Recording
+requires a folder that supports file locking. Startup allows four seconds
+total for previous writers to exit. If a writer is still active or its lock
+cannot be verified, recovery retains the run and reports the error. Older
 runs without a lock recover immediately.
 
 Recovery saves requested exports and sessions through the last complete

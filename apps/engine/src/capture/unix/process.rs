@@ -109,7 +109,7 @@ pub(in crate::capture) fn spawn_ffmpeg(mut cmd: Command, dir: &Path) -> Result<C
         .stderr(Stdio::piped())
         // FFmpeg uses stdin for video and stderr for progress. Its unused
         // stdout keeps the run locked through EOF even if the engine dies.
-        .stdout(super::writer::lease(dir).context("Lock recording run")?)
+        .stdout(super::writer::lease(dir)?)
         .spawn()
         .context("Start FFmpeg encoder")?;
     drop(cmd); // Release the parent's copies of the lease and audio sockets.

@@ -201,13 +201,23 @@ mod tests {
         std::os::unix::fs::symlink("missing", &lease)?;
         blocked()?;
         fs::remove_file(&lease)?;
-        fs::write(&lease, b"unknown")?;
+        for marker in [b"local\n".as_slice(), b"unknown"] {
+            fs::write(&lease, marker)?;
+            blocked()?;
+            assert_eq!(fs::read(&lease)?, marker);
+        }
+        fs::remove_file(&lease)?;
+        let unrelated = root.path().join("unrelated");
+        fs::write(&unrelated, b"")?;
+        fs::hard_link(&unrelated, &lease)?;
         blocked()?;
         fs::remove_file(&lease)?;
-        drop(active);
         assert!(restart()?.jobs[0].ready());
         assert_eq!(Job::load(job.dir)?.intent.end, Some(4.0));
-        assert!(!run.exists() && !replay.exists());
+        assert!(!run.exists() && replay.is_dir() && unrelated.is_file());
+        drop(active);
+        restart()?;
+        assert!(!replay.exists());
         Ok(())
     }
 
