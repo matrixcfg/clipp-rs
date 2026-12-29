@@ -131,29 +131,17 @@ fn preset_queue_rejection_restores_the_last_queued_rows() -> anyhow::Result<()> 
     store.invoke_edit_preset(ARENA.into(), "Arena".into());
     let rows = || store.get_preset_groups().row_data(0).unwrap().fields;
     let length = || rows().row_data(1).unwrap();
-    use slint::platform::{Key, PointerEventButton, WindowEvent};
+    use slint::platform::Key;
     ui.window().set_size(slint::LogicalSize::new(1170., 760.));
     ui.show()?;
-    let press = |key: Key| {
-        let text: slint::SharedString = key.into();
-        ui.window()
-            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
-        ui.window()
-            .dispatch_event(WindowEvent::KeyReleased { text });
-    };
     let focus_length = || {
-        let button = PointerEventButton::Left;
-        let position = slint::LogicalPosition::new(815., 209.);
-        ui.window()
-            .dispatch_event(WindowEvent::PointerPressed { button, position });
-        ui.window()
-            .dispatch_event(WindowEvent::PointerReleased { button, position });
-        press(Key::Tab);
-        press(Key::Tab);
+        ui.click_at(815., 209.);
+        ui.press_key(Key::Tab);
+        ui.press_key(Key::Tab);
     };
     focus_length();
-    press(Key::DownArrow);
-    press(Key::DownArrow);
+    ui.press_key(Key::DownArrow);
+    ui.press_key(Key::DownArrow);
     let preset = next_preset(&jobs);
     assert_eq!(preset.replay_seconds, Some(60));
     assert_eq!(length().index, 3);
@@ -165,7 +153,7 @@ fn preset_queue_rejection_restores_the_last_queued_rows() -> anyhow::Result<()> 
     assert!(jobs.try_recv().is_err());
 
     focus_length();
-    press(Key::DownArrow);
+    ui.press_key(Key::DownArrow);
     assert_eq!(next_preset(&jobs).replay_seconds, Some(120));
     send(Update::PresetResult(
         ARENA.into(),

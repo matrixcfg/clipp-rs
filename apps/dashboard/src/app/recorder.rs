@@ -414,10 +414,7 @@ mod tests {
     use super::{Dashboard, Job, settings, storage_fraction, storage_size};
     use crate::{AppPage, SettingsSection, Store, Theme, app, platform::client::Update};
     use clipp_protocol::{AppTheme, Choice, Settings, Sources, Status};
-    use slint::{
-        ComponentHandle,
-        platform::{Key, PointerEventButton, WindowEvent},
-    };
+    use slint::{ComponentHandle, platform::Key};
     use std::sync::mpsc;
 
     fn dashboard(section: SettingsSection) -> anyhow::Result<Dashboard> {
@@ -431,23 +428,10 @@ mod tests {
         Ok(ui)
     }
 
-    fn press(ui: &Dashboard, key: impl Into<slint::SharedString>) {
-        let text = key.into();
-        ui.window()
-            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
-        ui.window()
-            .dispatch_event(WindowEvent::KeyReleased { text });
-    }
-
     fn choose(ui: &Dashboard, x: f32, y: f32, key: Key) {
-        let position = slint::LogicalPosition::new(x, y);
-        let button = PointerEventButton::Left;
-        ui.window()
-            .dispatch_event(WindowEvent::PointerPressed { position, button });
-        ui.window()
-            .dispatch_event(WindowEvent::PointerReleased { position, button });
-        press(ui, key);
-        press(ui, Key::Return);
+        ui.click_at(x, y);
+        ui.press_key(key);
+        ui.press_key(Key::Return);
     }
 
     fn pick_microphone(ui: &Dashboard, key: Key) {
@@ -790,7 +774,7 @@ mod tests {
         reply(quick_result(None, Ok(())));
         assert!(!ui.get_connected() && ui.get_recorder_menu_open());
         assert_eq!(ui.global::<Store>().get_active_microphone(), 0);
-        press(&ui, Key::UpArrow);
+        ui.press_key(Key::UpArrow);
         assert!(
             jobs.try_recv().is_err(),
             "Clamping at Off is not a selection"
@@ -870,14 +854,14 @@ mod tests {
         let (tx, requests) = mpsc::channel();
         ui.on_register_game(move |path, name| tx.send((path, name)).unwrap());
         ui.invoke_name_custom_game("game.exe".into(), "".into());
-        press(&ui, Key::Return);
+        ui.press_key(Key::Return);
         assert!(requests.try_recv().is_err());
-        press(&ui, "Sample");
+        ui.press_key("Sample");
         ui.set_connected(false);
-        press(&ui, Key::Return);
+        ui.press_key(Key::Return);
         assert!(requests.try_recv().is_err());
         ui.set_connected(true);
-        press(&ui, Key::Return);
+        ui.press_key(Key::Return);
         assert_eq!(requests.try_recv()?, ("game.exe".into(), "Sample".into()));
         Ok(())
     }
@@ -936,12 +920,7 @@ mod tests {
             let image = ui.window().take_snapshot()?;
             crate::save_snapshot(path, &image)?;
         }
-        let position = slint::LogicalPosition::new(976., 346.);
-        let button = PointerEventButton::Left;
-        ui.window()
-            .dispatch_event(WindowEvent::PointerPressed { position, button });
-        ui.window()
-            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        ui.click_at(976., 346.);
         assert!(store.get_hardware_acceleration());
         let Job::Settings(edit) = jobs.try_recv()? else {
             anyhow::bail!("Expected dashboard edit")
@@ -977,20 +956,10 @@ mod tests {
         app.borrow_mut().settings = Some(base.clone());
         app.borrow().sync_pending_settings(&ui);
         ui.show()?;
-        let position = slint::LogicalPosition::new(432., 192.);
-        let button = PointerEventButton::Left;
-        ui.window()
-            .dispatch_event(WindowEvent::PointerPressed { position, button });
-        ui.window()
-            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        ui.click_at(432., 192.);
         assert_eq!(theme.get_canvas(), slint::Color::from_rgb_u8(29, 26, 24));
-        for key in [Key::Tab, Key::Return] {
-            let text: slint::SharedString = key.into();
-            ui.window()
-                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
-            ui.window()
-                .dispatch_event(WindowEvent::KeyReleased { text });
-        }
+        ui.press_key(Key::Tab);
+        ui.press_key(Key::Return);
         assert_eq!(theme.get_canvas(), slint::Color::from_rgb_u8(0, 0, 0));
         assert_eq!(theme.get_player(), theme.get_canvas());
         assert_eq!(theme.get_player_controls(), theme.get_canvas());
