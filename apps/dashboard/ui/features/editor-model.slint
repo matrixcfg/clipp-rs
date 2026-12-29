@@ -1,4 +1,13 @@
+export struct Fader { name: string, level: int, muted: bool, locked: bool, grouped: bool }
+
 export global Editor {
+    in property <[Fader]> faders;
+    in property <[int]> visible-faders;
+    in property <bool> adjusted;
+    in-out property <bool> mixer-open;
+    callback adjust(int, int);
+    callback mute(int);
+    callback reset-mix;
     in property <bool> supported;
     in property <bool> active;
     in property <bool> ready;

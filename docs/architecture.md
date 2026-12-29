@@ -97,8 +97,8 @@ This keeps the strict `status.settings` schema readable by older dashboards.
    and [HDR conversion](../apps/engine/src/capture/windows/hdr.h). WASAPI supplies
    device or process-tree loopback and microphone audio. Apply [mic filtering](../apps/engine/src/capture/windows/audio/denoise.rs)
    before mixing. [Track order](../apps/engine/src/capture/tracks.rs) follows
-   the run settings. The save intent carries track names across recovery
-   without executable paths. See [media tools](media-tools.md) for clocks and limits.
+   the run settings. The save intent carries track names and recording levels
+   across recovery without executable paths. See [media tools](media-tools.md) for clocks and limits.
 3. **Save.** Pin the requested range in the [spool](../apps/engine/src/capture/spool.rs)
    before pruning. Sessions pin the same stream until stopped. The exporter
    remuxes to MP4 without re-encoding. [Recovery](../apps/engine/src/capture/recovery.rs)
@@ -226,6 +226,33 @@ shift retained bookmarks to the new origin. External exports and clipboard files
 omit game metadata. Only the dashboard writes to the clipboard after a request
 it initiated. [Editor](../apps/dashboard/src/app/editor.rs) ·
 [Rendering](../apps/engine/src/storage/edit.rs)
+
+### Editor audio
+
+For full-length uncapped edits, the worker can copy compatible H.264 at High
+or at Balanced up to 1080p. Copying stereo AAC requires an unchanged route and
+gain. A trim always re-encodes to avoid including audio before the selection.
+
+The MP4 tag `clipp_mix_v1` stores the optional system group, isolated source
+levels and whether each stream precedes its fader. Windows and Linux gate zero
+levels before splitting. Process selection, microphone gating and filtering
+remain upstream. An aggregate system track retains the balance of its members.
+Only separate streams following **Recording mix** are treated as isolated.
+Missing metadata means unity relative to the stored samples. Backends that
+apply gain before the split must mark those tracks as post-fader. In that case
+each slider applies the ratio between the new and recorded levels. A recorded
+zero stays silent.
+
+[Routing](../crates/protocol/src/mixer.rs) is shared by the dashboard and engine.
+Track zero supplies the original balance. Changing a source replaces that route
+with the weighted isolated tracks. Adjusted all-track exports apply the mix to
+each retained stream and mark those gains as baked in. Single-track exports drop
+the routing tag. The [preview](../apps/dashboard/src/app/editor/preview.rs)
+mutes the native player during processing, aligns a bounded queue of stereo
+samples to its video clock and changes weights at the output buffer. Device
+startup or a seek can briefly silence audio while decoding catches up.
+The [export filters](../apps/engine/src/storage/edit/audio.rs) use the same
+linear gain and soft knee above 0.9.
 
 ## Dashboard
 

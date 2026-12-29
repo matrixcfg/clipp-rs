@@ -1249,6 +1249,7 @@ fn edits_keep_sources_and_only_publish_verified_outputs() {
         start_us: 500_000,
         end_us: 4_500_000,
         audio: Some(EditAudio::Track(1)),
+        levels: vec![],
         quality: Quality::High,
         limit_mb: Some(1),
         output: EditOutput::Library {

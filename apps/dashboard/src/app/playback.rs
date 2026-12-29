@@ -69,6 +69,9 @@ impl App {
     }
 
     fn clear_player(&mut self, ui: &Dashboard) {
+        if let Some(edit) = &mut self.editor {
+            edit.preview = None;
+        }
         self.editor_retry = Default::default();
         if self.player.is_some() {
             self.save_playback_volume(ui);
@@ -180,5 +183,6 @@ impl App {
         if !matches!(self.editor_retry, super::editor::Retry::Idle) {
             self.restore_editor_playback(ui);
         }
+        self.tick_mix(ui);
     }
 }

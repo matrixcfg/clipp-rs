@@ -4,6 +4,7 @@ from array import array
 from cmath import exp
 from contextlib import contextmanager
 from math import sin, tau
+import json
 import os
 from pathlib import Path
 import subprocess as sp
@@ -110,6 +111,13 @@ def check_tracks(video, off=None):
 def check_app_tracks(video, streams, mic, restart):
     names = ["Recording mix", "Game"] + (["Microphone"] if mic else []) + ["Chat", "Music"]
     assert [s["tags"]["handler_name"] for s in streams[1:]] == names, streams
+    tags = json.loads(sp.check_output([
+        "ffprobe", "-v", "error", "-show_entries", "format_tags=clipp_mix_v1", "-of", "json", video,
+    ]))["format"]["tags"]
+    mix = json.loads(tags["clipp_mix_v1"])
+    assert mix["system"] == 100
+    assert [s["level"] for s in mix["sources"]] == [100] + ([100] if mic else []) + [50, 100]
+    assert all(s["pre_fader"] for s in mix["sources"])
     expected = [[*CHAT_TONES, MUSIC_TONE] + ([1200] if mic else []), []]
     if mic:
         expected.append([1200])
@@ -126,6 +134,13 @@ def check_app_tracks(video, streams, mic, restart):
         print(video.name.split("-")[0], names[i], levels, flush=True)
         for f, level in levels.items():
             assert level > 350 if f in tones else level < 150, (names[i], levels)
+        # Both chat tones should be at 50% in the recording mix and full
+        # strength in the isolated stream, including after an unadjusted trim.
+        if i == 0:
+            recorded = levels
+        if names[i] == "Chat":
+            for f in CHAT_TONES:
+                assert 0.4 < recorded[f] / levels[f] < 0.6, (recorded, levels)
         if restart and names[i] == "Music":
             assert peak(samples[:12000], MUSIC_TONE) > 350 and peak(samples[-12000:], MUSIC_TONE) > 350
             assert min(peak(samples[n:n+4000], MUSIC_TONE) for n in range(12000, len(samples)-12000, 2000)) < 100

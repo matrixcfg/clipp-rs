@@ -1,6 +1,7 @@
 mod artwork;
 pub use artwork::{artwork_path, icon_path};
 pub mod media;
+pub mod mixer;
 mod model;
 mod presets;
 pub use presets::{

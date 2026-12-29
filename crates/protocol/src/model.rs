@@ -245,6 +245,9 @@ pub struct ClipEdit {
     pub quality: Quality,
     pub limit_mb: Option<u32>,
     pub output: EditOutput,
+    /// Master, optional system group, isolated tracks. Muted faders send zero.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub levels: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

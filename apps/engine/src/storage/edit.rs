@@ -15,6 +15,11 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+mod audio;
+#[cfg(test)]
+mod mixer_tests;
+use audio::{AudioPlan, complete};
+
 impl Library {
     pub(crate) fn render(&self, edit: &ClipEdit, job: &Render) -> Result<RenderState, String> {
         let source = self.detail(&edit.id)?;
@@ -62,44 +67,24 @@ impl Library {
         let staging = target.with_file_name(format!("{id}.part"));
         let mut journal_started = false;
         let result = (|| {
-            let all = if edit.audio == Some(EditAudio::All) {
-                let info = self.probe(&source.path)?;
-                if !(1..=32).contains(&info.audio_tracks.len()) {
-                    return Err("Choose a video with 1 to 32 audio tracks".into());
-                }
-                Some(info)
-            } else {
-                None
-            };
-            let count = all
-                .as_ref()
-                .map_or(usize::from(edit.audio.is_some()), |info| {
-                    info.audio_tracks.len()
-                });
-            // Seeking to a video keyframe can include audio before the selection.
-            // Copy complete AAC streams only when neither a trim nor a size cap applies.
-            let copy = all.as_ref().is_some_and(|info| {
-                info.aac
-                    && info.audio_tracks.iter().all(|track| track.stereo)
-                    && edit.start_us == 0
-                    && edit.end_us == source.duration_ms * 1000
-                    && edit.limit_mb.is_none()
-            });
-            let tracks = all
-                .as_ref()
-                .map(|info| info.audio_tracks.as_slice())
-                .unwrap_or_default();
-            let bytes = self.encode_selection(&source, &staging, edit, job, tracks, copy)?;
+            let input = self.probe(&source.path)?;
+            let audio = AudioPlan::new(edit, &input)?;
+            let bytes = self.encode_selection(&source, &staging, edit, job, &input, &audio)?;
             checked(super::files::sync_staging(&staging))?;
             let output = self.probe(&staging)?;
             let duration = (edit.end_us - edit.start_us) / 1000;
             if !output.h264
                 || !output.aac
-                || output.audio_tracks.len() != count
+                || output.audio_tracks.len() != audio.count
+                || audio
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|mix| mix != &output.mix)
                 || output.audio_tracks.iter().enumerate().any(|(i, track)| {
                     !track.stereo
                         || track.default != (i == 0)
-                        || tracks
+                        || audio
+                            .tracks
                             .get(i)
                             .is_some_and(|input| !input.name.is_empty() && input.name != track.name)
                 })
@@ -212,8 +197,8 @@ impl Library {
         staging: &Path,
         edit: &ClipEdit,
         job: &Render,
-        tracks: &[super::video::AudioInfo],
-        copy: bool,
+        input: &super::video::VideoInfo,
+        plan: &AudioPlan<'_>,
     ) -> Result<u64, String> {
         let duration = edit.end_us - edit.start_us;
         let (crf, height, audio_rate) = match edit.quality {
@@ -221,8 +206,14 @@ impl Library {
             Quality::Balanced => ("22", Some(1080), 160),
             Quality::Compact => ("26", Some(720), 96),
         };
-        let count = tracks.len().max(usize::from(edit.audio.is_some()));
-        let mut budget = video_budget(edit, audio_rate * count as u64)?;
+        let mut budget = video_budget(edit, audio_rate * plan.count as u64)?;
+        let copy_video = complete(edit, input)
+            && input.h264
+            && match edit.quality {
+                Quality::High => true,
+                Quality::Balanced => input.height.is_some_and(|h| h <= 1080),
+                Quality::Compact => false,
+            };
         for _ in 0..3 {
             if job.cancelled() {
                 return Err("Render cancelled".into());
@@ -253,59 +244,66 @@ impl Library {
                 "-1",
                 "-map_chapters",
                 "-1",
-                "-c:v",
-                "libx264",
-                "-threads:v",
-                "3",
-                "-preset",
-                "veryfast",
-                "-pix_fmt",
-                "yuv420p",
-                "-fps_mode",
-                "vfr",
-                "-crf",
-                crf,
             ]);
-            // Native-resolution exports can queue several full 4K frames.
-            // Keep lookahead parallel with two queued inputs and preserve the
-            // preset's rate control depth.
-            if height.is_none() {
-                command.args(["-x264-params", "sync-lookahead=2"]);
-            }
-            let scale = height.map_or_else(
-                || "scale=ceil(iw/2)*2:ceil(ih/2)*2".into(),
-                |h| format!("scale=-2:min({h}\\,ceil(ih/2)*2)"),
-            );
-            command.args(["-vf", &scale]);
-            if let Some((_, rate)) = budget {
-                // Leave headroom for the initial VBV burst, container and encoder delay.
+            if copy_video {
+                command.args(["-c:v", "copy"]);
+            } else {
                 command.args([
-                    "-maxrate",
-                    &format!("{rate}k"),
-                    "-bufsize",
-                    &format!("{}k", rate / 2),
+                    "-c:v",
+                    "libx264",
+                    "-threads:v",
+                    "3",
+                    "-preset",
+                    "veryfast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-fps_mode",
+                    "vfr",
+                    "-crf",
+                    crf,
                 ]);
+                // Native-resolution exports can queue several full 4K frames.
+                // Keep lookahead parallel with two queued inputs and preserve the
+                // preset's rate control depth.
+                if height.is_none() {
+                    command.args(["-x264-params", "sync-lookahead=2"]);
+                }
+                let scale = height.map_or_else(
+                    || "scale=ceil(iw/2)*2:ceil(ih/2)*2".into(),
+                    |h| format!("scale=-2:min({h}\\,ceil(ih/2)*2)"),
+                );
+                command.args(["-vf", &scale]);
+                if let Some((_, rate)) = budget {
+                    // Leave headroom for the initial VBV burst, container and encoder delay.
+                    command.args([
+                        "-maxrate",
+                        &format!("{rate}k"),
+                        "-bufsize",
+                        &format!("{}k", rate / 2),
+                    ]);
+                }
             }
             if let Some(audio) = edit.audio {
-                let map = match audio {
-                    EditAudio::Track(index) => format!("0:a:{index}"),
-                    EditAudio::All => "0:a".into(),
-                };
-                command.args([
-                    "-map",
-                    &map,
-                    "-disposition:a",
-                    "0",
-                    "-disposition:a:0",
-                    "default",
-                ]);
-                if copy {
+                if let Some(filters) = &plan.filters {
+                    command.args(["-filter_complex_threads", "1", "-filter_complex", filters]);
+                    for i in 0..plan.count {
+                        command.args(["-map", &format!("[out{i}]")]);
+                    }
+                } else {
+                    let map = match audio {
+                        EditAudio::Track(index) => format!("0:a:{index}"),
+                        EditAudio::All => "0:a".into(),
+                    };
+                    command.args(["-map", &map]);
+                }
+                command.args(["-disposition:a", "0", "-disposition:a:0", "default"]);
+                if plan.copy {
                     command.args(["-c:a", "copy"]);
                 } else {
                     command.args(["-c:a", "aac", "-b:a", &format!("{audio_rate}k"), "-ac", "2"]);
                 }
                 // Restore only the names after dropping private input metadata.
-                for (i, track) in tracks.iter().enumerate() {
+                for (i, track) in plan.tracks.iter().enumerate() {
                     if !track.name.is_empty() {
                         command.args([
                             format!("-metadata:s:a:{i}"),
@@ -320,7 +318,7 @@ impl Library {
             let game = matches!(edit.output, EditOutput::Library { .. })
                 .then_some(source.game.as_deref())
                 .flatten();
-            mp4_metadata(&mut command, game);
+            mp4_metadata(&mut command, game, plan.metadata.as_ref());
             let timeout = Duration::from_secs((duration / 100000).clamp(60, 12 * 3600));
             run_media(
                 command.args(["-f", "mp4"]).arg(staging),

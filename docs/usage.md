@@ -110,6 +110,10 @@ Test the mic for five seconds. Turn both sources off for silent video.
   the same track when they restart. The recording mix plays by default. Each
   additional stereo AAC track uses more CPU and storage. The default is
   48 kHz at 256 kbps per track, with 160 and 320 kbps options.
+- **Separate** and **Per application** keep enabled sources at their original
+  level for [later adjustments](#adjust-audio). A low volume can still be
+  raised. Set a source to zero or turn it off to leave its sound out of every
+  track. Push to talk still discards audio while the key is up.
 
 ## Recording settings
 
@@ -196,8 +200,8 @@ also applies to fullscreen. Restore missing files and choose **Retry playback**.
 2. Drag the [selection handles](images/clip-editor.png) or move the playhead
    and press **I** for start and **O** for end. The end frame is excluded.
 3. Choose **Preview selection**. Space pauses or resumes. Select one audio track,
-   **No audio** or **Keep all tracks**. Keeping all previews the first track
-   and includes every track in the new file, even silent or muted ones.
+   **No audio** or **Keep all tracks**. Choose **Mixer** to [adjust audio](#adjust-audio).
+   Switch back to **Clip** to edit the title, quality and file size limit.
 4. Choose **High** for original resolution, **Balanced** for up to 1080p or
    **Compact** for up to 720p. **Custom** limits size to 1–4096 MB.
    If the clip won't fit, shorten it or raise the limit.
@@ -210,6 +214,31 @@ also applies to fullscreen. Restore missing files and choose **Retry playback**.
 
 The original stays intact. Save and export can finish after the dashboard closes.
 Choose **Cancel** during rendering to stop the job.
+
+### Adjust audio
+
+Choose [**Mixer**](images/clip-mixer-after.png) below **Preview selection**.
+Play the selection and drag a slider from 0% to 200%. The speaker beside it
+mutes that row without losing its value. Use the reset arrow beside **Audio**
+to restore the recording levels.
+
+A dot beside **Mixer** shows that you've changed the audio. Switching back to
+[**Clip**](images/clip-mixer-edited.png) keeps your changes. Closing the editor
+discards unsaved changes.
+
+- **Master** changes the whole selection. A mixed recording has only this slider.
+  The player's volume and mute controls affect listening only.
+- **System audio** controls the game and individual apps together. The microphone
+  is independent. A source recorded at 70% opens at 70%. Older tracks without
+  level information open at 100% of the sound already in the file.
+- Choose **Recording mix** for one combined track or choose a source to hear and
+  export it alone. **Keep all tracks** previews the first track and retains each
+  source. With mixer changes, the new file includes the adjusted mix and adjusted
+  sources. Muted tracks in that file contain silence. Without changes, isolated
+  tracks can still play at full level in other players.
+- Boosted peaks are softened to reduce clipping. Audio that clipped before
+  capture cannot be repaired. Adjusted preview uses the default audio output.
+  At speeds other than 1× the pitch of the preview changes.
 
 > [!IMPORTANT]
 > Copying or exporting the whole video from the player includes every audio

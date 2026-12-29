@@ -41,7 +41,7 @@ impl Library {
     pub(super) fn probe_input(&self, input: VideoInput<'_>) -> Result<VideoInfo, String> {
         let mut command = media_command(&self.ffprobe);
         command.args(["-v", "error", "-show_entries",
-            "format=format_name,duration:format_tags=clipp_game:stream=codec_type,codec_name,pix_fmt,duration,channels:stream_disposition=attached_pic,default:stream_tags=handler_name",
+            "format=format_name,duration:format_tags=clipp_game,clipp_mix_v1:stream=height,codec_type,codec_name,pix_fmt,duration,channels:stream_disposition=attached_pic,default:stream_tags=handler_name",
             "-of", "json"]);
         let output = invoke(input.attach(&mut command)?, "FFprobe", QUICK_JOB)?;
         let probed: Probe = checked(serde_json::from_slice(&output))?;
@@ -63,7 +63,22 @@ impl Library {
             .and_then(seconds)
             .or_else(|| video.duration.as_deref().and_then(seconds))
             .ok_or("File has no valid video duration")?;
+        let audio: Vec<_> = probed
+            .streams
+            .iter()
+            .filter(|s| s.codec_type == "audio")
+            .collect();
+        let mix = clipp_protocol::mixer::RecordedMix::read(
+            probed.format.tags.clipp_mix_v1.as_deref(),
+            audio.len(),
+            audio
+                .first()
+                .and_then(|s| s.tags.handler_name.as_deref())
+                .unwrap_or_default(),
+        );
         Ok(VideoInfo {
+            mix,
+            height: video.height,
             game: probed
                 .format
                 .tags
@@ -76,10 +91,8 @@ impl Library {
                 .split(',')
                 .any(|name| name == "mov"),
             h264: video.codec_name == "h264" && video.pix_fmt.as_deref() == Some("yuv420p"),
-            audio_tracks: probed
-                .streams
-                .iter()
-                .filter(|s| s.codec_type == "audio")
+            audio_tracks: audio
+                .into_iter()
                 .map(|s| AudioInfo {
                     stereo: s.channels == Some(2),
                     default: s.disposition.as_ref().is_some_and(|d| d.default != 0),
@@ -141,7 +154,11 @@ impl Library {
                 .saturating_mul(8)
                 .clamp(60, 12 * 3600),
         );
-        mp4_metadata(&mut command, info.game.as_deref());
+        mp4_metadata(
+            &mut command,
+            info.game.as_deref(),
+            info.mix.valid(info.audio_tracks.len()).then_some(&info.mix),
+        );
         invoke(command.args(["-f", "mp4"]).arg(staging), "FFmpeg", timeout)?;
         Ok(())
     }
@@ -212,10 +229,12 @@ struct Format {
 struct Tags {
     #[serde(alias = "CLIPP_GAME")]
     clipp_game: Option<String>,
+    clipp_mix_v1: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Stream {
+    height: Option<u32>,
     codec_type: String,
     #[serde(default)]
     codec_name: String,
@@ -245,6 +264,8 @@ pub(super) struct AudioInfo {
 }
 
 pub(super) struct VideoInfo {
+    pub(super) mix: clipp_protocol::mixer::RecordedMix,
+    pub(super) height: Option<u32>,
     pub(super) game: Option<String>,
     pub(super) duration_ms: u64,
     pub(super) mov: bool,

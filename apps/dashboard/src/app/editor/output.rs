@@ -130,13 +130,19 @@ impl App {
             EditOutput::Export { .. } => Destination::Export,
             EditOutput::Clipboard => Destination::Clipboard((self.render.sequence)()),
         };
+        let audio = super::audio_selection(editor.get_track(), count);
         let request = ClipEdit {
             id: clip.id.clone(),
             output,
             limit_mb,
             start_us: edit.range.start,
             end_us: edit.range.end,
-            audio: super::audio_selection(editor.get_track(), count),
+            audio,
+            levels: if editor.get_adjusted() && audio.is_some() {
+                super::mixer::levels(&editor)
+            } else {
+                vec![]
+            },
             quality: match editor.get_quality() {
                 0 => Quality::High,
                 2 => Quality::Compact,

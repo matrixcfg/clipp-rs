@@ -44,7 +44,7 @@ fn recording(root: &Path, time: f64) -> Result<Capture> {
     };
     encoder.progress.lock().unwrap().time = time;
     capture.run = Some(Run {
-        audio_tracks: vec![],
+        audio_tracks: Default::default(),
         selector: Selector::Display(0),
         games: Timeline::default(),
         id,

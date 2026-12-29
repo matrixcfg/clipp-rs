@@ -79,6 +79,7 @@ fn verify_legacy(
     ensure!(
         video.frames == expected.frames
             && video.audio_tracks == expected.audio_tracks
+            && video.mix == expected.mix
             && (video.start.context("Missing video start")? - start).abs() <= 0.002
             && (expected.seconds - video.seconds).abs() <= offset + 0.002
             && seek::sync_samples(&reference, frames)? == seek::sync_samples(path, frames)?
