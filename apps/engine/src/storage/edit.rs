@@ -62,9 +62,14 @@ impl Library {
         let staging = target.with_file_name(format!("{id}.part"));
         let result = (|| {
             let all = if edit.audio == Some(EditAudio::All) {
-                let info = self.probe(&source.path)?;
+                let mut info = self.probe(&source.path)?;
                 if !(1..=32).contains(&info.audio_tracks.len()) {
                     return Err("Choose a video with 1 to 32 audio tracks".into());
+                }
+                for (i, track) in info.audio_tracks.iter_mut().enumerate() {
+                    if !crate::capture::tracks::valid_name(&track.name) {
+                        track.name = format!("Track {}", i + 1);
+                    }
                 }
                 Some(info)
             } else {
@@ -103,9 +108,7 @@ impl Library {
                 || output.audio_tracks.iter().enumerate().any(|(i, track)| {
                     !track.stereo
                         || track.default != (i == 0)
-                        || tracks
-                            .get(i)
-                            .is_some_and(|input| !input.name.is_empty() && input.name != track.name)
+                        || tracks.get(i).is_some_and(|input| input.name != track.name)
                 })
                 || output.duration_ms.abs_diff(duration) > 125
             {
@@ -302,12 +305,10 @@ impl Library {
                 }
                 // Restore only the names after dropping private input metadata.
                 for (i, track) in tracks.iter().enumerate() {
-                    if !track.name.is_empty() {
-                        command.args([
-                            format!("-metadata:s:a:{i}"),
-                            format!("handler_name={}", track.name),
-                        ]);
-                    }
+                    command.args([
+                        format!("-metadata:s:a:{i}"),
+                        format!("handler_name={}", track.name),
+                    ]);
                 }
             } else {
                 command.arg("-an");

@@ -8,7 +8,7 @@ mod macos;
 mod progress;
 mod recovery;
 mod spool;
-mod tracks;
+pub(crate) mod tracks;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]

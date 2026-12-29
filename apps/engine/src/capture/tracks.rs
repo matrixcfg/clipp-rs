@@ -74,7 +74,7 @@ pub(super) fn names(settings: &Settings) -> Vec<String> {
     names
 }
 
-pub(super) fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.trim().is_empty()
         && name.chars().count() <= 48
         && !name.contains(['/', '\\', ':'])
