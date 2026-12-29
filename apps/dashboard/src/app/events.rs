@@ -346,6 +346,29 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
     on!(store.on_favorite_clip, |app, ui, id, enabled| {
         app.borrow_mut().favorite(&ui, id.to_string(), enabled);
     });
+    on!(store.on_drag_card, |app, ui, id| {
+        let mut app = app.borrow_mut();
+        app.stop_preview(&ui);
+        let path = app
+            .page
+            .clips
+            .iter()
+            .find(|c| c.id == id.as_str() && !c.trashed)
+            .map(|c| c.path.clone())
+            .filter(|path| path.is_file());
+        #[cfg(windows)]
+        let started = path.is_some_and(|path| dialogs::drag_file(&ui, &path).is_ok());
+        #[cfg(target_os = "linux")]
+        let started = path
+            .zip(app.drag.as_mut())
+            .is_some_and(|(path, drag)| drag.start(&ui, &path).is_ok());
+        if !started {
+            message(
+                &ui,
+                "Couldn’t share the file. Check the original and try again.",
+            );
+        }
+    });
     let weak = ui.as_weak();
     let state = app.clone();
     ui.global::<crate::Store>().on_export_card(move |id| {

@@ -46,6 +46,8 @@ struct App {
     browse_token: u64,
     page: Page,
     thumbnails: crate::features::library::Thumbnails,
+    #[cfg(target_os = "linux")]
+    drag: Option<crate::platform::drag::Drag>,
     details: crate::features::library::Loader,
     pending_trash: std::collections::VecDeque<clipp_protocol::TrashAction>,
     pending_favorites: std::collections::HashMap<String, (usize, bool)>,
@@ -185,10 +187,21 @@ fn run_window(
             && let Some(marker) = marker.take()
         {
             ready.set(true);
+            #[cfg(target_os = "linux")]
+            {
+                app.borrow_mut().drag = crate::platform::drag::Drag::attach(&ui);
+            }
             match frame::InstanceWindow::attach(&ui, marker) {
                 Ok(window) => instance = Some(window),
                 Err(error) => message(&ui, error.to_string()),
             }
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(mut app) = app.try_borrow_mut()
+            && let Some(drag) = &mut app.drag
+            && drag.handle(event)
+        {
+            return EventResult::PreventDefault;
         }
         #[cfg(target_os = "linux")]
         if let Some(frame) = instance.as_mut()
@@ -262,6 +275,8 @@ fn bind_dashboard(
         browse_token: 0,
         page: Page::default(),
         thumbnails: Default::default(),
+        #[cfg(target_os = "linux")]
+        drag: None,
         details: Default::default(),
         pending_trash: Default::default(),
         pending_favorites: Default::default(),

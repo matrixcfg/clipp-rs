@@ -143,6 +143,8 @@ The choice affects only the dashboard.
   **Sessions → No bookmarks** finds unmarked sessions.
 - **Preview.** Hover over a [video card](images/library-preview.png) for muted
   playback. Use the speaker for sound or continue in fullscreen from that point.
+- **Share the original.** [Drag a video card](images/library-drag.png) into
+  a chat, folder or editor. The original stays in your library. Press Esc to cancel.
 - **Remove clips.** Open a card's menu or check several thumbnails on the same
   page and choose **Move to trash**. Trash keeps bookmarks with the video.
   In [Trash](images/trash.png), hover over a thumbnail and check the box in its
@@ -206,7 +208,7 @@ The original stays intact. Save and export can finish after the dashboard closes
 Choose **Cancel** during rendering to stop the job.
 
 > [!IMPORTANT]
-> Copying or exporting the whole video from the player includes every audio
+> Sharing the original by drag and drop, copy or export includes every audio
 > track, even when playback is muted. A mic already mixed into one track
 > cannot be separated.
 
