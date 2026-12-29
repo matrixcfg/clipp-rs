@@ -38,6 +38,13 @@ The first replay sets the **Clip** button length even if you clear its key.
 A game preset can override this length. Only the first replay can share a key
 with bookmarks. All shortcuts work with the dashboard closed.
 
+**Clip and copy** uses the first replay length, including game overrides.
+Assign a spare shortcut such as Ctrl+F8. Wait for **Saved and copied**, then
+paste into an app that accepts files. This shares the original MP4 with all
+its audio tracks. The replay stays in your library even if copying fails.
+Copying expires after 10 seconds. On Windows, copying something else while
+the clip saves also cancels the copy.
+
 | Replay | Default key | Suggested length |
 | --- | --- | --- |
 | First (Clip button) | F8 | 30 seconds |

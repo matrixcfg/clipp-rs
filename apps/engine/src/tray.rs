@@ -27,8 +27,8 @@ pub(crate) struct Chord {
     trigger: Trigger,
 }
 
-// Replay, session, bookmark, shared replay/bookmark, screenshot, then three alternate replays.
-const SLOT_COUNT: usize = 8;
+// Replay, session, bookmark, shared replay/bookmark, screenshot, three alternate replays, clip and copy.
+const SLOT_COUNT: usize = 9;
 type Keys = [Option<Chord>; SLOT_COUNT];
 
 fn chord(s: &str) -> Result<Option<Chord>> {
@@ -91,9 +91,13 @@ pub fn validate(save: &str, session: &str, bookmark: &str, screenshot: &str) -> 
         "Choose a separate screenshot shortcut"
     );
     if save.is_some() && save == bookmark {
-        Ok([None, session, None, save, screenshot, None, None, None])
+        Ok([
+            None, session, None, save, screenshot, None, None, None, None,
+        ])
     } else {
-        Ok([save, session, bookmark, None, screenshot, None, None, None])
+        Ok([
+            save, session, bookmark, None, screenshot, None, None, None, None,
+        ])
     }
 }
 
@@ -112,6 +116,14 @@ pub(crate) fn bindings(settings: &clipp_protocol::Settings) -> Result<Keys> {
             index + 2
         );
         keys[5 + index] = binding;
+    }
+    if let Some(options) = &settings.replay_options {
+        let binding = chord(&options.copy_key)?;
+        ensure!(
+            binding.is_none() || !keys.contains(&binding),
+            "Choose a separate shortcut for Clip and copy"
+        );
+        keys[8] = binding;
     }
     Ok(keys)
 }
@@ -152,13 +164,27 @@ mod tests {
         let options = settings.replay_options.get_or_insert_default();
         options.extra[0].key = "Ctrl+F8".into();
         options.extra[1].key = "Alt+F8".into();
+        options.copy_key = "Ctrl+Shift+F8".into();
         let keys = super::bindings(&settings)?;
         assert_eq!(keys[3], chord("F8")?);
         assert_eq!(
             &keys[5..],
-            &[chord("Shift+F8")?, chord("Ctrl+F8")?, chord("Alt+F8")?]
+            &[
+                chord("Shift+F8")?,
+                chord("Ctrl+F8")?,
+                chord("Alt+F8")?,
+                chord("Ctrl+Shift+F8")?
+            ]
         );
-        for conflict in ["f8", "f7 + ALT", "F7", "F8 + shift", "Control+F8", "F12"] {
+        for conflict in [
+            "f8",
+            "f7 + ALT",
+            "F7",
+            "F8 + shift",
+            "Control+F8",
+            "Ctrl+Shift+F8",
+            "F12",
+        ] {
             settings.replay_options.as_mut().unwrap().extra[1].key = conflict.into();
             assert!(super::bindings(&settings).is_err(), "{conflict}");
         }
@@ -183,20 +209,21 @@ mod tests {
                 chord("F7").unwrap(),
                 None,
                 None,
+                None,
                 None
             ]
         );
         assert_eq!(
             validate("F8", "", "Alt+F7", "").unwrap(),
-            [f8, None, session, None, None, None, None, None]
+            [f8, None, session, None, None, None, None, None, None]
         );
         assert_eq!(
             validate("", "Alt+F7", "F8", "").unwrap(),
-            [None, session, f8, None, None, None, None, None]
+            [None, session, f8, None, None, None, None, None, None]
         );
         assert_eq!(
             validate("F8", "Alt+F7", "", "").unwrap(),
-            [f8, session, None, None, None, None, None, None]
+            [f8, session, None, None, None, None, None, None, None]
         );
     }
 }

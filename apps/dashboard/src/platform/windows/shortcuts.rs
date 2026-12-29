@@ -61,7 +61,7 @@ impl Recorder {
         ui.global::<Store>().on_record_shortcut(move |row| {
             let Some(ui) = weak.upgrade() else { return };
             recorder.cancel(&ui);
-            if (0..7).contains(&row)
+            if (0..8).contains(&row)
                 && ui.get_connected()
                 && !ui.get_shortcuts_pending()
                 && recorder.previous.get().is_none()

@@ -75,12 +75,15 @@ pub struct ReplayOptions {
     pub buffer_seconds: Option<u32>,
     // The first two shortcuts keep their original settings and wire format.
     pub extra: [ReplayShortcut; 2],
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub copy_key: String,
 }
 
 impl Default for ReplayOptions {
     fn default() -> Self {
         Self {
             buffer_seconds: None,
+            copy_key: String::new(),
             extra: DEFAULT_EXTRA_SECONDS.map(|seconds| ReplayShortcut {
                 key: String::new(),
                 seconds,
@@ -323,6 +326,10 @@ impl Settings {
                     .buffer_seconds
                     .is_none_or(|s| (1..=MAX_REPLAY_SECONDS).contains(&s)),
                 "Replay buffer must be automatic or 1–{MAX_REPLAY_SECONDS} seconds"
+            );
+            ensure!(
+                options.copy_key.len() <= 64 && !options.copy_key.contains('\0'),
+                "Invalid clip and copy shortcut"
             );
             for action in &options.extra {
                 ensure!(

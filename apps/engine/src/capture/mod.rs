@@ -33,7 +33,11 @@ use std::{
 };
 
 pub enum CaptureEvent {
-    Completed { path: PathBuf, kind: String },
+    Completed {
+        path: PathBuf,
+        kind: String,
+        copy: Option<crate::work::CopyRequest>,
+    },
     Error(String),
 }
 
@@ -133,6 +137,8 @@ pub struct Capture {
     tools: PathBuf,
     run: Option<Run>,
     jobs: Vec<Job>,
+    // Only the latest explicit request may copy. Never persist it for recovery.
+    pending_copy: Option<(PathBuf, crate::work::CopyRequest)>,
     exporter: Option<(PathBuf, Export)>,
     events: Vec<CaptureEvent>,
 }
@@ -186,6 +192,7 @@ impl Capture {
             tools,
             run: None,
             jobs: vec![],
+            pending_copy: None,
             exporter: None,
             events: vec![],
         };
@@ -294,7 +301,7 @@ impl Capture {
         )
     }
 
-    pub fn save(&mut self, seconds: u32) -> Result<()> {
+    pub fn save(&mut self, seconds: u32, copy: bool) -> Result<()> {
         let run = self.run.as_mut().context("Start replay capture first")?;
         ensure!(
             seconds > 0 && seconds <= run.retain,
@@ -319,6 +326,9 @@ impl Capture {
             Some(end),
             run.games.game_between(start as f64, end),
         )?;
+        if copy {
+            self.pending_copy = Some((job.dir.clone(), crate::work::CopyRequest::new()));
+        }
         self.jobs.push(job);
         Ok(())
     }
@@ -510,7 +520,12 @@ impl Capture {
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Export worker stopped")))
             {
                 Ok((path, kind, cleanup)) => {
-                    self.events.push(CaptureEvent::Completed { path, kind });
+                    let copy = self
+                        .pending_copy
+                        .take_if(|(job, _)| *job == dir)
+                        .map(|(_, request)| request);
+                    self.events
+                        .push(CaptureEvent::Completed { path, kind, copy });
                     self.jobs.retain(|j| j.dir != dir);
                     if let Err(e) = cleanup {
                         self.events.push(CaptureEvent::Error(format!(
@@ -698,6 +713,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut capture = Capture::new(root.path().into(), root.path().into())?;
         let dir = queue_export(&mut capture)?;
+        capture.pending_copy = Some((dir.clone(), crate::work::CopyRequest::new()));
         let published = capture
             .media
             .join(dir.file_name().unwrap())
@@ -723,7 +739,7 @@ mod tests {
         capture.stop()?;
         capture.check_update_exports(true)?;
         assert!(matches!(capture.poll().as_slice(),
-            [CaptureEvent::Completed { path, kind }] if path == &published && kind == "clip"
+            [CaptureEvent::Completed { path, kind, copy: Some(_) }] if path == &published && kind == "clip"
         ));
         assert_eq!(fs::read(published)?, b"published");
         Ok(())
@@ -734,6 +750,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut capture = Capture::new(root.path().into(), root.path().into())?;
         let dir = queue_export(&mut capture)?;
+        capture.pending_copy = Some((dir.clone(), crate::work::CopyRequest::new()));
         let published = capture
             .media
             .join(dir.file_name().unwrap())
@@ -743,6 +760,7 @@ mod tests {
 
         let mut capture = Capture::new(root.path().into(), root.path().into())?;
         assert!(capture.jobs[0].ready());
+        assert!(capture.pending_copy.is_none());
         capture.stop()?;
         assert!(matches!(
             capture.poll().as_slice(),
@@ -792,7 +810,7 @@ mod tests {
         capture.check_update_exports(false)?;
         capture.stop()?;
         assert!(matches!(capture.poll().as_slice(),
-            [CaptureEvent::Completed { .. }, CaptureEvent::Error(message)]
+            [CaptureEvent::Completed { copy: None, .. }, CaptureEvent::Error(message)]
             if message == "Cleaning completed export: busy"
         ));
         assert!(capture.jobs.is_empty());

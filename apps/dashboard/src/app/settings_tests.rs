@@ -59,7 +59,13 @@ fn replay_edits_share_the_confirmed_buffer_and_restore_defaults() -> anyhow::Res
     assert_eq!(store.get_effective_buffer(), 30);
 
     let mut draft = defaults.clone();
-    for (row, key) in [(0, ""), (4, "Shift+F8"), (5, "Ctrl+F8"), (6, "Alt+F8")] {
+    for (row, key) in [
+        (0, ""),
+        (4, "Shift+F8"),
+        (5, "Ctrl+F8"),
+        (6, "Alt+F8"),
+        (7, "Ctrl+Shift+F8"),
+    ] {
         assert!(draft.set_key(row, key.into()));
     }
     draft.replay_seconds = 42;
@@ -72,6 +78,7 @@ fn replay_edits_share_the_confirmed_buffer_and_restore_defaults() -> anyhow::Res
     submitted.apply(&mut current.settings);
     send(Update::Status(current.clone()));
     send(Update::ShortcutsResult(Ok(())));
+    assert_eq!(ui.get_shortcut_draft().copy_key, "Ctrl+Shift+F8");
     assert_eq!(ui.get_replay_duration(), 42);
     assert_eq!(store.get_effective_buffer(), 600);
     ui.invoke_save_clip();

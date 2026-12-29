@@ -225,8 +225,9 @@ library worker.
 The worker encodes H.264 and optional stereo AAC into a staging file. It checks
 size and duration before publishing. Library saves use the import journal and
 shift retained bookmarks to the new origin. External exports and clipboard files
-omit game metadata. Only the dashboard writes to the clipboard after a request
-it initiated. [Editor](../apps/dashboard/src/app/editor.rs) ·
+omit game metadata. The dashboard handles editor copies. The recorder's
+**Clip and copy** hotkey copies the original file after indexing. The request
+is tied to one replay job in memory and never restored during recovery. [Editor](../apps/dashboard/src/app/editor.rs) ·
 [Rendering](../apps/engine/src/storage/edit.rs)
 
 ## Dashboard

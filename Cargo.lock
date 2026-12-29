@@ -845,6 +845,7 @@ name = "clipp-engine"
 version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
+ "arboard",
  "ashpd",
  "base64 0.22.1",
  "clipp-protocol",

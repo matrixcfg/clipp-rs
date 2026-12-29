@@ -325,6 +325,7 @@ mod tests {
         let options = settings.replay_options.get_or_insert_default();
         options.extra[0].key = "Ctrl+F8".into();
         options.extra[1].key = "Alt+F8".into();
+        options.copy_key = "Ctrl+Shift+F8".into();
         let requested = bindings(&settings)?;
         let mut startup = Hotkeys::new(Keys::default());
         let result = crate::tray::windows::bind_startup(requested, |keys| {
@@ -358,6 +359,11 @@ mod tests {
             assert!(matches!(hotkey_event(&active, None, id, chord),
                 Some(Event::AlternateReplay(slot)) if slot == index));
         }
+        let chord = ((VK_F8 as isize) << 16) | (MOD_CONTROL | MOD_SHIFT) as isize;
+        assert!(matches!(
+            hotkey_event(&active, None, active.id(8) as usize, chord),
+            Some(Event::SaveAndCopy)
+        ));
         let retired = active.id(7);
         let mut cleared = requested;
         cleared[7] = None;

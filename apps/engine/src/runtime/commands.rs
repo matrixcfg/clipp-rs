@@ -388,7 +388,7 @@ impl Engine {
             }
             Command::Save { seconds } => {
                 // The live run validates against the shared limit, including game overrides.
-                self.capture.save(seconds)?;
+                self.capture.save(seconds, false)?;
                 self.last = "Saving replay".into();
             }
             Command::Bookmark => {

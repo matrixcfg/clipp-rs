@@ -21,6 +21,7 @@ const ACTIONS: [Action; super::super::SLOT_COUNT] = [
     }),
     ("third", "Save third replay", || Event::AlternateReplay(1)),
     ("fourth", "Save fourth replay", || Event::AlternateReplay(2)),
+    ("clip-copy", "Clip and copy", || Event::SaveAndCopy),
 ];
 
 pub(super) struct Shortcuts {

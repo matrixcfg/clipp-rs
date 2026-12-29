@@ -166,6 +166,7 @@ fn recorder_event(action: u32) -> Option<Event> {
         6 => Event::SaveAndBookmark,
         7 => Event::Screenshot,
         8..=10 => Event::AlternateReplay((action - 8) as usize),
+        11 => Event::SaveAndCopy,
         _ => return None,
     })
 }
@@ -183,7 +184,7 @@ fn hotkey_event(
     if id != active.id(slot) as usize || received != (key << 16) | mods {
         return None;
     }
-    let event = recorder_event([2, 3, 5, 6, 7, 8, 9, 10][slot])?;
+    let event = recorder_event([2, 3, 5, 6, 7, 8, 9, 10, 11][slot])?;
     match edit {
         Some(edit) => edit.hotkey(active, slot, event),
         None => Some(event),
@@ -234,6 +235,7 @@ fn replace_with(
                 "second replay",
                 "third replay",
                 "fourth replay",
+                "clip and copy",
             ][i];
             bail!("The {action} shortcut is already in use")
         }
