@@ -8,6 +8,7 @@ mod macos;
 mod progress;
 mod recovery;
 mod spool;
+pub(crate) mod tracks;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -51,6 +52,7 @@ pub enum CaptureEvent {
 
 struct Run {
     selector: Selector,
+    audio_tracks: Vec<String>,
     games: Timeline,
     id: String,
     dir: PathBuf,
@@ -244,6 +246,7 @@ impl Capture {
                     games.observe(0., initial_exe, 0., &self.detector);
                     self.run = Some(Run {
                         selector,
+                        audio_tracks: tracks::names(settings),
                         games,
                         id,
                         dir,
@@ -302,6 +305,7 @@ impl Capture {
             start,
             Some(end),
             run.games.game_between(start as f64, end),
+            run.audio_tracks.clone(),
         )?;
         self.jobs.push(job);
         Ok(())
@@ -338,6 +342,7 @@ impl Capture {
             start,
             None,
             self.detector.game(exe.as_deref()).map(|g| g.name.clone()),
+            run.audio_tracks.clone(),
         )?);
         Ok(())
     }

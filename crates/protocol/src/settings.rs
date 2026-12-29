@@ -96,8 +96,42 @@ pub struct Preferences {
     pub applications: Vec<ApplicationAudio>,
     pub game_volume: Option<u8>,
     pub talk_key: u16,
-    pub separate_tracks: bool,
+    #[serde(rename = "separate_tracks")]
+    pub audio_tracks: AudioTracks,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioTracks {
+    #[default]
+    Mixed,
+    Separate,
+    PerApplication,
+}
+
+// Keep the original boolean on disk and over IPC for the two existing modes.
+impl Serialize for AudioTracks {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Mixed => serializer.serialize_bool(false),
+            Self::Separate => serializer.serialize_bool(true),
+            Self::PerApplication => serializer.serialize_str("per_application"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AudioTracks {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match serde_json::Value::deserialize(deserializer)? {
+            serde_json::Value::Bool(false) => Ok(Self::Mixed),
+            serde_json::Value::Bool(true) => Ok(Self::Separate),
+            serde_json::Value::String(s) if s == "per_application" => Ok(Self::PerApplication),
+            _ => Err(serde::de::Error::custom("Invalid audio track mode")),
+        }
+    }
+}
+
+pub const MAX_AUDIO_APPLICATIONS: usize = 8;
+pub const MAX_AUDIO_TRACKS: usize = MAX_AUDIO_APPLICATIONS + 3;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplicationAudio {
@@ -234,7 +268,7 @@ impl Settings {
             ensure!(p.budget_gib <= 8192, "Storage limit exceeds 8192 GiB");
             ensure!(
                 p.game_volume.is_none_or(|v| v <= 100)
-                    && p.applications.len() <= 8
+                    && p.applications.len() <= MAX_AUDIO_APPLICATIONS
                     && matches!(p.talk_key, 0 | 0xA3 | 0xA5 | 0x04),
                 "Invalid audio settings"
             );
@@ -384,6 +418,24 @@ mod tests {
         let invalid: Settings =
             serde_json::from_str(r#"{"recording_options":{"mic_volume":101}}"#).unwrap();
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn saved_track_modes_round_trip_legacy_booleans() {
+        assert_eq!(Preferences::default().audio_tracks, AudioTracks::Mixed);
+        for (saved, mode) in [
+            ("false", AudioTracks::Mixed),
+            ("true", AudioTracks::Separate),
+            (r#""per_application""#, AudioTracks::PerApplication),
+        ] {
+            let p: Preferences =
+                serde_json::from_str(&format!(r#"{{"separate_tracks":{saved}}}"#)).unwrap();
+            assert_eq!(p.audio_tracks, mode);
+            assert_eq!(
+                serde_json::to_value(p).unwrap()["separate_tracks"].to_string(),
+                saved
+            );
+        }
     }
 
     #[test]

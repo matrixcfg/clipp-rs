@@ -333,7 +333,11 @@ impl Audio {
             } else {
                 None
             };
-            let tracks = if prefs.separate_tracks { 3 } else { 1 };
+            let tracks = if prefs.audio_tracks != clipp_protocol::AudioTracks::Mixed {
+                3
+            } else {
+                1
+            };
             let mut filter = denoise.then(denoise::MicFilter::new);
             let mut next = origin + Duration::from_millis(80);
             let mut sample_index = 0;

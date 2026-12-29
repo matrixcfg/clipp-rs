@@ -26,7 +26,14 @@ unsafe extern "C" {
     fn clipp_audio_choices() -> *mut c_char;
     fn clipp_audio_game(context: *mut c_void, path: *const c_char);
     fn clipp_audio_clock() -> i64;
-    fn clipp_audio_mix(context: *mut c_void, mic: bool, start: i64, data: *mut f32, frames: usize);
+    fn clipp_audio_mix(
+        context: *mut c_void,
+        mic: bool,
+        start: i64,
+        data: *mut f32,
+        frames: usize,
+        slots: usize,
+    );
 }
 
 #[unsafe(no_mangle)]
@@ -44,7 +51,7 @@ const FRAMES: usize = 480;
 const JITTER: i64 = RATE / 20;
 
 #[cfg(test)]
-pub(super) type FixtureAudio = [[f32; FRAMES * 2]; 2];
+pub(super) type FixtureAudio = [[f32; FRAMES * 2]];
 
 // Keep nanosecond precision for video deadlines even though PCM uses 48 kHz.
 pub(in crate::capture) struct VideoEpoch(i64);
@@ -114,7 +121,7 @@ impl Clock {
             return Batch::Expired;
         }
         // The small delivery delay accommodates asynchronously arriving
-        // packets. Both audio tracks still begin at video time zero.
+        // packets. All audio tracks still begin at video time zero.
         let delay = start + count as i64 + JITTER - time;
         if delay > 0 {
             Batch::Wait(Duration::from_secs_f64(delay as f64 / RATE as f64))
@@ -167,17 +174,26 @@ fn send_packet(out: &mut impl Write, pending: &mut VecDeque<u8>, bytes: &[u8]) -
     Ok(())
 }
 
-// Bound the entire drain. A succession of partial writes would otherwise
-// reset a socket timeout each time a few bytes fit.
-fn drain(out: &mut impl Write, pending: &mut VecDeque<u8>, deadline: Instant) -> Result<()> {
-    while !pending.is_empty() {
+// FFmpeg can wait for another input's last packet or EOF before reading
+// a full socket. Service every queue and close each writer as soon as it
+// empties, with one deadline for the entire drain.
+fn drain(pipes: &mut Vec<(impl Write, VecDeque<u8>)>, deadline: Instant) -> Result<()> {
+    loop {
+        pipes.retain(|(_, pending)| !pending.is_empty());
+        if pipes.is_empty() {
+            return Ok(());
+        }
         ensure!(Instant::now() < deadline, "FFmpeg did not drain audio");
-        send_packet(out, pending, &[])?;
-        if !pending.is_empty() {
+        let mut progressed = false;
+        for (writer, pending) in pipes.iter_mut() {
+            let before = pending.len();
+            send_packet(writer, pending, &[])?;
+            progressed |= pending.len() < before;
+        }
+        if !progressed {
             thread::sleep(Duration::from_millis(5));
         }
     }
-    Ok(())
 }
 
 pub(super) fn choices() -> Result<(Vec<Choice>, Vec<Choice>, Vec<Choice>)> {
@@ -208,7 +224,7 @@ pub(super) fn choices() -> Result<(Vec<Choice>, Vec<Choice>, Vec<Choice>)> {
 
 impl Input {
     pub(in crate::capture) fn begin_audio_drain(&self) -> bool {
-        // Bound both PCM queues to the same final sample before stopping video.
+        // Bound all PCM queues to the same final sample before stopping video.
         self.clock.end.store(now(), Ordering::Release);
         true
     }
@@ -250,68 +266,83 @@ pub(super) fn configure(
     }
     let output = (!settings.desktop_audio.is_empty()).then_some(input);
     let microphone = (!settings.microphone.is_empty()).then_some(input);
-    audio::configure(cmd, settings, output, microphone, |cmd, name, source| {
-        let input = Arc::clone(source);
-        // The bundled FFmpeg treats thread_queue_size as a muxer option.
-        // Bound the input backlog in the PCM writer instead.
-        Track::attach(cmd, name, "f32le", move |mut writer, stopping| {
-            writer.set_nonblocking(true)?;
-            let mut pending = VecDeque::new();
-            let mut offset = 0;
-            loop {
-                let (start, count) =
-                    match input
-                        .clock
-                        .next(offset, stopping.load(Ordering::Relaxed), now())
-                    {
-                        Batch::Done => break,
-                        Batch::Expired => anyhow::bail!("Audio input fell behind the video clock"),
-                        Batch::Wait(delay) => {
-                            thread::sleep(delay);
-                            continue;
-                        }
-                        Batch::Read { start, count } => (start, count),
+    audio::configure(
+        cmd,
+        settings,
+        output,
+        microphone,
+        |cmd, name, source, slots| {
+            let input = Arc::clone(source);
+            // The bundled FFmpeg treats thread_queue_size as a muxer option.
+            // Bound the input backlog in the PCM writer instead.
+            let mut pipes = Vec::with_capacity(slots);
+            for _ in 0..slots {
+                let writer = Track::pipe(cmd, "f32le")?;
+                writer.set_nonblocking(true)?;
+                pipes.push((writer, VecDeque::new()));
+            }
+            Track::spawn(name, move |stopping| {
+                let mut stereo = vec![0f32; slots * FRAMES * 2];
+                let mut offset = 0;
+                loop {
+                    let (start, count) =
+                        match input
+                            .clock
+                            .next(offset, stopping.load(Ordering::Relaxed), now())
+                        {
+                            Batch::Done => break,
+                            Batch::Expired => {
+                                anyhow::bail!("Audio input fell behind the video clock")
+                            }
+                            Batch::Wait(delay) => {
+                                thread::sleep(delay);
+                                continue;
+                            }
+                            Batch::Read { start, count } => (start, count),
+                        };
+                    stereo.fill(0.);
+                    // SAFETY: Input's Arc keeps the mixer alive. The allocation holds
+                    // slots non-overlapping stereo blocks of at least count frames.
+                    unsafe {
+                        clipp_audio_mix(
+                            input.context(),
+                            name == "mic",
+                            start,
+                            stereo.as_mut_ptr(),
+                            count,
+                            slots,
+                        )
                     };
-                let mut stereo = [0f32; FRAMES * 2];
-                // SAFETY: Input's Arc keeps the native mixer alive. It fills
-                // at most FRAMES stereo samples during this call.
-                unsafe {
-                    clipp_audio_mix(
-                        input.context(),
-                        name == "mic",
-                        start,
-                        stereo.as_mut_ptr(),
-                        count,
-                    )
-                };
-                // A fixture has no SCStream. Loop its two converted 10 ms
-                // packets through the same clock, sockets and FFmpeg graph.
-                #[cfg(test)]
-                if let Some(packets) = &input.fixture_audio {
-                    stereo = packets[usize::from(name == "mic")];
+                    for (i, (writer, pending)) in pipes.iter_mut().enumerate() {
+                        let samples = &mut stereo[i * count * 2..(i + 1) * count * 2];
+                        // Loop converted packets through the actual sockets and graph.
+                        #[cfg(test)]
+                        if let Some(packets) = &input.fixture_audio {
+                            let packet = if name == "mic" {
+                                packets.last().unwrap()
+                            } else {
+                                &packets[i]
+                            };
+                            samples.copy_from_slice(&packet[..count * 2]);
+                        }
+                        // SAFETY: macOS is little-endian and samples are initialized.
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                samples.as_ptr().cast(),
+                                size_of_val(samples),
+                            )
+                        };
+                        send_packet(writer, pending, bytes)?;
+                    }
+                    offset += count as i64;
                 }
-                // SAFETY: both macOS targets are little-endian. All bytes of
-                // the initialized f32 samples are valid for the duration of write_all.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(stereo.as_ptr().cast(), size_of_val(&stereo))
-                };
-                send_packet(
-                    &mut writer,
-                    &mut pending,
-                    &bytes[..count * size_of::<[f32; 2]>()],
-                )?;
-                offset += count as i64;
-            }
-            if input.clock.end.load(Ordering::Acquire) != 0 {
-                drain(
-                    &mut writer,
-                    &mut pending,
-                    Instant::now() + Duration::from_secs(2),
-                )?;
-            }
-            Ok(())
-        })
-    })
+                if input.clock.end.load(Ordering::Acquire) != 0 {
+                    drain(&mut pipes, Instant::now() + Duration::from_secs(2))?;
+                }
+                Ok(())
+            })
+        },
+    )
 }
 
 #[cfg(test)]
@@ -359,15 +390,64 @@ mod tests {
         send_packet(&mut sink, &mut pending, &second)?;
         let error = send_packet(&mut sink, &mut pending, &[0]).unwrap_err();
         assert!(error.is::<EncoderFailure>());
-        assert!(drain(&mut sink, &mut pending, Instant::now()).is_err());
-        assert_eq!(pending.len(), 2 * second.len());
-        sink.space = pending.len();
+        let mut pipes = vec![(sink, pending)];
+        assert!(drain(&mut pipes, Instant::now()).is_err());
+        assert_eq!(pipes[0].1.len(), 2 * second.len());
+        pipes[0].0.space = 2 * second.len();
+        drain(&mut pipes, Instant::now() + Duration::from_secs(1))?;
+        assert!(pipes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn drain_closes_finished_pipes_while_another_is_blocked() -> Result<()> {
+        use std::cell::Cell;
+
+        // The muxer won't read the first input until the second reaches EOF.
+        struct Pipe<'a> {
+            first: bool,
+            second_closed: &'a Cell<bool>,
+            data: &'a mut Vec<u8>,
+        }
+        impl Write for Pipe<'_> {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if self.first && !self.second_closed.get() {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.data.write(data)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for Pipe<'_> {
+            fn drop(&mut self) {
+                if !self.first {
+                    self.second_closed.set(true);
+                }
+            }
+        }
+        let closed = Cell::new(false);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        let first = Pipe {
+            first: true,
+            second_closed: &closed,
+            data: &mut a,
+        };
+        let second = Pipe {
+            first: false,
+            second_closed: &closed,
+            data: &mut b,
+        };
         drain(
-            &mut sink,
-            &mut pending,
+            &mut vec![
+                (first, VecDeque::from([1, 2])),
+                (second, VecDeque::from([3, 4])),
+            ],
             Instant::now() + Duration::from_secs(1),
         )?;
-        assert!(pending.is_empty());
+        assert_eq!(a, [1, 2]);
+        assert_eq!(b, [3, 4]);
         Ok(())
     }
 

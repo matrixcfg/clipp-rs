@@ -251,11 +251,20 @@ pub struct ClipEdit {
     pub id: String,
     pub start_us: u64,
     pub end_us: u64,
-    /// Zero-based index among audio streams. None explicitly drops all audio.
-    pub audio: Option<u8>,
+    /// None explicitly drops all audio.
+    pub audio: Option<EditAudio>,
     pub quality: Quality,
     pub limit_mb: Option<u32>,
     pub output: EditOutput,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditAudio {
+    All,
+    /// Keep the original zero-based audio stream index on the wire.
+    #[serde(untagged)]
+    Track(u8),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

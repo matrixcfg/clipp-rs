@@ -182,7 +182,9 @@ This keeps the strict `status.settings` schema readable by older dashboards.
 4. **Mix.** [Audio](../apps/engine/src/capture/macos/audio.m) uses the
    selected microphone and either system sound or individual application
    filters. Changing application owners replaces the matching audio tap.
-   Both PCM tracks start at the hardware worker's initial snapshot. Software
+   [Track order](../apps/engine/src/capture/tracks.rs) follows the run settings.
+   Save intents carry track names across recovery without executable paths.
+   All PCM tracks start at the hardware worker's initial snapshot. Software
    encoding starts PCM at the first raw write because FFmpeg timestamps raw
    frames on arrival.
    [Unix audio](../apps/engine/src/capture/unix/audio.rs) supplies the mix,
@@ -266,7 +268,9 @@ or running. Its token and progress travel in Status independently of recorder
 notices. Closing the dashboard releases the preview and leaves the job with the
 library worker.
 
-The worker encodes H.264 and optional stereo AAC into a staging file. It checks
+The worker encodes H.264 and optional stereo AAC into a staging file. Keeping
+all tracks copies compatible AAC for full-length, uncapped exports. Trims and
+size limits use the selected AAC rate per track. The worker checks track layout,
 size and duration before publishing. Library saves use the import journal and
 shift retained bookmarks to the new origin. External exports and clipboard files
 omit game metadata. Only the dashboard writes to the clipboard after a request

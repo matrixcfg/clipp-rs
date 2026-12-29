@@ -3,7 +3,7 @@
 use super::{Encoder, Input, Prepared};
 use crate::capture::spool::{self, Job, Segments};
 use anyhow::{Context, Result, ensure};
-use clipp_protocol::{Encoding, Preferences, Settings, VideoFormat};
+use clipp_protocol::{ApplicationAudio, AudioTracks, Encoding, Preferences, Settings, VideoFormat};
 use serde_json::Value;
 use std::{
     fs,
@@ -64,8 +64,8 @@ fn a_static_desktop_keeps_the_first_frame_only_while_sharing() -> Result<()> {
 }
 
 #[test]
-fn game_audio_waits_only_for_selected_running_sources() {
-    // SAFETY: synthetic PIDs and completion signals, no live stream.
+fn game_audio_waits_for_selected_sources_and_switches_at_the_correct_sample() {
+    // SAFETY: synthetic PIDs, PCM and completion signals, no live stream.
     assert!(unsafe { clipp_audio_start_fixture() });
 }
 
@@ -190,17 +190,16 @@ fn check_audio(tools: &Path, path: &Path, tracks: &[Value]) -> Result<()> {
             (seconds - video).abs() < 0.05,
             "Audio {index} decoded {seconds}s vs {video}s"
         );
-        let system = amplitude(pcm, 500.);
-        let mic = amplitude(pcm, 1300.);
-        let valid = match index {
-            0 => system > 0.1 && mic > 0.1,
-            1 => system > 0.1 && mic < 0.01,
-            _ => mic > 0.1 && system < 0.01,
-        };
-        ensure!(
-            valid,
-            "Audio {index} has system amplitude {system} and microphone amplitude {mic}"
-        );
+        assert_eq!(track["channels"], 2);
+        assert_eq!(track["disposition"]["default"], u8::from(index == 0));
+        for (slot, frequency) in [(1, 500.), (2, 1300.), (3, 900.), (4, 1700.)] {
+            let level = amplitude(pcm, frequency);
+            let present = (index == 0 && slot < tracks.len() - 1) || index == slot;
+            ensure!(
+                if present { level > 0.1 } else { level < 0.01 },
+                "Audio {index} has amplitude {level} at {frequency} Hz"
+            );
+        }
     }
     Ok(())
 }
@@ -228,6 +227,15 @@ fn only_unavailable_hardware_can_skip_a_round_trip() {
 }
 
 fn round_trip(format: VideoFormat, encoder: &str) -> Result<()> {
+    record_fixture(format, encoder, false)
+}
+
+#[test]
+fn application_tracks_survive_segment_recovery() -> Result<()> {
+    record_fixture(VideoFormat::H264, "software", true)
+}
+
+fn record_fixture(format: VideoFormat, encoder: &str, apps: bool) -> Result<()> {
     // Run each encoder independently, but never contend for the same real-time
     // hardware or CPU budget. A failed assertion must not skip the next codec.
     static LIVE_ENCODER: Mutex<()> = Mutex::new(());
@@ -238,7 +246,7 @@ fn round_trip(format: VideoFormat, encoder: &str) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let run = dir.path().join("input");
     fs::create_dir(&run)?;
-    let settings = Settings {
+    let mut settings = Settings {
         width: 318,
         height: 180,
         fps: 12,
@@ -252,18 +260,33 @@ fn round_trip(format: VideoFormat, encoder: &str) -> Result<()> {
             ..Default::default()
         }),
         preferences: Some(Preferences {
-            separate_tracks: true,
+            audio_tracks: AudioTracks::Separate,
             ..Default::default()
         }),
         ..Default::default()
     };
+    // Integer cycles per 10 ms packet create continuous, distinct tones.
+    let mut packets = vec![packet(true, false, false, 5)];
+    if apps {
+        settings.desktop_audio = clipp_protocol::APPLICATION_AUDIO.into();
+        let prefs = settings.preferences.as_mut().unwrap();
+        prefs.audio_tracks = AudioTracks::PerApplication;
+        prefs.game_volume = Some(100);
+        for i in 0..8 {
+            prefs.applications.push(ApplicationAudio {
+                executable: format!("/private/Apps/Chat{i}").into(),
+                volume: 100,
+            });
+            packets.push(match i {
+                0 => packet(true, false, false, 9),
+                1 => packet(true, false, false, 17),
+                _ => [0.; 960],
+            });
+        }
+    }
+    packets.push(packet(true, false, false, 13));
     let mut video = Input::fixture(&settings)?;
-    // Five and thirteen complete cycles per packet produce continuous
-    // 500 Hz system and 1300 Hz microphone tones without a device.
-    video.fixture_audio = Some(Box::new([
-        packet(true, false, false, 5),
-        packet(true, false, false, 13),
-    ]));
+    video.fixture_audio = Some(packets.into_boxed_slice());
     let prepared = Prepared {
         video: Arc::new(video),
     };
@@ -291,7 +314,16 @@ fn round_trip(format: VideoFormat, encoder: &str) -> Result<()> {
     worker.finish()?;
     drop(worker);
 
-    let mut job = Job::create(dir.path(), "Session", spool::id(), 1, None, None)?;
+    let names = crate::capture::tracks::names(&settings);
+    let mut job = Job::create(
+        dir.path(),
+        "Session",
+        spool::id(),
+        1,
+        None,
+        None,
+        names.clone(),
+    )?;
     job.bookmark(1.25)?;
     job.finish_at(2.)?;
     job.pin(&run, 2)?;
@@ -316,7 +348,17 @@ fn round_trip(format: VideoFormat, encoder: &str) -> Result<()> {
     );
     let data: Value = serde_json::from_slice(&probe.stdout)?;
     let tracks = data["streams"].as_array().context("Missing streams")?;
-    assert_eq!(tracks.len(), 4);
+    assert_eq!(tracks.len(), if apps { 12 } else { 4 });
+    for (stream, name) in tracks[1..].iter().zip(&names) {
+        assert_eq!(stream["tags"]["handler_name"], *name);
+    }
+    if apps {
+        assert_eq!(
+            &names[..4],
+            ["Recording mix", "Game", "Microphone", "Chat0"]
+        );
+        assert_eq!(names[10], "Chat7");
+    }
     assert_eq!(tracks[0]["codec_name"], format.codec());
     assert_eq!(tracks[0]["width"], settings.width);
     assert_eq!(tracks[0]["height"], settings.height);
@@ -367,7 +409,10 @@ fn round_trip(format: VideoFormat, encoder: &str) -> Result<()> {
             );
         }
     }
-    eprintln!("{format:?} {encoder} recovered and decoded with three audio tracks");
+    eprintln!(
+        "{format:?} {encoder} recovered and decoded with {} audio tracks",
+        names.len()
+    );
     Ok(())
 }
 

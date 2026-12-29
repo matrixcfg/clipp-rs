@@ -351,7 +351,7 @@ fn storage_limit_removes_trash_first_and_protects_favorites_and_imports() {
 #[test]
 fn edits_keep_sources_and_only_publish_verified_outputs() {
     use crate::work::Render;
-    use clipp_protocol::{ClipEdit, EditOutput, Quality, RenderState};
+    use clipp_protocol::{ClipEdit, EditAudio, EditOutput, Quality, RenderState};
     let Some((ffmpeg, ffprobe)) = media_tools() else {
         return;
     };
@@ -388,6 +388,12 @@ fn edits_keep_sources_and_only_publish_verified_outputs() {
                 "150",
                 "-c:a",
                 "aac",
+                "-ac",
+                "2",
+                "-metadata:s:a:0",
+                "handler_name=Recording mix",
+                "-metadata:s:a:1",
+                "handler_name=/private/Chat.app/Contents/MacOS/Chat",
                 "-metadata",
                 "clipp_game=Test game",
                 "-movflags",
@@ -410,7 +416,7 @@ fn edits_keep_sources_and_only_publish_verified_outputs() {
         id: "Session-a".into(),
         start_us: 500_000,
         end_us: 4_500_000,
-        audio: Some(1),
+        audio: Some(EditAudio::Track(1)),
         quality: Quality::High,
         limit_mb: Some(1),
         output: EditOutput::Library {
@@ -477,6 +483,38 @@ fn edits_keep_sources_and_only_publish_verified_outputs() {
         (435..=445).contains(&crossings),
         "unexpected tone: {crossings} crossings"
     );
+    edit.audio = Some(EditAudio::All);
+    edit.output = EditOutput::Clipboard;
+    let RenderState::Clipboard(trim) = lib.render(&edit, &job).unwrap() else {
+        panic!()
+    };
+    let info = lib.probe(&trim).unwrap();
+    assert_eq!(info.audio_tracks.len(), 2);
+    assert_eq!(info.audio_tracks[0].name, "Recording mix");
+    assert!(info.audio_tracks[0].default && !info.audio_tracks[1].default);
+    assert_eq!(info.audio_tracks[1].name, "Track 2");
+    assert!(info.duration_ms.abs_diff(4000) <= 35);
+    assert!(trim.metadata().unwrap().len() <= 1_000_000);
+    assert!(info.game.is_none());
+    edit.limit_mb = None;
+    edit.start_us = 0;
+    edit.end_us = 6_000_000;
+    let RenderState::Clipboard(full) = lib.render(&edit, &job).unwrap() else {
+        panic!()
+    };
+    let audio_hash = |path: &Path| {
+        invoke(
+            media_command(&ffmpeg)
+                .args(["-nostdin", "-v", "error", "-i"])
+                .arg(path)
+                .args(["-map", "0:a", "-c", "copy", "-f", "streamhash", "pipe:1"]),
+            "audio stream hashes",
+            QUICK_JOB,
+        )
+        .unwrap()
+    };
+    assert_eq!(audio_hash(&full), audio_hash(&original));
+    assert_eq!(lib.probe(&full).unwrap().audio_tracks[1].name, "Track 2");
     edit.audio = None;
     edit.limit_mb = None;
     edit.quality = Quality::Compact;
@@ -496,10 +534,10 @@ fn edits_keep_sources_and_only_publish_verified_outputs() {
     edit.output = EditOutput::Export {
         path: export.clone(),
     };
-    edit.audio = Some(8);
+    edit.audio = Some(EditAudio::Track(8));
     assert!(lib.render(&edit, &job).is_err());
     assert!(!export.exists());
-    edit.audio = Some(0);
+    edit.audio = Some(EditAudio::Track(0));
     edit.end_us = 3_033_333;
     edit.quality = Quality::Balanced;
     assert_eq!(lib.render(&edit, &job).unwrap(), RenderState::Exported);

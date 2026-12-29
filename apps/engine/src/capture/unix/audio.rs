@@ -1,5 +1,6 @@
 //! Forward each pinned source over its own inherited socket. Both backends
 //! supply 48 kHz stereo. The source format and device reader are platform-specific.
+use crate::capture::tracks::{self, Track as Source};
 use anyhow::{Context, Result, ensure};
 use clipp_protocol::Settings;
 use std::{
@@ -22,12 +23,7 @@ pub(in crate::capture) struct Track {
 }
 
 impl Track {
-    pub(in crate::capture) fn attach(
-        cmd: &mut Command,
-        name: &'static str,
-        format: &str,
-        record: impl FnOnce(UnixStream, &AtomicBool) -> Result<()> + Send + 'static,
-    ) -> Result<Self> {
+    pub(in crate::capture) fn pipe(cmd: &mut Command, format: &str) -> Result<UnixStream> {
         let (reader, writer) = UnixStream::pair()?;
         writer.set_write_timeout(Some(Duration::from_secs(2)))?;
         let fd = reader.as_raw_fd();
@@ -51,12 +47,19 @@ impl Track {
                 rustix::io::fcntl_setfd(&reader, rustix::io::FdFlags::empty()).map_err(Into::into)
             });
         }
+        Ok(writer)
+    }
+
+    pub(in crate::capture) fn spawn(
+        name: &'static str,
+        record: impl FnOnce(&AtomicBool) -> Result<()> + Send + 'static,
+    ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let worker = thread::Builder::new()
             .name(format!("audio-{name}"))
             .spawn(move || {
-                record(writer, &stopping).with_context(|| format!("Audio {name} input stopped"))
+                record(&stopping).with_context(|| format!("Audio {name} input stopped"))
             })?;
         Ok(Self {
             stop,
@@ -96,7 +99,7 @@ pub(in crate::capture) fn configure<T>(
     settings: &Settings,
     output: Option<&T>,
     mic: Option<&T>,
-    mut attach: impl FnMut(&mut Command, &'static str, &T) -> Result<Track>,
+    mut attach: impl FnMut(&mut Command, &'static str, &T, usize) -> Result<Track>,
 ) -> Result<Vec<Track>> {
     let mut tracks = Vec::new();
     if output.is_none() && mic.is_none() {
@@ -105,48 +108,62 @@ pub(in crate::capture) fn configure<T>(
     }
     let encoding = settings.encoding.unwrap_or_default();
     let options = settings.recording_options.unwrap_or_default();
-    let separate = settings
-        .preferences
-        .as_ref()
-        .is_some_and(|p| p.separate_tracks);
+    let layout = tracks::layout(settings);
+    let mut system: Vec<_> = layout
+        .iter()
+        .copied()
+        .filter(|s| matches!(s, Source::Game | Source::Application(_)))
+        .collect();
+    if system.is_empty() {
+        system.push(Source::System);
+    }
+    // Application taps share a clock and worker. Each has a separate FFmpeg
+    // input. The microphone is filtered once before splitting for the mix.
+    let mut inputs = Vec::new();
+    if let Some(device) = output {
+        tracks.push(attach(cmd, "system", device, system.len())?);
+        inputs.extend(system);
+    }
+    if let Some(device) = mic {
+        tracks.push(attach(cmd, "mic", device, 1)?);
+        inputs.push(Source::Microphone);
+    }
     let mut chains = Vec::new();
     let mut mix = String::new();
-    for (name, device, gain) in [
-        ("system", output, options.system_volume),
-        ("mic", mic, options.mic_volume),
-    ] {
-        let Some(source) = device else { continue };
-        tracks.push(attach(cmd, name, source)?);
-        let inputs = tracks.len();
-        let mut chain = format!("[{inputs}:a]aresample=48000:async=1000:first_pts=0");
-        if name == "mic" {
+    for (i, source) in inputs.iter().enumerate() {
+        let n = i + 1;
+        let mut chain = format!("[{n}:a]aresample=48000:async=1000:first_pts=0");
+        let gain = if *source == Source::Microphone {
             if options.mono_mic {
                 chain.push_str(",pan=mono|c0=0.5*c0+0.5*c1")
             }
             if encoding.suppress_mic_noise {
                 chain.push_str(",afftdn=nf=-25")
             }
-        }
+            options.mic_volume
+        } else {
+            options.system_volume
+        };
         chain.push_str(&format!(
             ",aformat=channel_layouts=stereo,volume={gain}/100"
         ));
-        if separate {
-            chain.push_str(&format!(",asplit=2[{name}]"))
+        if let Some(slot) = layout.iter().position(|track| track == source) {
+            chain.push_str(&format!(",asplit=2[track{slot}]"))
         }
-        chain.push_str(&format!("[{name}mix]"));
+        chain.push_str(&format!("[mix{n}]"));
         chains.push(chain);
-        mix.push_str(&format!("[{name}mix]"));
+        mix.push_str(&format!("[mix{n}]"));
     }
-    if separate && tracks.len() == 1 {
-        // Keep the disabled track silent and exactly as long as the input.
-        // All pipes now end on stop, so FFmpeg can drain without -shortest
-        // buffering live audio while it waits for the next video frame.
-        let off = if output.is_some() { "mic" } else { "system" };
-        chains.push(format!("{mix}asplit=2[mix][mute];[mute]volume=0[{off}]"));
+    if layout.contains(&Source::System) && inputs.len() == 1 {
+        // Separate mode keeps the disabled track as long as the input.
+        let off = if output.is_some() { 2 } else { 1 };
+        chains.push(format!(
+            "{mix}asplit=2[mix][mute];[mute]volume=0[track{off}]"
+        ));
     } else {
         chains.push(format!(
             "{mix}amix=inputs={}:normalize=0[mix]",
-            tracks.len()
+            inputs.len()
         ));
     }
     cmd.args([
@@ -157,8 +174,8 @@ pub(in crate::capture) fn configure<T>(
         "-map",
         "[mix]",
     ]);
-    if separate {
-        cmd.args(["-map", "[system]", "-map", "[mic]"]);
+    for slot in 1..layout.len() {
+        cmd.args(["-map", &format!("[track{slot}]")]);
     }
     cmd.args([
         "-c:a",

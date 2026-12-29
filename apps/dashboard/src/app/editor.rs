@@ -8,11 +8,32 @@ use crate::{
     features::library::timestamp,
     platform::filmstrip::{self, Filmstrip, Info, Sample},
 };
-use clipp_protocol::MAX_EDIT_TITLE_CHARS;
+use clipp_protocol::{EditAudio, MAX_EDIT_TITLE_CHARS};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{cell::RefCell, rc::Rc};
 
 type Frames = Rc<VecModel<slint::Image>>;
+
+#[test]
+fn all_tracks_precedes_no_audio_only_for_multitrack_clips() {
+    assert_eq!(audio_selection(0, 0), None);
+    assert_eq!(audio_selection(0, 1), Some(EditAudio::Track(0)));
+    assert_eq!(audio_selection(1, 1), None);
+    assert_eq!(audio_selection(10, 11), Some(EditAudio::Track(10)));
+    assert_eq!(audio_selection(11, 11), Some(EditAudio::All));
+    assert_eq!(audio_selection(12, 11), None);
+}
+
+fn audio_selection(index: i32, count: usize) -> Option<EditAudio> {
+    let index = usize::try_from(index).ok()?;
+    if index < count {
+        Some(EditAudio::Track(index.try_into().ok()?))
+    } else if count > 1 && index == count {
+        Some(EditAudio::All)
+    } else {
+        None
+    }
+}
 
 pub(super) struct Session {
     strip: Option<Filmstrip>,
@@ -205,6 +226,7 @@ impl App {
                         .audio
                         .iter()
                         .map(|(_, name)| slint::SharedString::from(name.as_str()))
+                        .chain((info.audio.len() > 1).then(|| "Keep all tracks".into()))
                         .chain(["No audio".into()])
                         .collect::<Vec<_>>();
                     editor.set_tracks(ModelRc::new(VecModel::from(tracks)));
@@ -419,10 +441,15 @@ impl App {
         if let (Some(info), Some(player)) = (
             self.editor.as_ref().and_then(|e| e.info.as_ref()),
             &mut self.player,
-        ) && player
-            .select_audio(info, index as usize, ui.get_muted())
-            .is_err()
-        {
+        ) {
+            let preview = match audio_selection(index, info.audio.len()) {
+                Some(EditAudio::All) => 0,
+                Some(EditAudio::Track(track)) => usize::from(track),
+                None => info.audio.len(),
+            };
+            if player.select_audio(info, preview, ui.get_muted()).is_ok() {
+                return;
+            }
             let _ = player.select_audio(info, info.audio.len(), true);
             message(
                 ui,
