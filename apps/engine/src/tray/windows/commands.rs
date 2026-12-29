@@ -326,6 +326,21 @@ mod tests {
         options.extra[0].key = "Ctrl+F8".into();
         options.extra[1].key = "Alt+F8".into();
         let requested = bindings(&settings)?;
+        let mut startup = Hotkeys::new(Keys::default());
+        let result = crate::tray::windows::bind_startup(requested, |keys| {
+            if let Some(edit) = bind(&commands, &mut startup, keys, |old, new| {
+                replace_with(old, new, |_| {}, |_, key| Some(key) != requested[7])
+            })
+            .map_err(anyhow::Error::msg)?
+            {
+                edit.commit();
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        let mut expected = requested;
+        expected[7] = None;
+        assert_eq!(startup.keys, expected);
         let old = active.keys;
         let error = bind(&commands, &mut active, requested, |old, new| {
             replace_with(old, new, |_| {}, |_, key| Some(key) != requested[7])

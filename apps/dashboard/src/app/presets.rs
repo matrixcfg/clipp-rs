@@ -102,7 +102,7 @@ pub(super) struct Pending {
 }
 
 impl Editor {
-    fn new(p: GamePreset, sources: &Sources) -> Self {
+    fn new(p: GamePreset, sources: &Sources, extended_replay: bool) -> Self {
         let flag = |v: &bool| if *v { "On".into() } else { "Off".into() };
         let level = |v: &u8| format!("{v}%");
         let levels = [0, 10, 25, 50, 75, 90, 100];
@@ -122,7 +122,9 @@ impl Editor {
             override_field(
                 "Clip length",
                 p.replay_seconds,
-                settings::BUFFER,
+                settings::BUFFER
+                    .into_iter()
+                    .filter(|&s| extended_replay || s <= 300),
                 |v| format!("{v} seconds"),
                 |p, v| p.replay_seconds = v,
             ),
@@ -290,6 +292,7 @@ impl App {
                 ..Default::default()
             }),
             &self.sources,
+            store.get_has_replay_options(),
         );
         let draft = self.preset_name_drafts.remove(&key).filter(|_| !create);
         editor.show(&store, draft);
@@ -400,7 +403,7 @@ impl App {
         };
         store.set_existing_preset(true);
         if saved != &current.preset {
-            let editor = Editor::new(saved.clone(), &self.sources);
+            let editor = Editor::new(saved.clone(), &self.sources, store.get_has_replay_options());
             editor.show(store, current.unsent_name(store));
             self.preset_editor = Some(editor);
         }

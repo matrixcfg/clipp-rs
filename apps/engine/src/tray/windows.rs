@@ -240,6 +240,25 @@ fn replace_with(
     }
     Ok(())
 }
+
+// A busy shortcut at startup should not disable unrelated keys. Settings edits
+// still use a single transaction and roll back on any conflict.
+fn bind_startup(keys: Keys, mut apply: impl FnMut(Keys) -> Result<()>) -> Result<()> {
+    let Err(error) = apply(keys) else {
+        return Ok(());
+    };
+    let mut available = Keys::default();
+    for (i, key) in keys.into_iter().enumerate() {
+        if key.is_some() {
+            available[i] = key;
+            if apply(available).is_err() {
+                available[i] = None;
+            }
+        }
+    }
+    Err(error)
+}
+
 pub struct Tray {
     pub(crate) windows: crate::capture::WindowOffers,
     menu_state: Arc<Mutex<menu::State>>,
@@ -259,15 +278,18 @@ impl Tray {
         self.signal() || unsafe { PostMessageW(self.hwnd as HWND, WM_NULL, 0, 0) != 0 }
     }
     pub fn bind(&self, settings: &clipp_protocol::Settings) -> Result<()> {
-        // Startup binds the settings already read from disk.
-        if let Some(edit) = self.edit(settings)? {
-            edit.commit();
-        }
-        Ok(())
+        let deadline = Instant::now() + Duration::from_secs(3);
+        bind_startup(bindings(settings)?, |keys| {
+            if let Some(edit) = self.edit_keys(keys, deadline)? {
+                edit.commit();
+            }
+            Ok(())
+        })
     }
     pub fn edit(&self, settings: &clipp_protocol::Settings) -> Result<Option<BindingChange>> {
-        let keys = bindings(settings)?;
-        let deadline = Instant::now() + Duration::from_secs(3);
+        self.edit_keys(bindings(settings)?, Instant::now() + Duration::from_secs(3))
+    }
+    fn edit_keys(&self, keys: Keys, deadline: Instant) -> Result<Option<BindingChange>> {
         self.commands
             .bind(keys, deadline, || self.signal())?
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))?
