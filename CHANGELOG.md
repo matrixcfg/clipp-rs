@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## [v0.1.0-beta.1](https://github.com/ohne-b/clipp-rs/releases/tag/v0.1.0-beta.1) 2026-12-29
+
+- feat: Record and play back clips on Linux with the AppImage or Debian package. ([#83](https://github.com/ohne-b/clipp-rs/pull/83))
+- perf: Windows HDR recording reuses converted frames when the screen stays unchanged. ([#111](https://github.com/ohne-b/clipp-rs/pull/111))
+- perf: The recorder stays responsive while it cleans up completed exports. ([#110](https://github.com/ohne-b/clipp-rs/pull/110))
+- perf: Move large selections to Trash and restore them faster. ([#108](https://github.com/ohne-b/clipp-rs/pull/108))
+- perf: Open the Games page faster in large libraries. ([#109](https://github.com/ohne-b/clipp-rs/pull/109))
+- perf: Recover long recording sessions faster after an interruption. ([#116](https://github.com/ohne-b/clipp-rs/pull/116))
+- fix: Keep the final frames of a recording while the encoder finishes writing. ([#177](https://github.com/ohne-b/clipp-rs/pull/177))
+- fix: Verify recovered recordings before discarding saved segments. ([#123](https://github.com/ohne-b/clipp-rs/pull/123))
+- fix: Recover interrupted library saves without bringing back deleted media. ([#124](https://github.com/ohne-b/clipp-rs/pull/124))
+- fix: Keep queued audio when a recorded Windows application closes. ([#160](https://github.com/ohne-b/clipp-rs/pull/160))
+- fix: Keep the microphone off when the device list refreshes during a settings change. ([#184](https://github.com/ohne-b/clipp-rs/pull/184))
+- fix: Preserve your edits if playback of a selection fails. ([#173](https://github.com/ohne-b/clipp-rs/pull/173))
+- fix: Keep render results and cancellations tied to the edit that started them. ([#132](https://github.com/ohne-b/clipp-rs/pull/132))
+- fix: Restore the previous Windows shortcuts if a change fails. ([#129](https://github.com/ohne-b/clipp-rs/pull/129))
+- fix: Retry AMD hardware encoding on Windows and show which encoder is active. ([#138](https://github.com/ohne-b/clipp-rs/pull/138))
+
 ## [v0.1.0-alpha.10](https://github.com/ohne-b/clipp-rs/releases/tag/v0.1.0-alpha.10) 2026-12-25
 
 - fix: Recording can recover from brief encoder stalls and keep the last frames when you stop during recovery. If capture still falls behind, the error tells you whether the delay affected video or audio. ([#80](https://github.com/ohne-b/clipp-rs/pull/80))
