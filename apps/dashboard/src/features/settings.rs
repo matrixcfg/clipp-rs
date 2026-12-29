@@ -330,6 +330,11 @@ pub(crate) fn read(
     if let Some(days) = &mut settings.trash_retention_days {
         *days = choice(&RETENTION, store.get_retention_index(), *days);
     }
+    settings.desktop_audio = picked(
+        &sources.desktop_audio,
+        ui.get_system_index(),
+        &settings.desktop_audio,
+    );
     if let Some(p) = &mut settings.preferences {
         let path = store.get_storage_folder();
         p.library_folder = (!path.is_empty()).then(|| std::path::PathBuf::from(path.as_str()));
@@ -341,9 +346,7 @@ pub(crate) fn read(
         );
         p.talk_key = choice(&TALK, store.get_talk_index(), p.talk_key);
         p.audio_tracks = match store.get_audio_track_mode() {
-            2 if store.get_app_audio_index() >= 0
-                && ui.get_system_index() == store.get_app_audio_index() =>
-            {
+            2 if settings.desktop_audio == clipp_protocol::APPLICATION_AUDIO => {
                 AudioTracks::PerApplication
             }
             1 | 2 => AudioTracks::Separate,
@@ -392,11 +395,6 @@ pub(crate) fn read(
     )
     .into();
     settings.target = picked(&sources.targets, ui.get_target_index(), &settings.target);
-    settings.desktop_audio = picked(
-        &sources.desktop_audio,
-        ui.get_system_index(),
-        &settings.desktop_audio,
-    );
     settings.microphone = picked(
         &sources.microphones,
         ui.get_mic_index(),
@@ -683,7 +681,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_storage_and_replay_choices_survive_unrelated_edits() -> anyhow::Result<()> {
+    fn custom_choices_survive_unrelated_edits_before_source_discovery() -> anyhow::Result<()> {
         use slint::Model;
         let ui = crate::test_dashboard()?;
         let store = ui.global::<Store>();
@@ -694,7 +692,10 @@ mod tests {
             height: 900,
             bitrate_kbps: 9000,
             replay_seconds: 50,
+            desktop_audio: clipp_protocol::APPLICATION_AUDIO.into(),
             preferences: Some(clipp_protocol::Preferences {
+                audio_tracks: AudioTracks::PerApplication,
+                game_volume: Some(40),
                 budget_gib: 42,
                 alternate_seconds: 45,
                 alternate_key: "F9".into(),
