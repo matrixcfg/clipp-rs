@@ -113,16 +113,6 @@ impl Session {
         editor.set_can_zoom((self.view.1 - self.view.0) as f64 > self.range.frame * 24.);
         editor.set_frames(ModelRc::from(self.frames.clone()));
     }
-
-    fn reset_frames(&mut self, ui: &Dashboard) {
-        self.frames = Rc::new(VecModel::from(vec![
-            ui.global::<Store>()
-                .get_selected_clip()
-                .thumbnail;
-            filmstrip::CELLS
-        ]));
-        self.show_view(&ui.global::<Editor>());
-    }
 }
 
 fn suggested_title(source: &str) -> String {
@@ -171,26 +161,27 @@ impl App {
             cursor: cursor.min(duration),
         };
         range.show(&editor);
-        let mut session = Session {
+        let store = ui.global::<Store>();
+        let poster = store.get_selected_clip().thumbnail;
+        let session = Session {
             strip,
             received: 0,
             cache: Default::default(),
             range,
             pending_scrub: false,
             info: None,
-            frames: Default::default(),
+            frames: Rc::new(VecModel::from(vec![poster; filmstrip::CELLS])),
             view: (0, duration),
         };
-        session.reset_frames(ui);
+        session.show_view(&editor);
         self.editor = Some(session);
-        ui.global::<Store>().set_bookmarks_open(false);
+        store.set_bookmarks_open(false);
         editor.set_title(suggested_title(&clip.title).into());
         editor.set_quality(1);
         editor.set_size_index(0);
         editor.set_custom_size("25".into());
         editor.set_track(0);
         editor.set_tracks(Default::default());
-        editor.set_ready(false);
         editor.set_active(true);
         self.show_result(ui);
         self.player_interval(ui, 25);

@@ -93,29 +93,28 @@ mod tests {
         ui.window().set_size(slint::LogicalSize::new(910., 640.));
         ui.set_player_open(true);
         ui.show()?;
-        let snapshot = |ms| -> anyhow::Result<Vec<u8>> {
+        let snapshot = |ms| {
             now.set(ms);
             slint::platform::update_timers_and_animations();
-            let image = ui.window().take_snapshot()?;
-            Ok(image.as_bytes().to_vec())
+            ui.window().take_snapshot()
         };
         let idle = snapshot(0)?;
         editor.set_copy_sequence(1);
         snapshot(1)?;
         let turning = snapshot(121)?;
         let tick = snapshot(401)?;
-        assert!(idle != turning);
-        assert!(turning != tick);
-        assert!(tick == snapshot(1001)?);
+        assert!(idle.as_bytes() != turning.as_bytes());
+        assert!(turning.as_bytes() != tick.as_bytes());
+        assert!(tick.as_bytes() == snapshot(1001)?.as_bytes());
         editor.set_copy_sequence(2);
         snapshot(1002)?;
-        assert!(turning == snapshot(1122)?);
-        assert!(idle == snapshot(3000)?);
+        assert!(turning.as_bytes() == snapshot(1122)?.as_bytes());
+        assert!(idle.as_bytes() == snapshot(3000)?.as_bytes());
         editor.set_reduced_motion(true);
         editor.set_copy_sequence(3);
         snapshot(3001)?;
-        assert!(tick == snapshot(3010)?);
-        assert!(idle == snapshot(4900)?);
+        assert!(tick.as_bytes() == snapshot(3010)?.as_bytes());
+        assert!(idle.as_bytes() == snapshot(4900)?.as_bytes());
         Ok(())
     }
 }

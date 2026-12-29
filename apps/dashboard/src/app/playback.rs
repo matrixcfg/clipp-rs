@@ -133,11 +133,12 @@ impl App {
     }
 
     pub(super) fn save_playback_volume(&mut self, ui: &Dashboard) {
+        let volume = ui.global::<crate::Store>().get_playback_volume() as u8;
         if let Some(base) = self.submitted_settings.as_ref().or(self.settings.as_ref())
-            && base.playback_volume.is_some()
+            && base.playback_volume.is_some_and(|saved| saved != volume)
         {
             let mut next = base.clone();
-            next.playback_volume = Some(ui.global::<crate::Store>().get_playback_volume() as u8);
+            next.playback_volume = Some(volume);
             self.submit_settings(ui, next);
         }
     }

@@ -7,17 +7,20 @@ use crate::{
         dialogs,
     },
 };
-use clipp_protocol::{Command, TrashAction};
+use clipp_protocol::{Clip, Command, TrashAction};
 use slint::ComponentHandle;
 use std::{cell::RefCell, ffi::OsStr, rc::Rc};
 
-fn export_clip(app: &RefCell<App>, ui: &Dashboard, clip: clipp_protocol::Clip) {
+fn export_details(clip: &Clip) -> (String, String, bool) {
     let screenshot = clip.kind == "screenshot";
     let name = export_name(&clip.title, clip.created_ms, screenshot);
+    (clip.id.clone(), name, screenshot)
+}
+
+fn export_clip(app: &RefCell<App>, ui: &Dashboard, details: (String, String, bool)) {
+    let (id, name, screenshot) = details;
     match dialogs::export_destination(ui, OsStr::new(&name), screenshot) {
-        Ok(Some(path)) => app
-            .borrow()
-            .request(ui, Command::Export { id: clip.id, path }),
+        Ok(Some(path)) => app.borrow().request(ui, Command::Export { id, path }),
         Ok(None) => {}
         Err(error) => message(
             ui,
@@ -245,39 +248,36 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
         }
     });
     let weak = ui.as_weak();
-    ui.global::<crate::Store>()
-        .on_toggle_game_filter(move |game| {
-            let Some(ui) = weak.upgrade() else { return };
-            let store = ui.global::<crate::Store>();
-            let mut selected: Vec<_> = store.get_selected_games().iter().collect();
-            if let Some(index) = selected.iter().position(|g| g == &game) {
-                selected.remove(index);
-            } else {
-                if store.get_game_filter_limit() == 1 {
-                    selected.clear();
-                }
-                if selected.len() >= store.get_game_filter_limit() as usize {
-                    return;
-                }
-                selected.push(game);
+    store.on_toggle_game_filter(move |game| {
+        let Some(ui) = weak.upgrade() else { return };
+        let store = ui.global::<crate::Store>();
+        let mut selected: Vec<_> = store.get_selected_games().iter().collect();
+        if let Some(index) = selected.iter().position(|g| g == &game) {
+            selected.remove(index);
+        } else {
+            if store.get_game_filter_limit() == 1 {
+                selected.clear();
             }
-            store.set_selected_games(ModelRc::new(VecModel::from(selected)));
-            ui.invoke_browse_current();
-        });
-    ui.global::<crate::Store>()
-        .on_matching_games(|options, query| {
-            let query = query.to_lowercase();
-            ModelRc::new(VecModel::from(
-                options
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, name)| name.to_lowercase().contains(&query))
-                    .map(|(i, _)| i as i32)
-                    .collect::<Vec<_>>(),
-            ))
-        });
-    ui.global::<crate::Store>()
-        .on_grid_offset(super::library::grid_offset);
+            if selected.len() >= store.get_game_filter_limit() as usize {
+                return;
+            }
+            selected.push(game);
+        }
+        store.set_selected_games(ModelRc::new(VecModel::from(selected)));
+        ui.invoke_browse_current();
+    });
+    store.on_matching_games(|options, query| {
+        let query = query.to_lowercase();
+        ModelRc::new(VecModel::from(
+            options
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| name.to_lowercase().contains(&query))
+                .map(|(i, _)| i as i32)
+                .collect::<Vec<_>>(),
+        ))
+    });
+    store.on_grid_offset(super::library::grid_offset);
     let weak = ui.as_weak();
     let state = Rc::downgrade(app);
     ui.global::<crate::Store>()
@@ -348,16 +348,16 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
     let weak = ui.as_weak();
     let state = app.clone();
     ui.global::<crate::Store>().on_export_card(move |id| {
-        let clip = state
+        let details = state
             .borrow()
             .page
             .clips
             .iter()
             .find(|c| c.id == id.as_str())
-            .cloned();
-        if let (Some(ui), Some(clip)) = (weak.upgrade(), clip) {
+            .map(export_details);
+        if let (Some(ui), Some(details)) = (weak.upgrade(), details) {
             state.borrow_mut().stop_preview(&ui);
-            export_clip(&state, &ui, clip);
+            export_clip(&state, &ui, details);
         }
     });
     let weak = ui.as_weak();
@@ -381,8 +381,7 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
                 App::microphone_queued(&ui, index);
             }
         });
-    ui.global::<crate::Store>()
-        .on_playback_time(|seconds| crate::features::library::timestamp(seconds as u64));
+    store.on_playback_time(|seconds| crate::features::library::timestamp(seconds as u64));
     let weak = ui.as_weak();
     let shortcut_app = Rc::clone(app);
     ui.global::<crate::Store>().on_save_shortcuts(move || {
@@ -574,9 +573,9 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
         }
     });
     on!(on_export_file, |app, ui| {
-        let clip = app.borrow().selected.clone();
-        if let Some(clip) = clip {
-            export_clip(app, &ui, clip);
+        let details = app.borrow().selected.as_ref().map(export_details);
+        if let Some(details) = details {
+            export_clip(app, &ui, details);
         }
     });
     on!(on_trash_clip, |app, ui| {
@@ -586,25 +585,28 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
         app.borrow_mut().set_trashed(&ui, false);
     });
     on!(on_delete_clip, |app, ui| {
-        let clip = app.borrow().selected.clone();
-        if ui.get_selected_trashed()
-            && let Some(clip) = clip
-        {
-            match dialogs::confirm_delete(&ui, &clip.title, clip.kind == "screenshot") {
-                Ok(true) => {
-                    let mut app = app.borrow_mut();
-                    if app
-                        .selected
-                        .as_ref()
-                        .is_some_and(|selected| selected.id == clip.id)
-                    {
-                        app.close_clip(&ui);
-                    }
-                    app.apply_trash(&ui, TrashAction::Delete(vec![clip.id]));
+        if !ui.get_selected_trashed() {
+            return;
+        }
+        let (id, title, screenshot) = {
+            let app = app.borrow();
+            let Some(clip) = &app.selected else { return };
+            (
+                clip.id.clone(),
+                clip.title.clone(),
+                clip.kind == "screenshot",
+            )
+        };
+        match dialogs::confirm_delete(&ui, &title, screenshot) {
+            Ok(true) => {
+                let mut app = app.borrow_mut();
+                if app.selected.as_ref().is_some_and(|clip| clip.id == id) {
+                    app.close_clip(&ui);
                 }
-                Ok(false) => {}
-                Err(error) => message(&ui, format!("Could not open the confirmation. {error}")),
+                app.apply_trash(&ui, TrashAction::Delete(vec![id]));
             }
+            Ok(false) => {}
+            Err(error) => message(&ui, format!("Could not open the confirmation. {error}")),
         }
     });
     let weak = ui.as_weak();
