@@ -1,10 +1,7 @@
 #![cfg(windows)]
 use super::*;
 use crate::platform::{ComApartment, frame};
-use slint::{
-    LogicalPosition, Timer,
-    platform::{PointerEventButton, WindowEvent},
-};
+use slint::{LogicalPosition, Timer, platform::WindowEvent};
 use std::time::Instant;
 
 // The private-desktop verifier supplies two fixture clips and starts its own recorder.
@@ -38,16 +35,6 @@ fn hover_two_cards_and_leave() -> anyhow::Result<()> {
         let point = |x| WindowEvent::PointerMoved {
             position: LogicalPosition::new(x, 245.),
         };
-        let click = |x, y| {
-            let position = LogicalPosition::new(x, y);
-            let button = PointerEventButton::Left;
-            ui.window()
-                .dispatch_event(WindowEvent::PointerMoved { position });
-            ui.window()
-                .dispatch_event(WindowEvent::PointerPressed { position, button });
-            ui.window()
-                .dispatch_event(WindowEvent::PointerReleased { position, button });
-        };
         match phase {
             0 if app.borrow().page.clips.len() >= 2 => {
                 native_frame.get_or_insert_with(|| {
@@ -78,7 +65,7 @@ fn hover_two_cards_and_leave() -> anyhow::Result<()> {
                 assert_eq!(store.get_preview_id(), first_id);
                 assert!(app.borrow().preview.is_some());
                 assert!(!store.get_preview_has_audio());
-                click(678., 349.);
+                ui.move_and_click(678., 349.);
             }
             4 if ui.get_playback_ready() && store.get_player_fullscreen() => {
                 assert!(app.borrow().preview.is_none());
@@ -88,14 +75,14 @@ fn hover_two_cards_and_leave() -> anyhow::Result<()> {
                     "missing initial fullscreen cutout"
                 );
                 store.invoke_toggle_fullscreen();
-                click(72., 24.);
+                ui.move_and_click(72., 24.);
                 assert!(!ui.get_player_open());
                 ui.window().dispatch_event(point(870.));
             }
             5 if store.get_preview_progress() > 0. && store.get_preview_id() != first_id => {
                 assert!(store.get_preview_muted());
                 assert!(store.get_preview_has_audio());
-                click(742., 349.);
+                ui.move_and_click(742., 349.);
                 assert!(!store.get_preview_muted());
                 assert!(!app.borrow().preview.as_ref().unwrap().muted());
                 assert!(app.borrow().requested_clip.is_none());
@@ -104,10 +91,10 @@ fn hover_two_cards_and_leave() -> anyhow::Result<()> {
             }
             6 if store.get_preview_id().is_empty() && app.borrow().preview.is_none() => {
                 assert_eq!(store.get_preview_frame().size().width, 0);
-                click(282., 349.);
+                ui.move_and_click(282., 349.);
             }
             7 if ui.get_playback_ready() && !store.get_player_fullscreen() => {
-                click(72., 24.);
+                ui.move_and_click(72., 24.);
                 result.set(!ui.get_player_open() && app.borrow().player.is_none());
                 ui.hide().unwrap();
             }

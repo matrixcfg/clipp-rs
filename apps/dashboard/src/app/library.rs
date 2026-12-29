@@ -468,19 +468,8 @@ fn trash_actions() -> anyhow::Result<()> {
     };
     snapshot("trash")?;
     let store = ui.global::<crate::Store>();
-    use slint::platform::{PointerEventButton, WindowEvent};
-    let click = |x, y| {
-        let position = slint::LogicalPosition::new(x, y);
-        let button = PointerEventButton::Left;
-        ui.window()
-            .dispatch_event(WindowEvent::PointerMoved { position });
-        ui.window()
-            .dispatch_event(WindowEvent::PointerPressed { position, button });
-        ui.window()
-            .dispatch_event(WindowEvent::PointerReleased { position, button });
-    };
-    click(280., 146.);
-    click(900., 250.);
+    ui.move_and_click(280., 146.);
+    ui.move_and_click(900., 250.);
     assert_eq!(store.get_selected_ids().row_count(), 2);
     snapshot("selection")?;
     store.invoke_trash_selection();

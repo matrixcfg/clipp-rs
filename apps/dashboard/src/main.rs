@@ -12,6 +12,39 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
+use slint::{
+    ComponentHandle, LogicalPosition,
+    platform::{PointerEventButton, WindowEvent},
+};
+
+#[cfg(test)]
+impl Dashboard {
+    fn press_key(&self, key: impl Into<slint::SharedString>) {
+        let text = key.into();
+        self.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        self.window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+    }
+
+    fn click_at(&self, x: f32, y: f32) {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        self.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        self.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+    }
+
+    fn move_and_click(&self, x: f32, y: f32) {
+        self.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(x, y),
+        });
+        self.click_at(x, y);
+    }
+}
+
+#[cfg(test)]
 fn test_dashboard() -> anyhow::Result<Dashboard> {
     let start = std::time::Instant::now();
     test_dashboard_with_clock(move || start.elapsed())
