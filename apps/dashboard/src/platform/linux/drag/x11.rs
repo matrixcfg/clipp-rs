@@ -1,5 +1,6 @@
 use anyhow::Result;
 use std::{
+    collections::HashSet,
     sync::mpsc::{Receiver, RecvTimeoutError},
     time::{Duration, Instant},
 };
@@ -57,7 +58,9 @@ pub(super) fn drag(uri: &str, release: Receiver<()>) -> Result<()> {
         conn.flush()
     };
     // A window manager can wrap the client in a frame without Xdnd support.
-    let destination = |mut window: Window| -> Result<(Window, u32)> {
+    let destination = || -> Result<_> {
+        let pointer = conn.query_pointer(root)?.reply()?;
+        let mut window = pointer.child;
         while window != NONE {
             let aware = conn
                 .get_property(false, window, atoms.XdndAware, AtomEnum::ATOM, 0, 1)?
@@ -65,24 +68,34 @@ pub(super) fn drag(uri: &str, release: Receiver<()>) -> Result<()> {
             if let Some(version) = aware.value32().and_then(|mut values| values.next())
                 && version >= 3
             {
-                return Ok((window, version.min(5)));
+                return Ok((pointer, window, version.min(5)));
             }
             window = conn.query_pointer(window)?.reply()?.child;
         }
-        Ok((NONE, 0))
+        Ok((pointer, NONE, 0))
     };
+    // XdndStatus echoes the window but not the coordinates. Allow one outstanding
+    // position per window, even if the pointer leaves and comes back.
+    let mut pending = HashSet::new();
     let mut target = NONE;
+    let mut last_point = None;
     let mut accepted = false;
+    let mut released: Option<Instant> = None;
     let mut dropped: Option<Instant> = None;
+    let mut location = destination()?;
     loop {
         while let Some(event) = conn.poll_for_event()? {
             match event {
-                Event::ClientMessage(msg) if msg.data.as_data32()[0] == target => {
-                    if msg.type_ == atoms.XdndFinished {
+                Event::ClientMessage(msg) if msg.window == source && msg.format == 32 => {
+                    let data = msg.data.as_data32();
+                    if msg.type_ == atoms.XdndFinished && data[0] == target && dropped.is_some() {
                         return Ok(());
                     }
-                    if msg.type_ == atoms.XdndStatus {
-                        let data = msg.data.as_data32();
+                    if msg.type_ == atoms.XdndStatus
+                        && pending.remove(&data[0])
+                        && data[0] == target
+                        && last_point.is_some()
+                    {
                         accepted = data[1] & 1 != 0 && data[4] == atoms.XdndActionCopy;
                     }
                 }
@@ -127,14 +140,16 @@ pub(super) fn drag(uri: &str, release: Receiver<()>) -> Result<()> {
             std::thread::sleep(Duration::from_millis(10));
             continue;
         }
-        let pointer = conn.query_pointer(root)?.reply()?;
-        let (window, version) = destination(pointer.child)?;
+        let (pointer, window, version) = location;
         if window != target {
+            if released.is_some() {
+                break;
+            }
             if target != NONE {
                 send(target, atoms.XdndLeave, [source, 0, 0, 0, 0])?;
             }
             target = window;
-            accepted = false;
+            last_point = None;
             if target != NONE {
                 send(
                     target,
@@ -143,29 +158,36 @@ pub(super) fn drag(uri: &str, release: Receiver<()>) -> Result<()> {
                 )?;
             }
         }
-        if target != NONE {
-            let point = (pointer.root_x as u32) << 16 | u32::from(pointer.root_y as u16);
+        let point = (pointer.root_x as u32) << 16 | u32::from(pointer.root_y as u16);
+        if target != NONE && last_point != Some(point) && pending.insert(target) {
+            last_point = Some(point);
+            accepted = false;
             send(
                 target,
                 atoms.XdndPosition,
                 [source, 0, point, CURRENT_TIME, atoms.XdndActionCopy],
             )?;
         }
-        match release.recv_timeout(Duration::from_millis(16)) {
-            Err(RecvTimeoutError::Timeout) if pointer.mask.contains(KeyButMask::BUTTON1) => {}
-            Ok(())
-                if accepted
-                    && destination(conn.query_pointer(root)?.reply()?.child)?.0 == target =>
-            {
+        if let Some(start) = released {
+            if accepted && last_point == Some(point) {
                 send(target, atoms.XdndDrop, [source, 0, CURRENT_TIME, 0, 0])?;
                 dropped = Some(Instant::now());
+            } else if pending.contains(&target) && start.elapsed() < Duration::from_secs(1) {
+                std::thread::sleep(Duration::from_millis(10));
+            } else {
+                break;
             }
-            _ => {
-                if target != NONE {
-                    send(target, atoms.XdndLeave, [source, 0, 0, 0, 0])?;
-                }
-                return Ok(());
-            }
+            continue;
         }
+        match release.recv_timeout(Duration::from_millis(16)) {
+            Err(RecvTimeoutError::Timeout) if pointer.mask.contains(KeyButMask::BUTTON1) => {}
+            Ok(()) if target != NONE => released = Some(Instant::now()),
+            _ => break,
+        }
+        location = destination()?;
     }
+    if target != NONE {
+        send(target, atoms.XdndLeave, [source, 0, 0, 0, 0])?;
+    }
+    Ok(())
 }
