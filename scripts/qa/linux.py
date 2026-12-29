@@ -289,7 +289,7 @@ def check_applications(mic):
                                      applications=[dict(executable=str(chat), volume=50),
                                                    dict(executable=str(music), volume=100)]))
     previous = set(library.rglob("Clip-*.mp4"))
-    with tone("test", CHAT_TONES[0], chat), tone("test", CHAT_TONES[1], chat):
+    with tone("test", CHAT_TONES[0], chat):
         with tone("test", MUSIC_TONE, music):
             def discovered():
                 sources = command("sources")
@@ -297,7 +297,11 @@ def check_applications(mic):
             wait_for(discovered, "Application picker missed a playback stream")
             command("configure", settings=settings)
             time.sleep(2)
-        time.sleep(1.5)
+        # A second stream from the same app plays only short notifications.
+        for _ in range(3):
+            time.sleep(0.32)
+            with tone("test", CHAT_TONES[1], chat):
+                time.sleep(0.18)
         with tone("test", MUSIC_TONE, music):
             time.sleep(2)
             command("save", seconds=8)

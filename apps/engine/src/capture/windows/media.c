@@ -427,14 +427,16 @@ API int media_video_written_v2(Writer *w, AVFrame *sample, int64_t index,
 API int media_video_written(Writer *w, AVFrame *sample, int64_t index) {
   return media_video_written_v2(w, sample, index, 0);
 }
-API int media_audio_tracks(Writer *w, const int16_t *pcm, int64_t index) {
+API int media_audio_f32(Writer *w, const uint8_t *pcm, int64_t index) {
   for (int t = 0; t < w->tracks; ++t) {
     AVFrame *f = w->audio_frame[t];
     TRY(av_frame_make_writable(f));
     for (int c = 0; c < 2; ++c) {
       float *plane = (float *)f->data[c];
-      for (int n = 0; n < 1024; ++n)
-        plane[n] = pcm[(n * w->tracks + t) * 2 + c] / 32768.0f;
+      for (int n = 0; n < 1024; ++n) {
+        int sample = (n * w->tracks + t) * 2 + c;
+        memcpy(&plane[n], pcm + sample * sizeof(float), sizeof(float));
+      }
     }
     f->pts = index;
     TRY(emit(w, w->audio[t], w->astream[t], f));

@@ -26,6 +26,7 @@ pub(super) use applications::active_applications;
 const RATE: u32 = 48_000;
 pub(super) const BLOCK: usize = 480;
 type Stereo = [f32; 2];
+pub(super) const STEREO_BYTES: usize = size_of::<Stereo>();
 
 fn devices(output: bool) -> Result<impl Iterator<Item = Device>> {
     let host = cpal::default_host();
@@ -335,13 +336,21 @@ pub(super) fn interleave(
     processes: &[Block],
     bytes: &mut [u8],
 ) {
-    for (i, frame) in bytes.chunks_exact_mut(4 * layout.len()).enumerate() {
+    for (i, frame) in bytes
+        .chunks_exact_mut(STEREO_BYTES * layout.len())
+        .enumerate()
+    {
+        let (output, sources) = frame.split_at_mut(STEREO_BYTES);
         let mut mix = if gains.is_empty() {
             [system[i][0] + mic[i][0], system[i][1] + mic[i][1]]
         } else {
             [0.; 2]
         };
-        for ((dst, track), &gain) in frame[4..].chunks_exact_mut(4).zip(&layout[1..]).zip(gains) {
+        for ((dst, track), &gain) in sources
+            .chunks_exact_mut(STEREO_BYTES)
+            .zip(&layout[1..])
+            .zip(gains)
+        {
             let mut samples = match track {
                 Track::Mix => unreachable!(),
                 Track::System => system[i],
@@ -356,13 +365,14 @@ pub(super) fn interleave(
             mix[1] += samples[1] * gain;
             write_stereo(dst, samples);
         }
-        write_stereo(&mut frame[..4], mix);
+        write_stereo(output, mix.map(|s| s.clamp(-1., 1.)));
     }
 }
 
 fn write_stereo(dst: &mut [u8], samples: Stereo) {
-    for (ch, sample) in dst.chunks_exact_mut(2).zip(samples) {
-        ch.copy_from_slice(&((sample.clamp(-1., 1.) * i16::MAX as f32) as i16).to_le_bytes());
+    // Multiple streams in one source can exceed unity before the mix gain.
+    for (ch, sample) in dst.chunks_exact_mut(4).zip(samples) {
+        ch.copy_from_slice(&sample.to_le_bytes());
     }
 }
 
@@ -423,7 +433,7 @@ impl Audio {
             let mut filter = denoise.then(denoise::MicFilter::new);
             let mut next = origin + Duration::from_millis(80);
             let mut sample_index = 0;
-            let mut bytes = vec![0u8; BLOCK * 4 * tracks];
+            let mut bytes = vec![0u8; BLOCK * STEREO_BYTES * tracks];
             loop {
                 thread::sleep(next.saturating_duration_since(Instant::now()));
                 let count = done.get().map_or(BLOCK, |end| {
@@ -466,7 +476,10 @@ impl Audio {
                     );
                 }
                 interleave(&layout, &gains, &system, &mic, &processes, &mut bytes);
-                if pipe.write_all(&bytes[..count * 4 * tracks]).is_err() {
+                if pipe
+                    .write_all(&bytes[..count * STEREO_BYTES * tracks])
+                    .is_err()
+                {
                     break;
                 }
                 sample_index += count as u64;

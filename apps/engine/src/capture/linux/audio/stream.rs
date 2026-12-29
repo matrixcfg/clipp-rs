@@ -30,12 +30,12 @@ pub(in crate::capture::linux) struct Track {
 
 impl Track {
     pub(super) fn attach(cmd: &mut Command, name: &'static str, source: &Source) -> Result<Self> {
-        let writer = Self::pipe(cmd)?;
+        let writer = Self::pipe(cmd, "s16le")?;
         let source = source.to_owned();
         Self::spawn(name, move |stop| record(name, &source, writer, stop))
     }
 
-    pub(super) fn pipe(cmd: &mut Command) -> Result<UnixStream> {
+    pub(super) fn pipe(cmd: &mut Command, format: &str) -> Result<UnixStream> {
         let (reader, writer) = UnixStream::pair()?;
         writer.set_write_timeout(Some(Duration::from_secs(2)))?;
         let fd = reader.as_raw_fd();
@@ -46,7 +46,7 @@ impl Track {
             "-probesize",
             "32",
             "-f",
-            "s16le",
+            format,
             "-ar",
             "48000",
             "-ac",

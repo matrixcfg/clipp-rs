@@ -6,10 +6,11 @@ use anyhow::{Result, ensure};
 use clipp_protocol::{AudioTracks, Choice, Preferences, Settings};
 use libpulse_binding::{
     callbacks::ListResult,
+    context::subscribe::InterestMaskSet,
     stream::{PeekResult, State, Stream},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap, VecDeque},
     io::Write,
     os::unix::net::UnixStream,
@@ -41,7 +42,7 @@ struct Playback {
     monitor_index: u32,
 }
 
-fn playing(client: &mut Client) -> Result<Vec<Playback>> {
+fn playbacks(client: &mut Client, include_corked: bool) -> Result<Vec<Playback>> {
     let monitors = Rc::new(RefCell::new(HashMap::new()));
     let list = monitors.clone();
     let operation = client.context.introspect().get_sink_info_list(move |item| {
@@ -62,7 +63,7 @@ fn playing(client: &mut Client) -> Result<Vec<Playback>> {
             let ListResult::Item(input) = item else {
                 return;
             };
-            if input.corked || input.mute {
+            if input.mute || (input.corked && !include_corked) {
                 return;
             }
             let pid = input
@@ -86,7 +87,7 @@ fn playing(client: &mut Client) -> Result<Vec<Playback>> {
 }
 
 pub(super) fn choices() -> Result<Vec<Choice>> {
-    let paths = playing(&mut connect()?)?
+    let paths = playbacks(&mut connect()?, false)?
         .into_iter()
         .filter_map(|input| WindowProcess::open(input.pid)?.executable())
         .collect::<BTreeSet<_>>();
@@ -124,25 +125,27 @@ impl Selection {
             let Some(process) = WindowProcess::open(pid) else {
                 break;
             };
-            if let Some(path) = process.executable() {
-                if let Some(volume) = self.prefs.game_volume
-                    && game == Some(path.as_path())
-                {
-                    return Some((0, volume));
+            let Some(path) = process.executable() else {
+                break;
+            };
+            if let Some(volume) = self.prefs.game_volume
+                && game == Some(path.as_path())
+            {
+                return Some((0, volume));
+            }
+            if let Some((i, app)) = self
+                .prefs
+                .applications
+                .iter()
+                .enumerate()
+                .find(|(_, app)| app.executable == path)
+            {
+                let slot = i + usize::from(self.prefs.game_volume.is_some());
+                // A game ancestor must not unmute a selected child.
+                if app.volume == 0 {
+                    return Some((slot, 0));
                 }
-                if selected.is_none()
-                    && let Some((i, app)) = self
-                        .prefs
-                        .applications
-                        .iter()
-                        .enumerate()
-                        .find(|(_, app)| app.executable == path)
-                {
-                    selected = Some((
-                        i + usize::from(self.prefs.game_volume.is_some()),
-                        app.volume,
-                    ));
-                }
+                selected.get_or_insert((slot, app.volume));
             }
             let Some(parent) = process.parent() else {
                 break;
@@ -180,7 +183,7 @@ pub(super) fn attach(
         });
     }
     let outputs = (0..slots.len())
-        .map(|_| Track::pipe(cmd))
+        .map(|_| Track::pipe(cmd, "f32le"))
         .collect::<Result<_>>()?;
     let level = settings.recording_options.unwrap_or_default().system_volume;
     let selection = Selection { prefs, game, level };
@@ -230,10 +233,13 @@ impl Tap {
 fn refresh(client: &mut Client, selection: &Selection, taps: &mut HashMap<u32, Tap>) -> Result<()> {
     let game = selection.game.lock().unwrap().clone();
     let mut old = std::mem::take(taps);
-    for playback in playing(client)? {
+    for playback in playbacks(client, true)? {
         let Some((slot, volume)) = selection.route(playback.pid, game.as_deref()) else {
             continue;
         };
+        if volume == 0 || selection.level == 0 {
+            continue;
+        }
         let index = playback.index;
         if let Some(tap) = old.remove(&index)
             && tap.playback == playback
@@ -244,7 +250,7 @@ fn refresh(client: &mut Client, selection: &Selection, taps: &mut HashMap<u32, T
             continue;
         }
         let input = stream::open(client, "application", &playback.monitor, Some(index))?;
-        let gain = f32::from(volume) * f32::from(selection.level) / 10000.;
+        let gain = f32::from(volume) * f32::from(selection.level) / (10000. * 32768.);
         taps.insert(
             index,
             Tap {
@@ -261,12 +267,22 @@ fn refresh(client: &mut Client, selection: &Selection, taps: &mut HashMap<u32, T
 
 fn record(selection: Selection, mut outputs: Vec<UnixStream>, stop: &AtomicBool) -> Result<()> {
     let mut client = connect()?;
+    // Keep paused inputs attached and discover short-lived streams promptly.
+    let changed = Rc::new(Cell::new(false));
+    let notify = changed.clone();
+    client
+        .context
+        .set_subscribe_callback(Some(Box::new(move |_, _, _| notify.set(true))));
+    let subscription = client
+        .context
+        .subscribe(InterestMaskSet::SINK_INPUT, |_| {});
+    client.wait(subscription)?;
     let mut taps = HashMap::new();
     let mut update = Instant::now();
     let mut next = update + Duration::from_millis(40);
     let mut blocks = vec![[0f32; 960]; outputs.len()];
     while !stop.load(Ordering::Relaxed) {
-        if Instant::now() >= update {
+        if changed.replace(false) || Instant::now() >= update {
             refresh(&mut client, &selection, &mut taps)?;
             update = Instant::now() + Duration::from_millis(250);
         }
@@ -288,9 +304,9 @@ fn record(selection: Selection, mut outputs: Vec<UnixStream>, stop: &AtomicBool)
             }
         }
         for (block, pipe) in blocks.iter().zip(&mut outputs) {
-            let mut bytes = [0; 1920];
-            for (dst, sample) in bytes.chunks_exact_mut(2).zip(block) {
-                dst.copy_from_slice(&(*sample as i16).to_le_bytes());
+            let mut bytes = [0; 960 * 4];
+            for (dst, sample) in bytes.chunks_exact_mut(4).zip(block) {
+                dst.copy_from_slice(&sample.to_le_bytes());
             }
             pipe.write_all(&bytes)?;
         }
@@ -337,6 +353,8 @@ fn game_precedes_selected_wine_program_and_its_parent() -> Result<()> {
     };
     assert_eq!(selection.route(child.id(), Some(&game)), Some((0, 40)));
     assert_eq!(selection.route(child.id(), None), Some((2, 0)));
+    let parent = std::env::current_exe()?;
+    assert_eq!(selection.route(child.id(), Some(&parent)), Some((2, 0)));
     selection.prefs.applications.pop();
     assert_eq!(selection.route(child.id(), None), Some((1, 90)));
     child.wait()?;

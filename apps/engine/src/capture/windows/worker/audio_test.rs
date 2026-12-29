@@ -1,4 +1,4 @@
-use super::{Api, WriterOptions, forward_audio};
+use super::{Api, STEREO_BYTES, WriterOptions, forward_audio};
 use crate::capture::{
     spool::{self, Job},
     tracks,
@@ -26,7 +26,7 @@ fn multitrack_replay_survives_recovery() -> Result<()> {
             applications: (0..8)
                 .map(|i| ApplicationAudio {
                     executable: format!("private/{i}/Chat.exe").into(),
-                    volume: if i == 7 { 70 } else { 0 },
+                    volume: if i == 7 { 50 } else { 0 },
                 })
                 .collect(),
             ..Default::default()
@@ -53,7 +53,7 @@ fn multitrack_replay_survives_recovery() -> Result<()> {
     let mut job = Job::load(job.dir)?;
     job.recover(&run, Instant::now())?;
     let (path, _) = spool::export(&job.dir, &tools, root.path())?;
-    for (track, hz) in [(1, 400), (2, 600), (3, 0), (10, 800)] {
+    for (track, hz) in [(0, 800), (1, 400), (2, 600), (3, 0), (10, 800)] {
         let out = Command::new(tools.join("ffmpeg.exe"))
             .args(["-v", "error", "-i"])
             .arg(&path)
@@ -64,25 +64,43 @@ fn multitrack_replay_survives_recovery() -> Result<()> {
                 "1",
                 "-map",
                 &format!("0:a:{track}"),
-                "-ac",
-                "1",
+                "-af",
+                "pan=mono|c0=c0",
                 "-ar",
                 "16000",
                 "-f",
-                "s16le",
+                "f32le",
                 "-",
             ])
             .output()?;
         assert!(out.status.success());
-        assert_eq!(out.stdout.len(), 32000);
+        assert_eq!(out.stdout.len(), 64000);
         let samples: Vec<_> = out
             .stdout
-            .chunks_exact(2)
-            .map(|p| i16::from_le_bytes([p[0], p[1]]))
+            .chunks_exact(4)
+            .map(|p| f32::from_le_bytes(p.try_into().unwrap()))
             .collect();
+        if track == 0 || track == 10 {
+            // The 800 Hz source exceeds unity before the 50% mix gain.
+            let (mut sin, mut cos) = (0., 0.);
+            for (i, &sample) in samples.iter().enumerate() {
+                let (s, c) = (std::f64::consts::TAU * (i * hz) as f64 / 16000.).sin_cos();
+                sin += f64::from(sample) * s;
+                cos += f64::from(sample) * c;
+            }
+            let amplitude = sin.hypot(cos) * 2. / samples.len() as f64;
+            let expected = if track == 0 { 0.75 } else { 1.5 };
+            assert!(
+                (amplitude - expected).abs() < 0.04,
+                "track {track}: {amplitude}"
+            );
+        }
+        if track == 0 {
+            continue;
+        }
         let crossings = samples
             .windows(2)
-            .filter(|s| (s[0] > 0) != (s[1] > 0))
+            .filter(|s| (s[0] > 0.) != (s[1] > 0.))
             .count();
         assert!(crossings.abs_diff(2 * hz) < 6, "track {track}: {crossings}");
     }
@@ -95,23 +113,23 @@ fn encode(tools: &Path, settings: &Settings) -> Result<()> {
     let (_, gains) = tracks::isolated_inputs(settings);
     let n = layout.len();
     assert_eq!(n, MAX_AUDIO_TRACKS);
-    let mut data = vec![0; 48000 * 3 * n * 4];
+    let mut data = vec![0; 48000 * 3 * n * STEREO_BYTES];
     let mut sources = vec![[[0.; 2]; BLOCK]; 9];
-    for (block, bytes) in data.chunks_exact_mut(BLOCK * n * 4).enumerate() {
-        let tone = |hz: f32| {
+    for (block, bytes) in data.chunks_exact_mut(BLOCK * n * STEREO_BYTES).enumerate() {
+        let tone = |hz: f32, level: f32| {
             std::array::from_fn(|i| {
                 let t = (block * BLOCK + i) as f32 / 48000.;
-                [(std::f32::consts::TAU * hz * t).sin() * 0.125; 2]
+                [(std::f32::consts::TAU * hz * t).sin() * level; 2]
             })
         };
-        sources[0] = tone(400.);
-        sources[1] = tone(1200.); // Muted application.
-        sources[8] = tone(800.);
+        sources[0] = tone(400., 0.125);
+        sources[1] = tone(1200., 0.125); // Muted application.
+        sources[8] = tone(800., 1.5); // Two 0.75 streams on one track.
         interleave(
             &layout,
             &gains,
             &[[0.; 2]; BLOCK],
-            &tone(600.),
+            &tone(600., 0.125),
             &sources,
             bytes,
         );

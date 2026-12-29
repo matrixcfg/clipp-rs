@@ -214,25 +214,31 @@ fn route(
         .map(|(slot, app)| (slot, app.volume))
 }
 
-fn roots<T, R>(matches: Vec<(u32, T, R)>, parents: &HashMap<u32, u32>) -> Vec<(u32, T, R)> {
+type Match<T = OwnedHandle> = (u32, T, (usize, u8));
+
+fn roots<T>(matches: Vec<Match<T>>, parents: &HashMap<u32, u32>) -> Vec<Match<T>> {
     let selected: HashSet<_> = matches.iter().map(|(pid, ..)| *pid).collect();
     let parent = |pid: &u32| parents.get(pid).copied().filter(|p| *p != 0);
+    let ancestors = |pid: &u32| std::iter::successors(parent(pid), parent).take(128);
+    // WASAPI includes all descendants. A muted child cannot be subtracted
+    // from a parent's loopback, so leave that entire tree silent.
+    let mut muted = HashSet::new();
+    for (pid, _, (_, level)) in &matches {
+        if *level == 0 {
+            muted.insert(*pid);
+            muted.extend(ancestors(pid));
+        }
+    }
     matches
         .into_iter()
-        .filter(|(pid, ..)| {
-            // A parent's WASAPI loopback already contains all its children.
-            !std::iter::successors(parent(pid), parent)
-                .take(128)
-                .any(|p| selected.contains(&p))
-        })
+        .filter(|(pid, ..)| !muted.contains(pid) && !ancestors(pid).any(|p| selected.contains(&p)))
         .take(32)
         .collect()
 }
 
-type Match = (u32, OwnedHandle, (usize, u8));
-
 pub(super) struct ProcessMix {
     game: Arc<Mutex<Option<PathBuf>>>,
+    last_game: Option<ApplicationAudio>,
     game_volume: Option<u8>,
     apps: Vec<ApplicationAudio>,
     sources: HashMap<u32, (Loopback, Pending)>,
@@ -263,6 +269,7 @@ impl ProcessMix {
         Ok(Self {
             apps,
             game,
+            last_game: None,
             game_volume,
             sources: HashMap::new(),
             draining: Vec::new(),
@@ -274,12 +281,11 @@ impl ProcessMix {
         })
     }
 
-    fn discover(&self) -> Result<Vec<Match>> {
-        let game = game_snapshot(&self.game, self.game_volume);
+    fn discover(&self, game: Option<&ApplicationAudio>) -> Result<Vec<Match>> {
         if game.is_none() && self.apps.is_empty() {
             return Ok(Vec::new());
         }
-        let apps = || game.iter().chain(&self.apps);
+        let apps = || game.into_iter().chain(&self.apps);
         let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         ensure!(
             handle != INVALID_HANDLE_VALUE,
@@ -314,7 +320,7 @@ impl ProcessMix {
                 if !handle.is_null() {
                     let proc = unsafe { OwnedHandle::from_raw_handle(handle) };
                     if let Some(path) = process_path(proc.as_raw_handle())
-                        && let Some(route) = route(game.as_ref(), &self.apps, &path)
+                        && let Some(route) = route(game, &self.apps, &path)
                     {
                         matches.push((pid, proc, route));
                     }
@@ -379,8 +385,9 @@ impl ProcessMix {
         processes: &mut [Block],
         level: u8,
     ) -> Result<()> {
-        let matches = (Instant::now() >= self.refresh)
-            .then(|| self.discover())
+        let game = game_snapshot(&self.game, self.game_volume);
+        let matches = (Instant::now() >= self.refresh || game != self.last_game)
+            .then(|| self.discover(game.as_ref()))
             .transpose()?;
         // Check the old handles after taking the snapshot and before replacing
         // or removing any PID, even when the new selection is empty.
@@ -392,7 +399,16 @@ impl ProcessMix {
         );
         if let Some(matches) = matches {
             self.refresh_sources(matches)?;
-            self.refresh = Instant::now() + Duration::from_secs(2);
+            // Recheck muted children inside the mixer's 80 ms capture delay.
+            let watch_mutes = !self.sources.is_empty()
+                && game.iter().chain(&self.apps).any(|app| app.volume == 0);
+            self.last_game = game;
+            self.refresh = Instant::now()
+                + if watch_mutes {
+                    Duration::from_millis(50)
+                } else {
+                    Duration::from_secs(2)
+                };
         }
         for (source, pending) in self.sources.values_mut() {
             // Exit during polling must use this block's cutoff, even though
@@ -628,17 +644,21 @@ mod tests {
             (7, 7),
             (8, 9),
         ]);
-        let selected = [1, 2, 4, 7, 8, 10].map(|pid| (pid, (), 100));
-        let roots = roots(selected.into(), &parents);
-        assert_eq!(
-            roots,
-            [(1, (), 100), (4, (), 100), (8, (), 100), (10, (), 100)]
-        );
+        let mut selected = [1, 2, 4, 7, 8, 10].map(|pid| (pid, (), (pid as usize, 100)));
+        let audible = |matches| {
+            roots(matches, &parents)
+                .into_iter()
+                .map(|m| m.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(audible(selected.into()), [1, 4, 8, 10]);
+        selected[1] = (2, (), (2, 0));
+        assert_eq!(audible(selected.into()), [4, 8, 10]);
     }
 
     #[test]
     fn root_limit_counts_only_independent_trees_in_discovery_order() {
-        let selected = (1..=35).map(|pid| (pid, (), 100)).collect();
+        let selected = (1..=35).map(|pid| (pid, (), (0, 100))).collect();
         let roots = roots(selected, &HashMap::from([(2, 1)]));
         assert_eq!(roots.len(), 32);
         assert_eq!(roots[31].0, 33);
