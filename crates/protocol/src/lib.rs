@@ -13,8 +13,8 @@ mod settings;
 
 pub use installation::{installation_in_progress, installed_directory};
 pub use model::{
-    Choice, Clip, ClipEdit, Command, EditOutput, GAME_PAGE_SIZE, GameSummary, Page, Quality,
-    RenderState, RenderStatus, Sources, Status, TrashAction, UpdatePhase, UpdateStatus,
+    Choice, Clip, ClipEdit, Command, EditAudio, EditOutput, GAME_PAGE_SIZE, GameSummary, Page,
+    Quality, RenderState, RenderStatus, Sources, Status, TrashAction, UpdatePhase, UpdateStatus,
 };
 #[cfg(target_os = "linux")]
 pub use pipe::runtime_dir;
@@ -22,8 +22,8 @@ pub use pipe::{cancel_render, request, scope, serve};
 #[cfg(windows)]
 pub use pipe::{current_user_sid, verify_pipe_server};
 pub use settings::{
-    AUTO_GAME, AppTheme, ApplicationAudio, DEFAULT_SCREENSHOT_HOTKEY, Preferences,
-    RecordingOptions, Settings,
+    AUTO_GAME, AppTheme, ApplicationAudio, AudioTracks, DEFAULT_SCREENSHOT_HOTKEY,
+    MAX_AUDIO_APPLICATIONS, MAX_AUDIO_TRACKS, Preferences, RecordingOptions, Settings,
 };
 
 pub const MAX_FRAME: usize = 256 * 1024;

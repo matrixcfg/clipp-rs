@@ -1,4 +1,4 @@
-use super::{Packet, RATE, Stereo, mix_packets};
+use super::{Block, Packet, RATE, Stereo, mix_packets};
 use crate::capture::games::{process_path, same_path};
 use anyhow::{Context, Result, ensure};
 use clipp_protocol::ApplicationAudio;
@@ -65,11 +65,21 @@ fn decode_packet(data: &[u8], info: wasapi::BufferInfo, epoch: u64, acquired: Du
 }
 
 struct Pending {
+    slot: usize,
     gain: f32,
     packets: VecDeque<Packet>,
 }
 
 impl Pending {
+    fn route(&mut self, start: u64, system: &mut [Stereo], processes: &mut [Block], level: u8) {
+        let output = if processes.is_empty() {
+            system
+        } else {
+            &mut processes[self.slot][..system.len()]
+        };
+        self.mix(start, output, level);
+    }
+
     fn truncate_at(&mut self, cutoff: u64) {
         self.packets.retain_mut(|p| {
             p.samples.truncate(cutoff.saturating_sub(p.start) as usize);
@@ -190,7 +200,21 @@ fn game_snapshot(game: &Mutex<Option<PathBuf>>, volume: Option<u8>) -> Option<Ap
     Some(ApplicationAudio { executable, volume })
 }
 
-fn roots<T>(matches: Vec<(u32, T, u8)>, parents: &HashMap<u32, u32>) -> Vec<(u32, T, u8)> {
+// A selected game can also appear in the application list. Give its tree
+// to Game once, leaving the application's own slot available when it changes.
+fn route(
+    game: Option<&ApplicationAudio>,
+    apps: &[ApplicationAudio],
+    path: &Path,
+) -> Option<(usize, u8)> {
+    game.map(|app| (0, app))
+        .into_iter()
+        .chain(apps.iter().enumerate().map(|(i, app)| (i + 1, app)))
+        .find(|(_, app)| matches_image(&app.executable, path))
+        .map(|(slot, app)| (slot, app.volume))
+}
+
+fn roots<T, R>(matches: Vec<(u32, T, R)>, parents: &HashMap<u32, u32>) -> Vec<(u32, T, R)> {
     let selected: HashSet<_> = matches.iter().map(|(pid, ..)| *pid).collect();
     let parent = |pid: &u32| parents.get(pid).copied().filter(|p| *p != 0);
     matches
@@ -204,6 +228,8 @@ fn roots<T>(matches: Vec<(u32, T, u8)>, parents: &HashMap<u32, u32>) -> Vec<(u32
         .take(32)
         .collect()
 }
+
+type Match = (u32, OwnedHandle, (usize, u8));
 
 pub(super) struct ProcessMix {
     game: Arc<Mutex<Option<PathBuf>>>,
@@ -248,7 +274,7 @@ impl ProcessMix {
         })
     }
 
-    fn discover(&self) -> Result<Vec<(u32, OwnedHandle, u8)>> {
+    fn discover(&self) -> Result<Vec<Match>> {
         let game = game_snapshot(&self.game, self.game_volume);
         if game.is_none() && self.apps.is_empty() {
             return Ok(Vec::new());
@@ -288,9 +314,9 @@ impl ProcessMix {
                 if !handle.is_null() {
                     let proc = unsafe { OwnedHandle::from_raw_handle(handle) };
                     if let Some(path) = process_path(proc.as_raw_handle())
-                        && let Some(app) = apps().find(|a| matches_image(&a.executable, &path))
+                        && let Some(route) = route(game.as_ref(), &self.apps, &path)
                     {
-                        matches.push((pid, proc, app.volume));
+                        matches.push((pid, proc, route));
                     }
                 }
             }
@@ -299,16 +325,23 @@ impl ProcessMix {
         Ok(roots(matches, &parents))
     }
 
-    fn refresh_sources(&mut self, matches: Vec<(u32, OwnedHandle, u8)>) -> Result<()> {
+    fn refresh_sources(&mut self, matches: Vec<Match>) -> Result<()> {
         let mut roots = HashSet::new();
-        for (pid, process, volume) in matches {
+        for (pid, process, (slot, volume)) in matches {
             roots.insert(pid);
             if !running(&process) {
                 continue;
             }
             let gain = f32::from(volume) / 100.;
-            if let Some((_, pending)) = self.sources.get_mut(&pid) {
-                pending.gain = gain;
+            let pending = Pending {
+                slot,
+                gain,
+                packets: VecDeque::new(),
+            };
+            if let Some((_, current)) = self.sources.get_mut(&pid) {
+                if current.slot != slot {
+                    self.draining.push(std::mem::replace(current, pending));
+                }
                 continue;
             }
             let client = AudioClient::new_application_loopback_client(pid, true);
@@ -333,17 +366,19 @@ impl ProcessMix {
                 capture,
                 process,
             };
-            let pending = Pending {
-                gain,
-                packets: VecDeque::new(),
-            };
             self.sources.insert(pid, (source, pending));
         }
         self.sources.retain(|pid, _| roots.contains(pid));
         Ok(())
     }
 
-    pub fn mix(&mut self, start: u64, output: &mut [Stereo], level: u8) -> Result<()> {
+    pub fn mix(
+        &mut self,
+        start: u64,
+        output: &mut [Stereo],
+        processes: &mut [Block],
+        level: u8,
+    ) -> Result<()> {
         let matches = (Instant::now() >= self.refresh)
             .then(|| self.discover())
             .transpose()?;
@@ -399,10 +434,10 @@ impl ProcessMix {
                     pending.packets.push_back(packet);
                 }
             }
-            pending.mix(start, output, level);
+            pending.route(start, output, processes, level);
         }
         self.draining.retain_mut(|pending| {
-            pending.mix(start, output, level);
+            pending.route(start, output, processes, level);
             !pending.packets.is_empty()
         });
         Ok(())
@@ -414,12 +449,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn game_overlap_and_restarts_keep_the_same_application_slots() {
+        let app = |exe: &str, volume| ApplicationAudio {
+            executable: exe.into(),
+            volume,
+        };
+        let apps = [app("chat.exe", 50), app("music.exe", 25)];
+        let game = app("chat.exe", 80);
+        assert_eq!(route(Some(&game), &apps, Path::new("other.exe")), None);
+        assert_eq!(
+            route(Some(&game), &apps, Path::new("chat.exe")),
+            Some((0, 80))
+        );
+        assert_eq!(route(None, &apps, Path::new("chat.exe")), Some((1, 50)));
+        let mut blocks = vec![[[0.; 2]; super::super::BLOCK]; 3];
+        let mut system = [[0.; 2]; super::super::BLOCK];
+        for (start, name) in [
+            (0, "music.exe"),
+            (0, "music.exe"),
+            (3, "chat.exe"),
+            (5, "music.exe"),
+        ] {
+            let (slot, level) = route(None, &apps, Path::new(name)).unwrap();
+            let mut pending = Pending {
+                slot,
+                gain: f32::from(level) / 100.,
+                packets: VecDeque::from([Packet {
+                    start,
+                    samples: vec![[1., -1.]; 2],
+                }]),
+            };
+            pending.route(0, &mut system, &mut blocks, 50);
+        }
+        assert_eq!(blocks[2][0], [0.25, -0.25]);
+        assert_eq!(blocks[2][3], [0., 0.]);
+        assert_eq!(blocks[1][3], [0.25, -0.25]);
+        assert_eq!(blocks[2][5], [0.125, -0.125]);
+        assert_eq!(blocks[0], system);
+    }
+
+    #[test]
     fn retirement_keeps_only_the_frames_before_the_exclusive_cutoff() {
         let packet = |start| Packet {
             start,
             samples: (0..480).map(|i| [i as f32, -(i as f32) - 1.]).collect(),
         };
         let old = Pending {
+            slot: 1,
             gain: 1.,
             packets: VecDeque::from([packet(48_000), packet(48_064), packet(48_096)]),
         };
@@ -473,6 +549,7 @@ mod tests {
             samples: vec![[1., -0.5]; 4],
         };
         let old = Pending {
+            slot: 1,
             gain: 0.5,
             packets: VecDeque::from([packet(48_000), packet(48_002), packet(96_000)]),
         };
@@ -480,6 +557,7 @@ mod tests {
         retire_exited(&mut sources, &mut mix.draining, |&alive| alive, 48_006);
         assert!(sources.is_empty());
         let replacement = Pending {
+            slot: 2,
             gain: 1.,
             packets: VecDeque::new(),
         };
@@ -489,13 +567,13 @@ mod tests {
 
         // The first refresh has no selected apps. Only the old queue is audible.
         let mut delay = [[0.; 2]; 3840];
-        mix.mix(44_160, &mut delay, 50)?;
+        mix.mix(44_160, &mut delay, &mut [], 50)?;
         assert!(delay.iter().all(|s| *s == [0.; 2]));
         let mut first = [[0.; 2]; 3];
-        mix.mix(48_000, &mut first, 50)?;
+        mix.mix(48_000, &mut first, &mut [], 50)?;
         assert_eq!(first, [[0.25, -0.125]; 3]);
         let mut last = [[0.; 2]; 4];
-        mix.mix(48_003, &mut last, 50)?;
+        mix.mix(48_003, &mut last, &mut [], 50)?;
         assert_eq!(
             last,
             [[0.25, -0.125], [0.25, -0.125], [0.25, -0.125], [0.; 2]]

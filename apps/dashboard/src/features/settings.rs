@@ -1,7 +1,8 @@
 use crate::platform::{ENCODERS, FORMATS};
 use crate::{Dashboard, Shortcuts, Store};
 use clipp_protocol::{
-    AUTO_GAME, AudioBitrate, Choice, DEFAULT_SCREENSHOT_HOTKEY, Settings, Sources, VideoFormat,
+    AUTO_GAME, AudioBitrate, AudioTracks, Choice, DEFAULT_SCREENSHOT_HOTKEY, Settings, Sources,
+    VideoFormat,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
@@ -145,7 +146,11 @@ pub(crate) fn populate(ui: &Dashboard, settings: &Settings, sources: &mut Source
                 .position(|v| *v == p.talk_key)
                 .unwrap_or_default() as i32,
         );
-        store.set_separate_tracks(p.separate_tracks);
+        store.set_audio_track_mode(match p.audio_tracks {
+            AudioTracks::Mixed => 0,
+            AudioTracks::Separate => 1,
+            AudioTracks::PerApplication => 2,
+        });
         store.set_audio_apps(ModelRc::new(VecModel::from(
             p.applications
                 .iter()
@@ -335,7 +340,15 @@ pub(crate) fn read(
             saved.alternate_seconds,
         );
         p.talk_key = choice(&TALK, store.get_talk_index(), p.talk_key);
-        p.separate_tracks = store.get_separate_tracks();
+        p.audio_tracks = match store.get_audio_track_mode() {
+            2 if store.get_app_audio_index() >= 0
+                && ui.get_system_index() == store.get_app_audio_index() =>
+            {
+                AudioTracks::PerApplication
+            }
+            1 | 2 => AudioTracks::Separate,
+            _ => AudioTracks::Mixed,
+        };
         p.game_volume = store
             .get_include_game_audio()
             .then(|| store.get_game_volume().round() as u8);
@@ -411,7 +424,7 @@ pub(crate) fn apply_edit(current: &mut Settings, before: &Settings, after: Setti
         after.preferences,
     ) {
         copy_changes!(c, b, a; library_folder, budget_gib, alternate_seconds, applications,
-            game_volume, talk_key, separate_tracks);
+            game_volume, talk_key, audio_tracks);
     }
     if let (Some(c), Some(b), Some(a)) = (
         &mut current.recording_options,
@@ -468,16 +481,19 @@ fn populate_sources(ui: &Dashboard, sources: &mut Sources, target: &str, desktop
         mode(&sources.targets[index as usize]),
         Some(index),
     );
-    let (index, options) =
-        source_options(&mut sources.desktop_audio, desktop, "Current system audio");
-    ui.set_system_options(options);
     ui.global::<Store>().set_app_audio_index(
         sources
             .desktop_audio
             .iter()
-            .position(|choice| choice.id == clipp_protocol::APPLICATION_AUDIO)
+            .position(|choice| {
+                choice.id == clipp_protocol::APPLICATION_AUDIO
+                    && choice.label != "Current system audio"
+            })
             .map_or(-1, |i| i as i32),
     );
+    let (index, options) =
+        source_options(&mut sources.desktop_audio, desktop, "Current system audio");
+    ui.set_system_options(options);
     ui.set_system_index(index);
     let (index, options) = source_options(&mut sources.microphones, mic, "Current microphone");
     ui.set_mic_options(options);

@@ -258,6 +258,8 @@ fn scan_segments(
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Intent {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    audio_tracks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game: Option<String>,
     pub run: String,
@@ -350,6 +352,11 @@ fn read_intent(dir: &Path) -> Result<Intent> {
     intent.game = intent.game.filter(|name| super::games::valid_name(name));
     ensure!(
         valid_id(&intent.run)
+            && intent.audio_tracks.len() <= clipp_protocol::MAX_AUDIO_TRACKS
+            && intent
+                .audio_tracks
+                .iter()
+                .all(|name| super::tracks::valid_name(name))
             && intent.timestamps_ms.len() <= 4096
             && intent
                 .output
@@ -409,6 +416,7 @@ fn pin_file(run: &Path, job: &Path, name: &str) -> Result<()> {
 }
 
 impl Job {
+    #[cfg(test)]
     pub fn create(
         base: &Path,
         kind: &str,
@@ -417,8 +425,21 @@ impl Job {
         end: Option<f64>,
         game: Option<String>,
     ) -> Result<Self> {
+        Self::with_audio(base, kind, run, start, end, game, vec![])
+    }
+
+    pub fn with_audio(
+        base: &Path,
+        kind: &str,
+        run: String,
+        start: u32,
+        end: Option<f64>,
+        game: Option<String>,
+        audio_tracks: Vec<String>,
+    ) -> Result<Self> {
         let dir = base.join(format!("{kind}-{}", id()));
         let intent = Intent {
+            audio_tracks,
             game,
             run,
             start,
@@ -721,23 +742,32 @@ fn remux(
     if !fragmented {
         remux.args(["-bsf:a", "aac_adtstoasc"]);
     }
-    remux.args([
-        "-metadata:s:a:0",
-        "handler_name=Recording mix",
-        "-metadata:s:a:1",
-        "handler_name=System and applications",
-        "-metadata:s:a:2",
-        "handler_name=Microphone",
-    ]);
+    // Older intents predate track names and always used the same ordering.
+    let legacy = ["Recording mix", "System and applications", "Microphone"].map(String::from);
+    let names = if spec.audio_tracks.is_empty() {
+        &legacy[..]
+    } else {
+        remux.args(["-disposition:a", "0", "-disposition:a:0", "default"]);
+        &spec.audio_tracks
+    };
+    for (i, name) in names.iter().enumerate() {
+        remux.args([format!("-metadata:s:a:{i}"), format!("handler_name={name}")]);
+    }
     mp4_metadata(&mut remux, spec.game.as_deref());
     remux.args(["-f", "mp4"]).arg(target);
     // Scale the deadline for long sessions on slow local drives.
     let deadline = Duration::from_secs(60 + bytes / (1024 * 1024));
     invoke(&mut remux, "Recording remux", deadline).map_err(anyhow::Error::msg)?;
-    probe_recording(tools, target, segments, duration)
+    let recording = probe_recording(tools, target, segments, duration)?;
+    ensure!(
+        spec.audio_tracks.is_empty() || recording.audio_tracks == spec.audio_tracks,
+        "Incomplete audio tracks; saved segments are retained"
+    );
+    Ok(recording)
 }
 
 struct Recording {
+    audio_tracks: Vec<String>,
     seconds: f64,
     frames: Option<u64>,
     start: Option<f64>,
@@ -753,10 +783,8 @@ fn probe_recording(
     probe.args([
         "-v",
         "error",
-        "-select_streams",
-        "V:0",
         "-show_entries",
-        "stream=codec_name,nb_frames,start_time:format=duration",
+        "stream=codec_type,codec_name,nb_frames,start_time:stream_tags=handler_name:stream_disposition=default:format=duration",
         "-of",
         "json",
     ]);
@@ -778,8 +806,27 @@ fn probe_recording(
             && length + 1. >= duration,
         "Incomplete encoded capture; saved segments are retained"
     );
-    let video = &info["streams"][0];
+    let streams = info["streams"]
+        .as_array()
+        .context("Missing recorded streams")?;
+    let video = &streams[0];
+    let audio_tracks = streams
+        .iter()
+        .filter(|s| s["codec_type"] == "audio")
+        .enumerate()
+        .map(|(i, s)| {
+            ensure!(
+                s["codec_name"] == "aac" && s["disposition"]["default"] == u8::from(i == 0),
+                "Unexpected recorded audio format or default track"
+            );
+            Ok(s["tags"]["handler_name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned())
+        })
+        .collect::<Result<_>>()?;
     Ok(Recording {
+        audio_tracks,
         seconds: length,
         frames: video["nb_frames"].as_str().and_then(|s| s.parse().ok()),
         start: video["start_time"].as_str().and_then(|s| s.parse().ok()),
@@ -1334,6 +1381,7 @@ mod tests {
                         fs::write(&partial, competing)?;
                     }
                     Ok(Recording {
+                        audio_tracks: vec![],
                         seconds: 3.,
                         frames: None,
                         start: None,
@@ -1377,6 +1425,7 @@ mod tests {
                         fs::write(&path, b"competing file")?;
                     }
                     Ok(Recording {
+                        audio_tracks: vec![],
                         seconds: 3.,
                         frames: None,
                         start: None,

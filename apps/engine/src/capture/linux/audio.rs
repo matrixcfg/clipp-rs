@@ -42,7 +42,7 @@ pub(super) fn configure(
     let separate = settings
         .preferences
         .as_ref()
-        .is_some_and(|p| p.separate_tracks);
+        .is_some_and(|p| p.audio_tracks != clipp_protocol::AudioTracks::Mixed);
     let mut chains = Vec::new();
     let mut mix = String::new();
     for (name, device, gain) in [

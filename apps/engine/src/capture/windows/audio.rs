@@ -1,3 +1,4 @@
+use crate::capture::tracks::{self, Track};
 use anyhow::{Context, Result, bail};
 use clipp_protocol::{
     APPLICATION_AUDIO, ApplicationAudio, Choice, Preferences, RecordingOptions, Settings,
@@ -23,7 +24,7 @@ mod denoise;
 pub(super) use applications::active_applications;
 
 const RATE: u32 = 48_000;
-const BLOCK: usize = 480;
+pub(super) const BLOCK: usize = 480;
 type Stereo = [f32; 2];
 
 fn devices(output: bool) -> Result<impl Iterator<Item = Device>> {
@@ -46,7 +47,7 @@ pub(super) fn choices(output: bool) -> Vec<Choice> {
             label: "Windows default".into(),
         },
     ];
-    if output {
+    if output && super::desktop::build_number().is_ok_and(|build| build >= 20348) {
         list.push(Choice {
             id: APPLICATION_AUDIO.into(),
             label: "Specific applications".into(),
@@ -324,11 +325,42 @@ pub(super) struct Audio {
     worker: Option<thread::JoinHandle<()>>,
 }
 
+type Block = [Stereo; BLOCK];
+
+pub(super) fn interleave(
+    layout: &[Track],
+    system: &Block,
+    mic: &Block,
+    processes: &[Block],
+    bytes: &mut [u8],
+) {
+    for (i, frame) in bytes.chunks_exact_mut(4 * layout.len()).enumerate() {
+        let mut mix = [system[i][0] + mic[i][0], system[i][1] + mic[i][1]];
+        for source in processes {
+            mix[0] += source[i][0];
+            mix[1] += source[i][1];
+        }
+        for (dst, track) in frame.chunks_exact_mut(4).zip(layout) {
+            let samples = match track {
+                Track::Mix => mix,
+                Track::System => system[i],
+                Track::Microphone => mic[i],
+                Track::Game => processes[0][i],
+                Track::Application(index) => processes[index + 1][i],
+            };
+            for (ch, sample) in dst.chunks_exact_mut(2).zip(samples) {
+                ch.copy_from_slice(
+                    &((sample.clamp(-1., 1.) * i16::MAX as f32) as i16).to_le_bytes(),
+                );
+            }
+        }
+    }
+}
+
 impl Audio {
     pub fn start(
         mut pipe: ChildStdin,
         settings: &Settings,
-        tracks: usize,
         origin: Instant,
         initial_game: Option<std::path::PathBuf>,
     ) -> Result<Self> {
@@ -339,6 +371,17 @@ impl Audio {
         let error = failure.clone();
         let options = settings.recording_options.unwrap_or_default();
         let prefs = MixerPreferences::new(&settings.desktop_audio, settings.preferences.as_ref());
+        let layout = tracks::layout(settings);
+        let tracks = layout.len();
+        // Slot zero stays reserved for the game even while no game is recognized.
+        let mut processes = if layout
+            .iter()
+            .any(|t| matches!(t, Track::Game | Track::Application(_)))
+        {
+            vec![[[0.; 2]; BLOCK]; 1 + prefs.applications.len()]
+        } else {
+            vec![]
+        };
         let denoise = !settings.microphone.is_empty()
             && settings.encoding.unwrap_or_default().suppress_mic_noise;
         let game = Arc::new(Mutex::new(initial_game));
@@ -383,8 +426,14 @@ impl Audio {
                 }
                 let mut system = [[0.; 2]; BLOCK];
                 let mut mic = [[0.; 2]; BLOCK];
+                processes.fill([[0.; 2]; BLOCK]);
                 if let Some(apps) = &mut inputs.apps
-                    && let Err(e) = apps.mix(sample_index, &mut system, options.system_volume)
+                    && let Err(e) = apps.mix(
+                        sample_index,
+                        &mut system,
+                        &mut processes,
+                        options.system_volume,
+                    )
                 {
                     *error.lock().unwrap() = Some(format!("Application audio: {e:#}"));
                     break;
@@ -406,17 +455,7 @@ impl Audio {
                         *mono,
                     );
                 }
-                for (i, frame) in bytes.chunks_exact_mut(4 * tracks).enumerate() {
-                    let mic = mic[i];
-                    let mix = [system[i][0] + mic[0], system[i][1] + mic[1]];
-                    for (dst, samples) in frame.chunks_exact_mut(4).zip([mix, system[i], mic]) {
-                        for (ch, sample) in dst.chunks_exact_mut(2).zip(samples) {
-                            ch.copy_from_slice(
-                                &((sample.clamp(-1., 1.) * i16::MAX as f32) as i16).to_le_bytes(),
-                            );
-                        }
-                    }
-                }
+                interleave(&layout, &system, &mic, &processes, &mut bytes);
                 if pipe.write_all(&bytes[..count * 4 * tracks]).is_err() {
                     break;
                 }

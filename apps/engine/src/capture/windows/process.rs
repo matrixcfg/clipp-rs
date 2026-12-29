@@ -127,7 +127,6 @@ impl Encoder {
             encoder.audio = Some(Audio::start(
                 encoder.child.stdin.take().unwrap(),
                 settings,
-                config.tracks,
                 origin,
                 initial_game.map(Path::to_owned),
             )?);

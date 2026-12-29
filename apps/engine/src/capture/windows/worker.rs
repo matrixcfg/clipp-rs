@@ -100,10 +100,17 @@ impl Api {
         }
         Ok(())
     }
-    fn write_audio(&self, writer: Handle, block: Vec<u8>, samples: &mut i64) -> Result<()> {
-        let mut pcm = [0i16; 1024 * 2 * 3];
+    fn write_audio(
+        &self,
+        writer: Handle,
+        block: Vec<u8>,
+        tracks: usize,
+        samples: &mut i64,
+    ) -> Result<()> {
+        let mut pcm = [0i16; 1024 * 2 * clipp_protocol::MAX_AUDIO_TRACKS];
         ensure!(
-            matches!(block.len(), 4096 | 12288),
+            (1..=clipp_protocol::MAX_AUDIO_TRACKS).contains(&tracks)
+                && block.len() == 4096 * tracks,
             "Invalid AAC input size"
         );
         for (out, bytes) in pcm.iter_mut().zip(block.chunks_exact(2)) {
@@ -388,7 +395,7 @@ pub fn worker(args: &[OsString]) -> Result<()> {
         if !input_closed && !wait.is_zero() {
             match audio_rx.recv_timeout(wait) {
                 Ok(block) => {
-                    api.write_audio(writer, block, &mut samples)?;
+                    api.write_audio(writer, block, tracks, &mut samples)?;
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => input_closed = true,
@@ -403,7 +410,7 @@ pub fn worker(args: &[OsString]) -> Result<()> {
         let stop = clock.stop_time(origin, cutoff.deadline(), input_closed);
         if scheduled.duration_since(start) >= stop {
             for block in &audio_rx {
-                api.write_audio(writer, block, &mut samples)?;
+                api.write_audio(writer, block, tracks, &mut samples)?;
             }
             break;
         }
@@ -456,7 +463,7 @@ pub fn worker(args: &[OsString]) -> Result<()> {
         count += 1;
         for _ in 0..8 {
             match audio_rx.try_recv() {
-                Ok(block) => api.write_audio(writer, block, &mut samples)?,
+                Ok(block) => api.write_audio(writer, block, tracks, &mut samples)?,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     input_closed = true;
                     break;
@@ -486,6 +493,8 @@ pub fn worker(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod audio_test;
 #[cfg(test)]
 mod hdr_test;
 

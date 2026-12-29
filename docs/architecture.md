@@ -96,7 +96,9 @@ This keeps the strict `status.settings` schema readable by older dashboards.
    the codec and input layout. The C adapter handles [encoder options](../apps/engine/src/capture/windows/encoding.h)
    and [HDR conversion](../apps/engine/src/capture/windows/hdr.h). WASAPI supplies
    device or process-tree loopback and microphone audio. Apply [mic filtering](../apps/engine/src/capture/windows/audio/denoise.rs)
-   before mixing. See [media tools](media-tools.md) for clocks and limits.
+   before mixing. [Track order](../apps/engine/src/capture/tracks.rs) follows
+   the run settings. The save intent carries track names across recovery
+   without executable paths. See [media tools](media-tools.md) for clocks and limits.
 3. **Save.** Pin the requested range in the [spool](../apps/engine/src/capture/spool.rs)
    before pruning. Sessions pin the same stream until stopped. The exporter
    remuxes to MP4 without re-encoding. [Recovery](../apps/engine/src/capture/recovery.rs)
@@ -213,7 +215,9 @@ or running. Its token and progress travel in Status independently of recorder
 notices. Closing the dashboard releases the preview and leaves the job with the
 library worker.
 
-The worker encodes H.264 and optional stereo AAC into a staging file. It checks
+The worker encodes H.264 and optional stereo AAC into a staging file. Keeping
+all tracks copies compatible AAC for full-length, uncapped exports. Trims and
+size limits use the selected AAC rate per track. The worker checks track layout,
 size and duration before publishing. Library saves use the import journal and
 shift retained bookmarks to the new origin. External exports and clipboard files
 omit game metadata. Only the dashboard writes to the clipboard after a request
