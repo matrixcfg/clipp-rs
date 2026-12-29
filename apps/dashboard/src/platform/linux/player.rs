@@ -131,7 +131,8 @@ impl Player {
             match message.view() {
                 gst::MessageView::Error(e) => bail!("Playback failed. {}", e.error()),
                 gst::MessageView::Eos(_) => {
-                    self.playing.set(false);
+                    // A flushing seek after EOS resumes the pipeline unless it is paused.
+                    self.pause()?;
                     self.ended.set(true);
                 }
                 gst::MessageView::AsyncDone(_) => {
@@ -354,6 +355,23 @@ mod tests {
         assert!((player.position() - 2.).abs() < 0.1);
         assert!(!player.playing());
         player.play_from(1.)?;
+        next_image(&mut player)?;
+        assert!(player.playing());
+        player.seek(0.95)?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while player.playing() {
+            player.frame()?;
+            ensure!(
+                Instant::now() < deadline,
+                "Timed out waiting for end of clip"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        player.seek(0.25)?;
+        next_image(&mut player)?;
+        assert!(!player.playing());
+        assert_eq!(player.pipeline.current_state(), State::Paused);
+        player.toggle()?;
         next_image(&mut player)?;
         assert!(player.playing());
         assert_eq!(player.cycle_speed()?, 0.75);
