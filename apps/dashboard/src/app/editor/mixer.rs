@@ -8,6 +8,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::time::Instant;
 
 pub(super) fn reset(editor: &Editor, info: &Info) {
+    editor.set_track_count(info.audio.len() as i32);
     editor.set_adjusted(false);
     if info.audio.is_empty() {
         editor.set_faders(Default::default());

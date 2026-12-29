@@ -24,6 +24,7 @@ export global Editor {
     in property <string> start-label;
     in property <string> end-label;
     in property <[string]> tracks;
+    in property <int> track-count;
     in-out property <int> track;
     in-out property <string> title;
     in-out property <int> quality;
@@ -52,7 +53,7 @@ export global Editor {
     callback preview;
     callback listen(int);
     callback save;
-    callback export-mp4;
+    callback export-file(string);
     callback copy;
     callback copy-original;
     callback cancel;

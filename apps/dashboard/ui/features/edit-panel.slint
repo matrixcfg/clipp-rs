@@ -97,7 +97,7 @@ export component EditPanel inherits Rectangle {
     VerticalLayout {
         padding: root.compact ? 14px : 18px;
         padding-top: 10px;
-        spacing: root.compact ? 6px : 12px;
+        spacing: root.compact ? 5px : 12px;
         HorizontalLayout {
             height: 32px; spacing: 6px;
             Text {
@@ -246,12 +246,31 @@ export component EditPanel inherits Rectangle {
             Action {
                 label: "Export MP4"; inset: 6px; icon-size: 16px; enabled: root.available; horizontal-stretch: 1;
                 symbol: @image-url("../../../../assets/icons/file-export.svg");
-                clicked => { root.focus-player(); Editor.export-mp4(); }
+                clicked => { root.focus-player(); Editor.export-file("mp4"); }
             }
-            CopyAction {
+            copy := CopyAction {
                 inset: 6px; icon-size: 16px; enabled: root.available; horizontal-stretch: 1;
                 hint: "Copy the selected range as an MP4";
                 clicked => { root.focus-player(); Editor.copy(); }
+            }
+        }
+        HorizontalLayout {
+            height: 32px; spacing: 8px;
+            Action {
+                label: "Export audio"; inset: 6px; icon-size: 16px; horizontal-stretch: 1;
+                symbol: @image-url("../../../../assets/icons/file-export.svg");
+                enabled: root.available && Editor.track < Editor.track-count;
+                hint: Editor.track < Editor.track-count ? "Export the selected audio without video"
+                    : "Choose one audio track or the recording mix";
+                clicked => {
+                    root.focus-player();
+                    Editor.export-file(["wav", "flac", "m4a"][format.current-index]);
+                }
+            }
+            format := DropDown {
+                accessible-label: "Audio format"; model: ["WAV", "FLAC", "M4A · AAC"];
+                enabled: root.available && Editor.track < Editor.track-count;
+                width: copy.width;
             }
         }
     }

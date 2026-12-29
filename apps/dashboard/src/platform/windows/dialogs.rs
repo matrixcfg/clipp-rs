@@ -89,19 +89,14 @@ fn message_box_result(button: MESSAGEBOX_RESULT) -> windows::core::Result<MESSAG
 pub fn export_destination(
     ui: &Dashboard,
     export_name: &OsStr,
-    screenshot: bool,
+    ext: &str,
 ) -> Result<Option<PathBuf>> {
     let owner = hwnd(ui)?;
-    let (title, label, pattern, extension) = if screenshot {
-        (
-            w!("Export screenshot"),
-            w!("PNG image"),
-            w!("*.png"),
-            w!("png"),
-        )
-    } else {
-        (w!("Export clip"), w!("MP4 video"), w!("*.mp4"), w!("mp4"))
-    };
+    let (title, label) = crate::platform::export_filter(ext)?;
+    let title = wide(OsStr::new(title));
+    let label = wide(OsStr::new(label));
+    let pattern = wide(OsStr::new(&format!("*.{ext}")));
+    let extension = wide(OsStr::new(ext));
     let mut folder: Option<IShellItem> = None;
     let mut name = wide(export_name);
     loop {
@@ -114,11 +109,11 @@ pub fn export_destination(
                 FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST | FOS_STRICTFILETYPES,
             )?;
             dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
-                pszName: label,
-                pszSpec: pattern,
+                pszName: PCWSTR(label.as_ptr()),
+                pszSpec: PCWSTR(pattern.as_ptr()),
             }])?;
-            dialog.SetDefaultExtension(extension)?;
-            dialog.SetTitle(title)?;
+            dialog.SetDefaultExtension(PCWSTR(extension.as_ptr()))?;
+            dialog.SetTitle(PCWSTR(title.as_ptr()))?;
             if let Some(folder) = &folder {
                 dialog.SetFolder(folder)?;
             }
@@ -142,7 +137,7 @@ pub fn export_destination(
             MessageBoxW(
                 Some(owner),
                 PCWSTR(prompt.as_ptr()),
-                title,
+                PCWSTR(title.as_ptr()),
                 MB_YESNOCANCEL | MB_ICONINFORMATION,
             )
         })? {

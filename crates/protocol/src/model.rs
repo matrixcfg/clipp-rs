@@ -272,6 +272,7 @@ pub enum Quality {
 pub enum EditOutput {
     Library { title: String },
     Export { path: PathBuf },
+    Audio { path: PathBuf },
     Clipboard,
 }
 

@@ -153,6 +153,48 @@ fn mixer_round_trip_preserves_video_and_never_resurrects_muted_tracks() {
         ..edit.clone()
     });
     assert!((measure(&solo, 0).1 / raw - 0.7).abs() < 0.025);
+
+    let export = |ext: &str, track, levels| {
+        let path = dir.path().join(format!("selection.{ext}"));
+        let request = ClipEdit {
+            audio: Some(EditAudio::Track(track)),
+            start_us: 500_000,
+            end_us: 1_500_000,
+            levels,
+            output: EditOutput::Audio { path: path.clone() },
+            ..edit.clone()
+        };
+        assert_eq!(
+            lib.render(&request, &Render::default()).unwrap(),
+            RenderState::Exported
+        );
+        let tags = invoke(
+            media_command(&lib.ffprobe)
+                .args(["-v", "error", "-show_entries", "format_tags:stream_tags"])
+                .arg(&path),
+            "tags",
+            QUICK_JOB,
+        )
+        .unwrap();
+        let tags = String::from_utf8(tags).unwrap();
+        for private in [
+            "Private",
+            "clipp_mix_v1",
+            "Recording mix",
+            "Microphone",
+            "Discord",
+        ] {
+            assert!(!tags.contains(private), "{tags}");
+        }
+        measure(&path, 0)
+    };
+    let (voice, chat, _) = export("wav", 2, vec![]);
+    assert!(voice < 0.001 && (chat / raw - 0.7).abs() < 0.025);
+    let (voice, chat, _) = export("flac", 0, vec![100, 100, 0, 50]);
+    assert!(voice < 0.001 && (chat / raw - 0.5).abs() < 0.025);
+    let (voice, chat, _) = export("m4a", 1, vec![]);
+    assert!(voice > 0.05 && chat < 0.001);
+
     // A single mixed file exposes only master. All-track edits carry a
     // post-fader baseline so a second edit never applies the 70% twice.
     let saved = |audio, levels| {

@@ -29,14 +29,11 @@ pub fn pick_path(ui: &Dashboard, folder: bool) -> Result<Option<PathBuf>> {
 pub fn export_destination(
     ui: &Dashboard,
     export_name: &OsStr,
-    screenshot: bool,
+    ext: &str,
 ) -> Result<Option<PathBuf>> {
-    let (label, ext) = if screenshot {
-        ("PNG image", "png")
-    } else {
-        ("MP4 video", "mp4")
-    };
+    let (title, label) = crate::platform::export_filter(ext)?;
     let Some(mut path) = dialog(ui)
+        .set_title(title)
         .add_filter(label, &[ext])
         .set_file_name(export_name.to_string_lossy())
         .save_file()

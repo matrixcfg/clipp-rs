@@ -43,7 +43,7 @@ struct Pending {
 
 enum Destination {
     Library,
-    Export,
+    Export(&'static str),
     Clipboard(Option<u32>),
 }
 
@@ -61,18 +61,29 @@ impl Action {
     }
 }
 
-pub(super) fn export(app: &RefCell<App>, ui: &Dashboard) {
+pub(super) fn export(app: &RefCell<App>, ui: &Dashboard, ext: &str) {
     let (id, created_ms) = {
         let app = app.borrow();
         let Some(clip) = &app.selected else { return };
         (clip.id.clone(), clip.created_ms)
     };
-    let name = export_name(&ui.global::<Editor>().get_title(), created_ms, false);
-    match dialogs::export_destination(ui, OsStr::new(&name), false) {
+    let name = export_name(&ui.global::<Editor>().get_title(), created_ms, ext);
+    match dialogs::export_destination(ui, OsStr::new(&name), ext) {
         Ok(Some(path)) => {
+            if !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+            {
+                return message(ui, format!("Choose a file ending in .{ext}"));
+            }
             let mut app = app.borrow_mut();
             if app.selected.as_ref().is_some_and(|clip| clip.id == id) {
-                app.render_edit(ui, EditOutput::Export { path });
+                let output = if ext == "mp4" {
+                    EditOutput::Export { path }
+                } else {
+                    EditOutput::Audio { path }
+                };
+                app.render_edit(ui, output);
             }
         }
         Ok(None) => {}
@@ -120,14 +131,19 @@ impl App {
         let (Some(clip), Some(edit)) = (&self.selected, &self.editor) else {
             return;
         };
-        let limit_mb = match size_limit(editor.get_size_index(), &editor.get_custom_size()) {
-            Ok(limit) => limit,
-            Err(e) => return self.feedback(ui, &clip.id, e, true),
+        let limit_mb = if matches!(output, EditOutput::Audio { .. }) {
+            None
+        } else {
+            match size_limit(editor.get_size_index(), &editor.get_custom_size()) {
+                Ok(limit) => limit,
+                Err(e) => return self.feedback(ui, &clip.id, e, true),
+            }
         };
         let count = edit.info.as_ref().map_or(0, |info| info.audio.len());
         let destination = match output {
             EditOutput::Library { .. } => Destination::Library,
-            EditOutput::Export { .. } => Destination::Export,
+            EditOutput::Export { .. } => Destination::Export("Exported MP4"),
+            EditOutput::Audio { .. } => Destination::Export("Exported audio"),
             EditOutput::Clipboard => Destination::Clipboard((self.render.sequence)()),
         };
         let audio = super::audio_selection(editor.get_track(), count);
@@ -211,12 +227,12 @@ impl App {
                 Action::Copy(path),
                 initial.is_some() && initial == (self.render.sequence)(),
             ),
-            (RenderState::Exported, Destination::Export) => {
+            (RenderState::Exported, Destination::Export(text)) => {
                 self.render.ready.remove(&source);
                 if self.editing(&source) {
                     self.show_result(ui);
                 }
-                return self.feedback(ui, &source, "Exported MP4", false);
+                return self.feedback(ui, &source, text, false);
             }
             (state, _) => {
                 let (text, error) = match &state {
