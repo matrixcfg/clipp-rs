@@ -295,12 +295,9 @@ pub(crate) fn run() -> Result<()> {
         .screenshot_hotkey
         .get_or_insert_with(|| DEFAULT_SCREENSHOT_HOTKEY.to_owned());
     if let Err(e) = tray.bind(&settings) {
-        // A newly introduced F7 binding must never block legacy recording shortcuts.
-        if settings
-            .screenshot_hotkey
-            .as_ref()
-            .is_some_and(|key| !key.is_empty())
-        {
+        // Retry only for a conflicting saved chord. Windows already kept every
+        // available binding when a different application owned a shortcut.
+        if tray::bindings(&settings).is_err() {
             let screenshot = settings.screenshot_hotkey.replace(String::new());
             if tray.bind(&settings).is_err() {
                 settings.screenshot_hotkey = screenshot;
