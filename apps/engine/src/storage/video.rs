@@ -15,7 +15,11 @@ pub(super) enum VideoInput<'a> {
 }
 
 impl VideoInput<'_> {
-    fn attach(self, command: &mut Command) -> Result<&mut Command, String> {
+    fn attach<'a>(
+        self,
+        command: &'a mut Command,
+        formats: &str,
+    ) -> Result<&'a mut Command, String> {
         let path = match self {
             Self::Path(path) => path,
             #[cfg(unix)]
@@ -29,7 +33,7 @@ impl VideoInput<'_> {
                 Path::new("/dev/fd/0")
             }
         };
-        Ok(file_input(command, path, INPUT_FORMATS))
+        Ok(file_input(command, path, formats))
     }
 }
 
@@ -38,13 +42,36 @@ impl Library {
         self.probe_input(VideoInput::Path(path))
     }
 
-    pub(super) fn probe_input(&self, input: VideoInput<'_>) -> Result<VideoInfo, String> {
+    fn inspect(&self, input: VideoInput<'_>, formats: &str) -> Result<Probe, String> {
         let mut command = media_command(&self.ffprobe);
         command.args(["-v", "error", "-show_entries",
             "format=format_name,duration:format_tags=clipp_game,clipp_mix_v1:stream=height,codec_type,codec_name,pix_fmt,duration,channels:stream_disposition=attached_pic,default:stream_tags=handler_name",
             "-of", "json"]);
-        let output = invoke(input.attach(&mut command)?, "FFprobe", QUICK_JOB)?;
-        let probed: Probe = checked(serde_json::from_slice(&output))?;
+        let output = invoke(input.attach(&mut command, formats)?, "FFprobe", QUICK_JOB)?;
+        checked(serde_json::from_slice(&output))
+    }
+
+    pub(super) fn verify_audio(
+        &self,
+        path: &Path,
+        codec: &str,
+        duration_ms: u64,
+    ) -> Result<(), String> {
+        let probe = self.inspect(VideoInput::Path(path), "wav,flac,mov")?;
+        if let [stream] = probe.streams.as_slice()
+            && stream.codec_type == "audio"
+            && stream.codec_name == codec
+            && stream.channels == Some(2)
+            && let Some(duration) = probe.format.duration.as_deref().and_then(seconds)
+            && (duration * 1000.0 - duration_ms as f64).abs() <= 125.0
+        {
+            return Ok(());
+        }
+        Err("Could not verify the exported audio. Try adjusting the selection.".into())
+    }
+
+    pub(super) fn probe_input(&self, input: VideoInput<'_>) -> Result<VideoInfo, String> {
+        let probed = self.inspect(input, INPUT_FORMATS)?;
         let video = probed
             .streams
             .iter()
@@ -126,7 +153,7 @@ impl Library {
             "2",
         ]);
         source
-            .attach(&mut command)?
+            .attach(&mut command, INPUT_FORMATS)?
             .args(["-map", "0:V:0", "-map", "0:a?", "-threads", "2"]);
         if info.h264 {
             command.args(["-c:v", "copy"]);

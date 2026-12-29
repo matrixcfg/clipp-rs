@@ -1,7 +1,7 @@
 use super::Engine;
 use crate::{storage::settings::store_settings, tray, work::MediaJob};
 use anyhow::{Context, Result, ensure};
-use clipp_protocol::{Command, GameMode, Settings, Status};
+use clipp_protocol::{Command, EditOutput, GameMode, Settings, Status};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -444,7 +444,7 @@ impl Engine {
                 self.last = "Finalizing session".into();
             }
             Command::Render { edit } => {
-                if let clipp_protocol::EditOutput::Export { path } = &edit.output {
+                if let EditOutput::Export { path } | EditOutput::Audio { path } = &edit.output {
                     local_path(path)?;
                 }
                 return Ok(json!({"pid": std::process::id(), "token": self.media.render(edit)?}));

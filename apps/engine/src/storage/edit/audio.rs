@@ -1,11 +1,13 @@
 use super::super::video::{AudioInfo, VideoInfo};
-use clipp_protocol::{ClipEdit, EditAudio, mixer::RecordedMix};
+use clipp_protocol::{ClipEdit, EditAudio, EditOutput, mixer::RecordedMix};
 
 pub(super) fn complete(edit: &ClipEdit, input: &VideoInfo) -> bool {
     edit.start_us == 0 && edit.end_us == input.duration_ms * 1000 && edit.limit_mb.is_none()
 }
 
 pub(super) struct AudioPlan<'a> {
+    pub muxer: &'static str,
+    pub codec: &'static str,
     pub count: usize,
     pub tracks: &'a [AudioInfo],
     pub copy: bool,
@@ -15,6 +17,20 @@ pub(super) struct AudioPlan<'a> {
 
 impl<'a> AudioPlan<'a> {
     pub fn new(edit: &ClipEdit, input: &'a VideoInfo) -> Result<Self, String> {
+        let (muxer, codec) = if let EditOutput::Audio { path } = &edit.output {
+            if !matches!(edit.audio, Some(EditAudio::Track(_))) {
+                return Err("Choose one audio track or the recording mix".into());
+            }
+            let ext = path.extension().unwrap_or_default().to_ascii_lowercase();
+            match ext.to_str() {
+                Some("wav") => ("wav", "pcm_s16le"),
+                Some("flac") => ("flac", "flac"),
+                Some("m4a") => ("ipod", "aac"),
+                _ => return Err("Choose a WAV, FLAC or M4A file".into()),
+            }
+        } else {
+            ("mp4", "aac")
+        };
         let all = edit.audio == Some(EditAudio::All);
         let tracks = if all {
             input.audio_tracks.as_slice()
@@ -67,7 +83,8 @@ impl<'a> AudioPlan<'a> {
                 } else {
                     String::new()
                 };
-                chains.push(format!("{inputs}{sum}aeval='if(lte(abs(val(ch)),0.9),val(ch),sgn(val(ch))*(0.9+0.07*tanh((abs(val(ch))-0.9)/0.07)))':c=stereo[out{output}]"));
+                let pad = if muxer == "mp4" { "" } else { ",apad" };
+                chains.push(format!("{inputs}{sum}aeval='if(lte(abs(val(ch)),0.9),val(ch),sgn(val(ch))*(0.9+0.07*tanh((abs(val(ch))-0.9)/0.07)))':c=stereo{pad}[out{output}]"));
             }
             (!chains.is_empty()).then(|| chains.join(";"))
         } else {
@@ -82,7 +99,8 @@ impl<'a> AudioPlan<'a> {
         });
         // Never stream-copy a trim. Pre-roll before a keyframe can contain
         // audio the user explicitly removed.
-        let copy = filters.is_none()
+        let copy = muxer == "mp4"
+            && filters.is_none()
             && complete(edit, input)
             && input.aac
             && input
@@ -92,6 +110,8 @@ impl<'a> AudioPlan<'a> {
                 .take(count)
                 .all(|t| t.stereo);
         Ok(Self {
+            muxer,
+            codec,
             count,
             tracks,
             copy,

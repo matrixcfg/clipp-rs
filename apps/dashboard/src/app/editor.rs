@@ -657,7 +657,9 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
             title: ui.global::<Editor>().get_title().trim().into()
         }
     ));
-    on!(on_export_mp4, |app, ui| output::export(app, &ui));
+    on!(on_export_file, |app, ui, ext| output::export(
+        app, &ui, &ext
+    ));
     on!(on_copy, |app, ui| app
         .borrow_mut()
         .render_edit(&ui, clipp_protocol::EditOutput::Clipboard));

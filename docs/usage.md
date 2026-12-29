@@ -211,6 +211,11 @@ also applies to fullscreen. Restore missing files and choose **Retry playback**.
 | Save as new clip | Adds a copy with your title, game and bookmarks inside the selection |
 | Export MP4 | Saves a new file in the folder you choose |
 | Copy file | Prepares an MP4 to paste with Ctrl+V. Keep the dashboard open until the checkmark appears. |
+| Export audio | Saves the selected range as WAV, FLAC or M4A (AAC) without video |
+
+For **Export audio**, select **Recording mix** or one track such as **Microphone**
+under **Audio**, then choose the format beside the button. Mixer levels and
+mutes apply. Video quality and the file size limit only affect MP4s.
 
 The original stays intact. Save and export can finish after the dashboard closes.
 Choose **Cancel** during rendering to stop the job.

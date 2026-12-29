@@ -11,15 +11,19 @@ use clipp_protocol::{Clip, Command, TrashAction};
 use slint::ComponentHandle;
 use std::{cell::RefCell, ffi::OsStr, rc::Rc};
 
-fn export_details(clip: &Clip) -> (String, String, bool) {
-    let screenshot = clip.kind == "screenshot";
-    let name = export_name(&clip.title, clip.created_ms, screenshot);
-    (clip.id.clone(), name, screenshot)
+fn export_details(clip: &Clip) -> (String, String, &'static str) {
+    let ext = if clip.kind == "screenshot" {
+        "png"
+    } else {
+        "mp4"
+    };
+    let name = export_name(&clip.title, clip.created_ms, ext);
+    (clip.id.clone(), name, ext)
 }
 
-fn export_clip(app: &RefCell<App>, ui: &Dashboard, details: (String, String, bool)) {
-    let (id, name, screenshot) = details;
-    match dialogs::export_destination(ui, OsStr::new(&name), screenshot) {
+fn export_clip(app: &RefCell<App>, ui: &Dashboard, details: (String, String, &str)) {
+    let (id, name, ext) = details;
+    match dialogs::export_destination(ui, OsStr::new(&name), ext) {
         Ok(Some(path)) => app.borrow().request(ui, Command::Export { id, path }),
         Ok(None) => {}
         Err(error) => message(

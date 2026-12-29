@@ -51,6 +51,7 @@ impl Library {
                 self.clean_share_cache();
                 self.root.join("shares").join(&filename)
             }
+            EditOutput::Audio { path } => path.clone(),
             EditOutput::Export { path } => {
                 if !path
                     .extension()
@@ -71,29 +72,34 @@ impl Library {
             let audio = AudioPlan::new(edit, &input)?;
             let bytes = self.encode_selection(&source, &staging, edit, job, &input, &audio)?;
             checked(super::files::sync_staging(&staging))?;
-            let output = self.probe(&staging)?;
             let duration = (edit.end_us - edit.start_us) / 1000;
-            if !output.h264
-                || !output.aac
-                || output.audio_tracks.len() != audio.count
-                || audio
-                    .metadata
-                    .as_ref()
-                    .is_some_and(|mix| mix != &output.mix)
-                || output.audio_tracks.iter().enumerate().any(|(i, track)| {
-                    !track.stereo
-                        || track.default != (i == 0)
-                        || audio
-                            .tracks
-                            .get(i)
-                            .is_some_and(|input| !input.name.is_empty() && input.name != track.name)
-                })
-                || output.duration_ms.abs_diff(duration) > 125
-            {
-                return Err(
-                    "Could not verify the rendered clip. Try adjusting the selection.".into(),
-                );
-            }
+            let duration_ms = if matches!(edit.output, EditOutput::Audio { .. }) {
+                self.verify_audio(&staging, audio.codec, duration)?;
+                duration
+            } else {
+                let output = self.probe(&staging)?;
+                if !output.h264
+                    || !output.aac
+                    || output.audio_tracks.len() != audio.count
+                    || audio
+                        .metadata
+                        .as_ref()
+                        .is_some_and(|mix| mix != &output.mix)
+                    || output.audio_tracks.iter().enumerate().any(|(i, track)| {
+                        !track.stereo
+                            || track.default != (i == 0)
+                            || audio.tracks.get(i).is_some_and(|input| {
+                                !input.name.is_empty() && input.name != track.name
+                            })
+                    })
+                    || output.duration_ms.abs_diff(duration) > 125
+                {
+                    return Err(
+                        "Could not verify the rendered clip. Try adjusting the selection.".into(),
+                    );
+                }
+                output.duration_ms
+            };
             if job.cancelled() {
                 return Err("Render cancelled".into());
             }
@@ -122,7 +128,7 @@ impl Library {
                         title: title.trim().to_owned(),
                         path: target,
                         bytes,
-                        duration_ms: output.duration_ms,
+                        duration_ms,
                         kind: "clip".into(),
                         created_ms: epoch_millis(SystemTime::now()),
                         favorite: false,
@@ -146,7 +152,7 @@ impl Library {
                     self.publish(&clip, &staging, &output)?;
                     Ok(RenderState::Saved(clip.id))
                 }
-                EditOutput::Export { .. } => {
+                EditOutput::Export { .. } | EditOutput::Audio { .. } => {
                     checked(publish_new(&staging, &target))?;
                     Ok(RenderState::Exported)
                 }
@@ -206,7 +212,12 @@ impl Library {
             Quality::Balanced => ("22", Some(1080), 160),
             Quality::Compact => ("26", Some(720), 96),
         };
-        let mut budget = video_budget(edit, audio_rate * plan.count as u64)?;
+        let audio_only = matches!(edit.output, EditOutput::Audio { .. });
+        let mut budget = if audio_only {
+            None
+        } else {
+            video_budget(edit, audio_rate * plan.count as u64)?
+        };
         let copy_video = complete(edit, input)
             && input.h264
             && match edit.quality {
@@ -238,17 +249,22 @@ impl Library {
             file_input(&mut command, &source.path, "mov").args([
                 "-t",
                 &format!("{duration}us"),
-                "-map",
-                "0:V:0",
                 "-map_metadata",
                 "-1",
                 "-map_chapters",
                 "-1",
             ]);
-            if copy_video {
-                command.args(["-c:v", "copy"]);
+            if audio_only {
+                command.args(["-vn", "-map_metadata:s", "-1"]);
+                if plan.filters.is_none() {
+                    command.args(["-af", "aresample=48000:first_pts=0,apad"]);
+                }
+            } else if copy_video {
+                command.args(["-map", "0:V:0", "-c:v", "copy"]);
             } else {
                 command.args([
+                    "-map",
+                    "0:V:0",
                     "-c:v",
                     "libx264",
                     "-threads:v",
@@ -300,7 +316,11 @@ impl Library {
                 if plan.copy {
                     command.args(["-c:a", "copy"]);
                 } else {
-                    command.args(["-c:a", "aac", "-b:a", &format!("{audio_rate}k"), "-ac", "2"]);
+                    command.args(["-c:a", plan.codec, "-ac", "2"]);
+                    if plan.codec == "aac" {
+                        let rate = if audio_only { 192 } else { audio_rate };
+                        command.args(["-b:a", &format!("{rate}k")]);
+                    }
                 }
                 // Restore only the names after dropping private input metadata.
                 for (i, track) in plan.tracks.iter().enumerate() {
@@ -314,14 +334,16 @@ impl Library {
             } else {
                 command.arg("-an");
             }
-            // Only library derivatives retain the game's private catalog metadata.
-            let game = matches!(edit.output, EditOutput::Library { .. })
-                .then_some(source.game.as_deref())
-                .flatten();
-            mp4_metadata(&mut command, game, plan.metadata.as_ref());
+            if !audio_only {
+                // Only library derivatives retain the game's private catalog metadata.
+                let game = matches!(edit.output, EditOutput::Library { .. })
+                    .then_some(source.game.as_deref())
+                    .flatten();
+                mp4_metadata(&mut command, game, plan.metadata.as_ref());
+            }
             let timeout = Duration::from_secs((duration / 100000).clamp(60, 12 * 3600));
             run_media(
-                command.args(["-f", "mp4"]).arg(staging),
+                command.args(["-f", plan.muxer]).arg(staging),
                 "FFmpeg",
                 timeout,
                 || job.cancelled(),
