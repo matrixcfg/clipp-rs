@@ -103,7 +103,7 @@ Test the mic for five seconds. Turn both sources off for silent video.
   speech, so try turning it off for music. Game audio stays unchanged.
 - **Audio tracks** defaults to **Mixed**. **Separate** adds system and microphone
   tracks alongside the mix. With **Specific applications** on supported Windows
-  systems, **Per application** adds the game and microphone when enabled, then
+  and [Linux](linux.md) systems, **Per application** adds the game and microphone when enabled, then
   up to eight apps in selection order. The game takes priority if you also
   selected its executable. Each process tree is recorded once.
 - Choose the layout before recording. Missing apps stay silent and return to

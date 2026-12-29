@@ -61,7 +61,6 @@ struct Run {
     closed: u32,
     retain: u32,
     disk_check: Instant,
-    #[cfg(windows)]
     audio_game_check: Option<Instant>,
     last_frame: u64,
     last_frame_at: Instant,
@@ -252,7 +251,6 @@ impl Capture {
                         closed: 0,
                         retain: settings.replay_buffer_seconds(),
                         disk_check: Instant::now(),
-                        #[cfg(windows)]
                         audio_game_check: (settings.desktop_audio
                             == clipp_protocol::APPLICATION_AUDIO
                             && settings
@@ -466,7 +464,6 @@ impl Capture {
             return self.finish_run();
         }
         let exe = self.detector.sample(run.selector);
-        #[cfg(windows)]
         if let Some(next) = &mut run.audio_game_check
             && Instant::now() >= *next
         {

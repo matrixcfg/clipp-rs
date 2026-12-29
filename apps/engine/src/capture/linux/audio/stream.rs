@@ -30,6 +30,12 @@ pub(in crate::capture::linux) struct Track {
 
 impl Track {
     pub(super) fn attach(cmd: &mut Command, name: &'static str, source: &Source) -> Result<Self> {
+        let writer = Self::pipe(cmd)?;
+        let source = source.to_owned();
+        Self::spawn(name, move |stop| record(name, &source, writer, stop))
+    }
+
+    pub(super) fn pipe(cmd: &mut Command) -> Result<UnixStream> {
         let (reader, writer) = UnixStream::pair()?;
         writer.set_write_timeout(Some(Duration::from_secs(2)))?;
         let fd = reader.as_raw_fd();
@@ -55,14 +61,19 @@ impl Track {
                 rustix::io::fcntl_setfd(&reader, rustix::io::FdFlags::empty()).map_err(Into::into)
             });
         }
-        let source = source.to_owned();
+        Ok(writer)
+    }
+
+    pub(super) fn spawn(
+        name: &'static str,
+        record: impl FnOnce(&AtomicBool) -> Result<()> + Send + 'static,
+    ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let worker = thread::Builder::new()
             .name(format!("audio-{name}"))
             .spawn(move || {
-                record(name, &source, writer, &stopping)
-                    .with_context(|| format!("PulseAudio {name} input stopped"))
+                record(&stopping).with_context(|| format!("PulseAudio {name} input stopped"))
             })?;
         Ok(Self {
             stop,
@@ -90,8 +101,12 @@ impl Drop for Track {
     }
 }
 
-fn record(name: &str, device: &Source, mut pipe: UnixStream, stop: &AtomicBool) -> Result<()> {
-    let mut client = Client::connect()?;
+pub(super) fn open(
+    client: &mut Client,
+    name: &str,
+    device: &str,
+    playback: Option<u32>,
+) -> Result<Stream> {
     let spec = Spec {
         format: Format::S16le,
         channels: 2,
@@ -116,11 +131,20 @@ fn record(name: &str, device: &Source, mut pipe: UnixStream, stop: &AtomicBool) 
     let mut input =
         Stream::new_with_proplist(&mut client.context, name, &spec, None, &mut properties)
             .context("Create audio stream")?;
+    if let Some(index) = playback {
+        input.set_monitor_stream(index)?;
+    }
     input.connect_record(
-        Some(&device.name),
+        Some(device),
         Some(&attr),
         stream::FlagSet::DONT_MOVE | stream::FlagSet::ADJUST_LATENCY,
     )?;
+    Ok(input)
+}
+
+fn record(name: &str, device: &Source, mut pipe: UnixStream, stop: &AtomicBool) -> Result<()> {
+    let mut client = Client::connect()?;
+    let mut input = open(&mut client, name, &device.name, None)?;
     while !stop.load(Ordering::Relaxed) {
         client.poll()?;
         ensure!(
