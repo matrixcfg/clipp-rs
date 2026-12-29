@@ -21,6 +21,7 @@ pub(crate) enum Event {
     PendingHotkey(Box<Event>, std::sync::Arc<std::sync::OnceLock<bool>>),
     Save,
     SaveAndBookmark,
+    SaveAndCopy,
     AlternateReplay(usize),
     Toggle,
     Bookmark,
@@ -182,9 +183,9 @@ impl Engine {
         let mut saved = true;
         for event in self.capture.poll() {
             match event {
-                CaptureEvent::Completed { path, kind } => {
+                CaptureEvent::Completed { path, kind, copy } => {
                     self.recording_sound();
-                    if let Err(e) = self.media.enqueue(MediaJob::Recording(path, kind)) {
+                    if let Err(e) = self.media.enqueue(MediaJob::Recording(path, kind, copy)) {
                         self.media.rescan();
                         self.note(format!(
                             "{e}. Saved file will be indexed in the background."
@@ -395,6 +396,10 @@ pub(crate) fn run() -> Result<()> {
                     let _ = reply.send(result);
                 }
             }
+            Event::SaveAndCopy => match engine.capture.save(engine.replay_length(), true) {
+                Ok(()) => engine.last = "Saving replay".into(),
+                Err(e) => engine.note(format!("Recorder error: {e:#}")),
+            },
             Event::SaveAndBookmark => {
                 let message =
                     shared_capture_key(state.recording, engine.replay_length(), |command| {

@@ -51,6 +51,11 @@ impl From<&Settings> for Shortcuts {
             third_seconds: third_seconds as i32,
             fourth: fourth.into(),
             fourth_seconds: fourth_seconds as i32,
+            copy_key: settings
+                .replay_options
+                .as_ref()
+                .map(|r| r.copy_key.as_str().into())
+                .unwrap_or_default(),
             replay_seconds: settings.replay_seconds as i32,
             replay: settings.save_hotkey.as_str().into(),
             session: settings.session_hotkey.as_str().into(),
@@ -74,6 +79,7 @@ impl Shortcuts {
             4 => &mut self.alternate,
             5 => &mut self.third,
             6 => &mut self.fourth,
+            7 => &mut self.copy_key,
             _ => return false,
         };
         *key = chord.into();
@@ -87,6 +93,7 @@ impl Shortcuts {
             p.alternate_seconds = self.alternate_seconds as u32;
         }
         if let Some(options) = &mut settings.replay_options {
+            options.copy_key = self.copy_key.to_string();
             for (action, (key, seconds)) in options.extra.iter_mut().zip([
                 (&self.third, self.third_seconds),
                 (&self.fourth, self.fourth_seconds),

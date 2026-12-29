@@ -138,6 +138,7 @@ mod tests {
         keys[5] = chord("Shift+F8").unwrap();
         keys[6] = chord("Ctrl+F8").unwrap();
         keys[7] = chord("Alt+F8").unwrap();
+        keys[8] = chord("Ctrl+Shift+F8").unwrap();
         assert_eq!(trigger(keys[1].unwrap()), "ALT+F7");
         let mut bindings = Bindings {
             session: "/current".try_into().unwrap(),
@@ -154,7 +155,14 @@ mod tests {
         assert!(bindings.activation("/current", "screenshot").is_none());
         assert!(bindings.activation("/current", "unknown").is_none());
         assert!(bindings.activation("/current", "save").is_none());
-        bindings.update("/current", ["alternate", "third", "fourth"].into_iter());
+        bindings.update(
+            "/current",
+            ["alternate", "third", "fourth", "clip-copy"].into_iter(),
+        );
+        assert!(matches!(
+            bindings.activation("/current", "clip-copy"),
+            Some(Event::SaveAndCopy)
+        ));
         for (index, id) in ["alternate", "third", "fourth"].into_iter().enumerate() {
             assert!(
                 matches!(bindings.activation("/current", id), Some(Event::AlternateReplay(slot)) if slot == index)

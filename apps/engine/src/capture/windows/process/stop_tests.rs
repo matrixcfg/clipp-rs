@@ -131,7 +131,7 @@ fn a_failed_initial_scan_cannot_cap_a_session_or_replay() -> Result<()> {
         }
         match command {
             "stop" => capture.stop_session()?,
-            "save" => capture.save(3)?,
+            "save" => capture.save(3, false)?,
             _ => (),
         }
         capture.finish_run()?;
@@ -155,7 +155,7 @@ fn delayed_publication_preserves_session_and_replay_cutoffs() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut capture = recording(root.path(), 6.25)?;
         capture.bookmark()?;
-        capture.save(3)?;
+        capture.save(3, false)?;
         if explicit {
             capture.stop_session()?;
         }
@@ -193,7 +193,7 @@ fn impossible_output_time_cannot_queue_a_distant_replay() -> Result<()> {
         .lock()
         .unwrap()
         .record(format!("out_time_us={}", i64::MAX));
-    capture.save(3)?;
+    capture.save(3, false)?;
     assert_eq!(capture.jobs[1].intent.end, Some(5.99));
     capture.finish_run()?;
     assert!(capture.jobs.iter().all(Job::ready));
@@ -235,9 +235,10 @@ fn growing_and_shrinking_live_replay_preserves_pending_saves() -> Result<()> {
     let run = capture.run.as_mut().unwrap();
     run.pin_and_prune(&mut capture.jobs)?;
     assert_eq!(run.first, 2);
-    assert!(capture.save(2).is_err());
+    assert!(capture.save(2, false).is_err());
     capture.set_replay_limit(600);
-    capture.save(600)?;
+    capture.save(600, true)?;
+    let first_copy = Arc::downgrade(&capture.latest_copy.as_ref().unwrap().1);
     assert_eq!(capture.jobs[1].intent.start, 2); // Only two seconds available.
     let run = capture.run.as_mut().unwrap();
     for n in 4..606 {
@@ -247,12 +248,17 @@ fn growing_and_shrinking_live_replay_preserves_pending_saves() -> Result<()> {
     run.encoder.progress.lock().unwrap().time = 606.;
     run.last_frame_at = Instant::now();
     for seconds in [30, 127, 300, 600] {
-        capture.save(seconds)?;
+        capture.save(seconds, seconds == 600)?;
         let job = capture.jobs.last().unwrap();
+        assert_eq!(first_copy.upgrade().is_some(), seconds != 600);
         assert_eq!(job.intent.start, 606 - seconds);
         assert_eq!(job.intent.end, Some(606.));
         assert_eq!(job.intent.run, id);
     }
+    assert_eq!(
+        capture.latest_copy.as_ref().unwrap().0,
+        capture.jobs.last().unwrap().dir
+    );
     capture.set_replay_limit(30);
     let run = capture.run.as_mut().unwrap();
     run.pin_and_prune(&mut capture.jobs)?;

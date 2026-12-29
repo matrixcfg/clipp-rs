@@ -12,13 +12,41 @@ use std::{
     hash::{BuildHasher, RandomState},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
     },
     thread,
     time::{Duration, Instant},
 };
+
+pub(crate) struct CopyRequest {
+    requested: Instant,
+    sequence: Option<u32>,
+}
+
+impl CopyRequest {
+    pub fn new(sequence: Option<u32>) -> Arc<Self> {
+        Arc::new(Self {
+            requested: Instant::now(),
+            sequence,
+        })
+    }
+
+    pub fn current(request: &Weak<Self>, sequence: Option<u32>) -> bool {
+        request.upgrade().is_some_and(|request| {
+            request.requested.elapsed() < Duration::from_secs(10)
+                && request.sequence == sequence
+                && sequence != Some(0)
+        })
+    }
+
+    fn copy(request: &Weak<Self>, path: &Path) -> bool {
+        crate::clipboard::file(path, || {
+            Self::current(request, crate::clipboard::sequence())
+        })
+    }
+}
 
 pub(crate) enum MediaJob {
     Import(PathBuf),
@@ -28,7 +56,7 @@ pub(crate) enum MediaJob {
     Purge(String),
     Restore(String),
     Render(Box<ClipEdit>, Arc<Render>),
-    Recording(PathBuf, String),
+    Recording(PathBuf, String, Option<Weak<CopyRequest>>),
     Screenshot { path: PathBuf, game: Option<String> },
     Scan,
     Flush(mpsc::Sender<()>),
@@ -119,7 +147,7 @@ impl Media {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
                     let saved_id = match &job {
-                        MediaJob::Recording(path, _) | MediaJob::Screenshot { path, .. } => path
+                        MediaJob::Recording(path, ..) | MediaJob::Screenshot { path, .. } => path
                             .file_stem()
                             .and_then(|id| id.to_str())
                             .map(str::to_owned),
@@ -131,12 +159,18 @@ impl Media {
                             continue;
                         }
                         MediaJob::Scan => continue,
-                        MediaJob::Recording(p, k) => library.ingest_recording(&p, &k).map(|_| {
-                            format!(
-                                "Saved {}",
-                                p.file_name().unwrap_or_default().to_string_lossy()
-                            )
-                        }),
+                        MediaJob::Recording(p, k, copy) => {
+                            library.ingest_recording(&p, &k).map(|_| {
+                                let name = p.file_name().unwrap_or_default().to_string_lossy();
+                                match copy {
+                                    None => format!("Saved {name}"),
+                                    Some(request) if CopyRequest::copy(&request, &p) => {
+                                        format!("Saved and copied {name}")
+                                    }
+                                    Some(_) => format!("Saved but couldn't copy {name}"),
+                                }
+                            })
+                        }
                         MediaJob::Screenshot { path, game } => library
                             .save_screenshot(&path, game)
                             .map(|_| "Saved screenshot".into()),

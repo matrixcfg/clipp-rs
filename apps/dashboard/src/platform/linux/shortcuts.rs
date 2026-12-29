@@ -12,7 +12,7 @@ pub(super) fn attach(ui: &Dashboard) {
     let weak = ui.as_weak();
     ui.global::<Store>().on_record_shortcut(move |row| {
         if let Some(ui) = weak.upgrade() {
-            let active = (0..7).contains(&row) && ui.get_connected() && !ui.get_shortcuts_pending();
+            let active = (0..8).contains(&row) && ui.get_connected() && !ui.get_shortcuts_pending();
             ui.set_capture_row(if active { row } else { -1 });
         }
     });
