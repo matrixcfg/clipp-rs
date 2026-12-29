@@ -208,11 +208,24 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
         }
         store.set_selected_ids(ModelRc::new(VecModel::from(ids)));
     });
-    let weak = ui.as_weak();
-    let selection_app = app.clone();
-    ui.global::<crate::Store>().on_trash_selection(move || {
-        let Some(ui) = weak.upgrade() else { return };
-        let mut app = selection_app.borrow_mut();
+    macro_rules! on {
+        ($event:ident, $($handler:tt)*) => {
+            on!(ui.$event, $($handler)*);
+        };
+        ($target:ident.$event:ident, |$app:ident, $ui:ident $(, $arg:ident)*| $body:block) => {{
+            let app = app.clone();
+            let weak = ui.as_weak();
+            $target.$event(move |$($arg),*| {
+                if let Some($ui) = weak.upgrade() {
+                    let $app = &app;
+                    $body
+                }
+            });
+        }};
+    }
+
+    on!(store.on_trash_selection, |app, ui| {
+        let mut app = app.borrow_mut();
         let ids = app.selection(&ui);
         if !ids.is_empty() {
             let action = if app.browse.view == AppPage::Trash {
@@ -223,14 +236,11 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
             app.apply_trash(&ui, action);
         }
     });
-    let weak = ui.as_weak();
-    let state = app.clone();
-    store.on_delete_trash(move |all| {
-        let Some(ui) = weak.upgrade() else { return };
-        if state.borrow().browse.view != AppPage::Trash {
+    on!(store.on_delete_trash, |app, ui, all| {
+        if app.borrow().browse.view != AppPage::Trash {
             return;
         }
-        let ids = state.borrow().selection(&ui);
+        let ids = app.borrow().selection(&ui);
         if !all && ids.is_empty() {
             return;
         }
@@ -241,7 +251,7 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
                 } else {
                     TrashAction::Delete(ids)
                 };
-                state.borrow_mut().apply_trash(&ui, action);
+                app.borrow_mut().apply_trash(&ui, action);
             }
             Ok(false) => {}
             Err(error) => message(&ui, format!("Could not open the confirmation. {error}")),
@@ -330,21 +340,12 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
             Err(error) => message(&ui, error.to_string()),
         }
     });
-    let weak = ui.as_weak();
-    let state = app.clone();
-    ui.global::<crate::Store>().on_open_game(move |game| {
-        if let Some(ui) = weak.upgrade() {
-            state.borrow_mut().open_game(&ui, game.to_string());
-        }
+    on!(store.on_open_game, |app, ui, game| {
+        app.borrow_mut().open_game(&ui, game.to_string());
     });
-    let weak = ui.as_weak();
-    let state = app.clone();
-    ui.global::<crate::Store>()
-        .on_favorite_clip(move |id, enabled| {
-            if let Some(ui) = weak.upgrade() {
-                state.borrow_mut().favorite(&ui, id.to_string(), enabled);
-            }
-        });
+    on!(store.on_favorite_clip, |app, ui, id, enabled| {
+        app.borrow_mut().favorite(&ui, id.to_string(), enabled);
+    });
     let weak = ui.as_weak();
     let state = app.clone();
     ui.global::<crate::Store>().on_export_card(move |id| {
@@ -360,13 +361,9 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
             export_clip(&state, &ui, details);
         }
     });
-    let weak = ui.as_weak();
-    let state = app.clone();
-    ui.global::<crate::Store>().on_trash_card(move |id| {
-        if let Some(ui) = weak.upgrade() {
-            let mut app = state.borrow_mut();
-            app.apply_trash(&ui, TrashAction::Move(vec![id.to_string()]));
-        }
+    on!(store.on_trash_card, |app, ui, id| {
+        app.borrow_mut()
+            .apply_trash(&ui, TrashAction::Move(vec![id.to_string()]));
     });
     super::previews::attach(ui, app);
     let quick = Rc::clone(app);
@@ -382,12 +379,8 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
             }
         });
     store.on_playback_time(|seconds| crate::features::library::timestamp(seconds as u64));
-    let weak = ui.as_weak();
-    let shortcut_app = Rc::clone(app);
-    ui.global::<crate::Store>().on_save_shortcuts(move || {
-        if let Some(ui) = weak.upgrade() {
-            shortcut_app.borrow().save_shortcuts(&ui);
-        }
+    on!(store.on_save_shortcuts, |app, ui| {
+        app.borrow().save_shortcuts(&ui);
     });
     let weak = ui.as_weak();
     ui.global::<crate::Store>().on_default_shortcuts(move || {
@@ -395,19 +388,6 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
             ui.set_shortcut_draft((&clipp_protocol::Settings::default()).into());
         }
     });
-    macro_rules! on {
-        ($event:ident, |$app:ident, $ui:ident $(, $arg:ident)*| $body:block) => {{
-            let app = app.clone();
-            let weak = ui.as_weak();
-            ui.$event(move |$($arg),*| {
-                if let Some($ui) = weak.upgrade() {
-                    let $app = &app;
-                    $body
-                }
-            });
-        }};
-    }
-
     #[cfg(target_os = "linux")]
     {
         let state = Rc::downgrade(app);
@@ -513,27 +493,14 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
     on!(on_add_bookmark, |app, ui| {
         app.borrow().request(&ui, Command::Bookmark);
     });
-    let weak = ui.as_weak();
-    let state = app.clone();
-    ui.global::<crate::Store>()
-        .on_toggle_hardware_acceleration(move || {
-            if let Some(ui) = weak.upgrade() {
-                state.borrow_mut().toggle_hardware_acceleration(&ui);
-            }
-        });
-    let weak = ui.as_weak();
-    let state = app.clone();
-    ui.global::<crate::Store>().on_select_theme(move |index| {
-        if let Some(ui) = weak.upgrade() {
-            state.borrow_mut().select_theme(&ui, index);
-        }
+    on!(store.on_toggle_hardware_acceleration, |app, ui| {
+        app.borrow_mut().toggle_hardware_acceleration(&ui);
     });
-    let weak = ui.as_weak();
-    let state = app.clone();
-    ui.global::<crate::Store>().on_save_settings(move || {
-        if let Some(ui) = weak.upgrade() {
-            state.borrow_mut().save_settings(&ui);
-        }
+    on!(store.on_select_theme, |app, ui, index| {
+        app.borrow_mut().select_theme(&ui, index);
+    });
+    on!(store.on_save_settings, |app, ui| {
+        app.borrow_mut().save_settings(&ui);
     });
     on!(on_check_for_updates, |app, ui| {
         app.borrow().request_update(&ui, Command::CheckForUpdates);
@@ -609,20 +576,13 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
             Err(error) => message(&ui, format!("Could not open the confirmation. {error}")),
         }
     });
-    let weak = ui.as_weak();
-    let playback_app = Rc::clone(app);
-    ui.global::<crate::Store>().on_retry_playback(move || {
-        if let Some(ui) = weak.upgrade()
-            && !ui.get_playback_error().is_empty()
-        {
-            playback_app.borrow_mut().start_player(&ui, None);
+    on!(store.on_retry_playback, |app, ui| {
+        if !ui.get_playback_error().is_empty() {
+            app.borrow_mut().start_player(&ui, None);
         }
     });
-    let speed_app = app.clone();
-    let speed_ui = ui.as_weak();
-    ui.global::<crate::Store>().on_cycle_speed(move || {
-        let Some(ui) = speed_ui.upgrade() else { return };
-        let state = speed_app.borrow();
+    on!(store.on_cycle_speed, |app, ui| {
+        let state = app.borrow();
         if let Some(player) = &state.player {
             match player.cycle_speed() {
                 Ok(rate) => ui.global::<crate::Store>().set_playback_rate(rate),
