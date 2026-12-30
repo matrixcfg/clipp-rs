@@ -166,6 +166,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screenshot_hotkey: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_hotkey: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub discord_presence: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discord_game: Option<bool>,
@@ -201,6 +203,7 @@ impl Default for Settings {
             session_hotkey: SESSION_HOTKEY.into(),
             bookmark_hotkey: "F8".into(),
             screenshot_hotkey: None,
+            preview_hotkey: None,
             discord_presence: None,
             discord_game: None,
             start_clips_muted: None,
@@ -327,6 +330,7 @@ impl Settings {
             &self.session_hotkey,
             &self.bookmark_hotkey,
             self.screenshot_hotkey.as_deref().unwrap_or_default(),
+            self.preview_hotkey.as_deref().unwrap_or_default(),
         ] {
             ensure!(
                 s.len() <= 1024 && !s.contains('\0'),
@@ -452,13 +456,10 @@ mod tests {
         );
         assert_eq!(defaults.bookmark_hotkey, "F8");
         assert!(defaults.screenshot_hotkey.is_none());
-        assert!(
-            !serde_json::to_value(&defaults)
-                .unwrap()
-                .as_object()
-                .unwrap()
-                .contains_key("screenshot_hotkey")
-        );
+        assert!(defaults.preview_hotkey.is_none());
+        let legacy = serde_json::to_value(&defaults).unwrap();
+        assert!(legacy.get("screenshot_hotkey").is_none());
+        assert!(legacy.get("preview_hotkey").is_none());
 
         let saved: Settings = serde_json::from_str(
             r#"{"save_hotkey":"Ctrl+Alt+F8","session_hotkey":"Win+S","bookmark_hotkey":""}"#,
@@ -467,8 +468,10 @@ mod tests {
         assert_eq!(saved.save_hotkey, "Ctrl+Alt+F8");
         assert_eq!(saved.session_hotkey, "Win+S");
         assert!(saved.bookmark_hotkey.is_empty());
-        let disabled: Settings = serde_json::from_str(r#"{"screenshot_hotkey":""}"#).unwrap();
+        let disabled: Settings =
+            serde_json::from_str(r#"{"screenshot_hotkey":"","preview_hotkey":""}"#).unwrap();
         assert_eq!(disabled.screenshot_hotkey.as_deref(), Some(""));
+        assert_eq!(disabled.preview_hotkey.as_deref(), Some(""));
     }
 
     #[test]

@@ -1,34 +1,21 @@
-use crate::{Dashboard, Store, features::library::timestamp, platform::player::Player};
+use crate::platform::{PlaybackView, playback_view::set_position, player::Player};
 use anyhow::Result;
-use slint::{ComponentHandle, Image};
+use slint::Image;
 
 impl Player {
-    pub fn tick(&mut self, ui: &Dashboard) -> Result<()> {
+    pub fn tick(&mut self, ui: &impl PlaybackView) -> Result<()> {
+        let store = ui.playback();
         if let Some(image) = self.frame()? {
-            let store = ui.global::<Store>();
             store.set_playback_frame(image);
             store.set_playback_has_audio(self.has_audio());
-            ui.set_playback_ready(true);
+            store.set_playback_ready(true);
         }
-        let duration = self.duration();
-        if duration > 0. {
-            let position = self.position();
-            ui.set_clip_duration(duration as f32);
-            ui.set_play_position((position / duration).clamp(0., 1.) as f32);
-            ui.set_time_label(
-                format!(
-                    "{} / {}",
-                    timestamp(position as u64),
-                    timestamp(duration as u64)
-                )
-                .into(),
-            );
-        }
-        ui.set_playing(self.playing());
+        set_position(&store, self.position(), self.duration());
+        store.set_playing(self.playing());
         Ok(())
     }
 
-    pub fn hide(&self, ui: &Dashboard) {
-        ui.global::<Store>().set_playback_frame(Image::default());
+    pub fn hide(&self, ui: &impl PlaybackView) {
+        ui.playback().set_playback_frame(Image::default());
     }
 }

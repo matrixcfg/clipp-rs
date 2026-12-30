@@ -1,5 +1,5 @@
 use super::{hwnd, wide};
-use crate::{Dashboard, Store};
+use crate::{Dashboard, Store, platform::PlaybackView};
 use anyhow::{Context, Result};
 use slint::ComponentHandle;
 use std::{
@@ -406,8 +406,8 @@ pub(crate) fn set_theme(ui: &Dashboard, choice: clipp_protocol::AppTheme) {
     }
 }
 
-fn apply_colors(ui: &Dashboard) {
-    let theme = ui.global::<crate::Theme>();
+fn apply_colors(ui: &impl PlaybackView) {
+    let theme = ui.theme();
     let Ok(hwnd) = hwnd(ui) else {
         return;
     };
@@ -426,7 +426,7 @@ fn apply_colors(ui: &Dashboard) {
     }
 }
 
-fn refresh_colors(ui: &Dashboard) {
+pub(crate) fn refresh_colors(ui: &impl PlaybackView) {
     let mut contrast = HIGHCONTRASTW {
         cbSize: size_of::<HIGHCONTRASTW>() as u32,
         ..Default::default()
@@ -441,7 +441,7 @@ fn refresh_colors(ui: &Dashboard) {
         .is_ok()
             && contrast.dwFlags.contains(HCF_HIGHCONTRASTON)
     };
-    let theme = ui.global::<crate::Theme>();
+    let theme = ui.theme();
     if enabled {
         let color = |index| {
             let [r, g, b, _] = unsafe { GetSysColor(index) }.to_le_bytes();

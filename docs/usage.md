@@ -30,6 +30,7 @@ You can switch microphones there or open **Recorder settings**.
 | <kbd>F8</kbd> | Save recent footage. During a session, also add a bookmark. |
 | <kbd>Alt</kbd> + <kbd>F7</kbd> | Start or stop a session |
 | <kbd>F7</kbd> | Take a screenshot |
+| Unassigned | Open [Quick Clip Preview](#quick-clip-preview) |
 
 In [Keyboard shortcuts](images/shortcuts.png), select an action and press the
 new combination. Release the key to apply it or press Esc to cancel. Use a
@@ -42,6 +43,28 @@ duration in **Video & replay** and assign its shortcut. Both use the same buffer
 You can change either length during a session. The recorder keeps enough
 footage for the longer shortcut. If you increase the length, the buffer
 fills as you record. Shortcuts work with the dashboard closed.
+
+## Quick Clip Preview
+
+Open **Keyboard shortcuts**, select **Quick Clip Preview** and press an unused
+combination. With the recorder running, press it to play the latest saved replay
+or edited clip in a [resizable preview window](images/quick-clip-preview.png).
+The dashboard can stay closed.
+Press the shortcut again to restart playback with the newest saved clip.
+Sessions, imports, screenshots, unfinished saves and items in Trash are skipped.
+
+Press **Space** to pause or resume, **←** or **→** to jump five seconds, and
+**Esc** to close. Move the pointer to bring back the playback controls.
+The preview uses your theme, volume and **Start clips muted** preference.
+Changing volume in this window only affects the preview.
+
+Recording continues while you watch. If you're recording a whole display,
+the preview can appear in the recording like any other window on that display.
+
+The preview screenshot shows a frame from *Riviera drive*, a demo edited from
+footage by [Klen](https://www.youtube.com/watch?v=hNTi9YfHhn0) and
+[Mateus PC](https://www.youtube.com/watch?v=NfYc92hasLY)
+([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
 
 ## Record a session
 

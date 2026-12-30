@@ -1,5 +1,6 @@
 mod capture_settings;
 mod commands;
+mod preview;
 mod replay;
 
 use crate::{
@@ -20,6 +21,7 @@ pub(crate) enum Event {
     Save,
     SaveAndBookmark,
     AlternateReplay,
+    QuickPreview(Option<String>),
     Toggle,
     Bookmark,
     Screenshot,
@@ -271,7 +273,7 @@ pub(crate) fn run() -> Result<()> {
     settings
         .screenshot_hotkey
         .get_or_insert_with(|| DEFAULT_SCREENSHOT_HOTKEY.to_owned());
-    if let Err(e) = tray::bind_initial(&tray, &mut settings) {
+    if let Err(e) = tray::bind_initial(&mut settings, |candidate| tray.bind_saved(candidate)) {
         last = format!("Shortcut error: {e}");
         tray.notify(&last);
     }
@@ -298,7 +300,8 @@ pub(crate) fn run() -> Result<()> {
         last: storage_notice.unwrap_or(last),
     };
     let presence = crate::discord::Presence::start(&engine.root);
-    let server = ipc::serve(reader, engine.media.revision.clone(), events)?;
+    let server = ipc::serve(reader, engine.media.revision.clone(), events.clone())?;
+    let preview = preview::Launcher::default();
     loop {
         engine.collect();
         if engine.settings.replay_enabled
@@ -338,6 +341,16 @@ pub(crate) fn run() -> Result<()> {
         };
         match event {
             Event::Quit => break,
+            Event::QuickPreview(activation_token) => {
+                if let Err(error) = preview.open(
+                    &engine.library_root,
+                    &engine.settings,
+                    activation_token,
+                    events.clone(),
+                ) {
+                    engine.note(format!("Preview error: {error:#}"));
+                }
+            }
             Event::Updated(result) => {
                 if let Some(ready) = engine.updates.finish(*result) {
                     match engine.commit_update(ready) {
@@ -404,6 +417,7 @@ pub(crate) fn run() -> Result<()> {
         }
     }
     // Release queued requests and senders before joining the command server.
+    drop(preview);
     drop(rx);
     if let Some(presence) = presence {
         presence.shutdown();

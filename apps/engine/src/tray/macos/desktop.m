@@ -9,6 +9,8 @@ typedef bool (*SendEvent)(const void *, int);
 static SendEvent sendEvent;
 static const void *eventQueue;
 static bool terminating;
+// Carbon uses zero-based slots. Menu-only actions must stay outside that range.
+enum { quitAction = -1, openAction = -2, slotCount = 7, signature = 0x434c4950 };
 
 @interface RecorderMenu : NSObject <NSApplicationDelegate>
 @property (strong) NSStatusItem *item;
@@ -29,7 +31,7 @@ static bool terminating;
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
     // Login session shutdown must give pending saves the same drain as Quit.
-    if (!terminating) terminating = sendEvent(eventQueue, 6);
+    if (!terminating) terminating = sendEvent(eventQueue, quitAction);
     return terminating ? NSTerminateLater : NSTerminateCancel;
 }
 @end
@@ -54,7 +56,6 @@ void clipp_app_stop(void) {
     });
 }
 
-enum { slotCount = 6, signature = 0x434c4950 };
 typedef struct {
     UInt32 key, modifiers, identifier;
     EventHotKeyRef ref;
@@ -188,13 +189,13 @@ void clipp_menu_open(SendEvent callback, const void *events) {
         menu.item.button.toolTip = @"clipp-rs";
         menu.item.menu = [NSMenu new];
         menu.item.menu.autoenablesItems = NO;
-        [menu add:@"Open clipp-rs" action:7 enabled:YES];
+        [menu add:@"Open clipp-rs" action:openAction enabled:YES];
         [menu add:@"Save replay" action:0 enabled:NO];
         [menu add:@"Record session" action:1 enabled:YES];
         [menu add:@"Add bookmark" action:2 enabled:NO];
         [menu add:@"Take screenshot" action:4 enabled:YES];
         [menu.item.menu addItem:NSMenuItem.separatorItem];
-        [menu add:@"Quit clipp-rs" action:6 enabled:YES];
+        [menu add:@"Quit clipp-rs" action:quitAction enabled:YES];
         EventTypeSpec pressed = {kEventClassKeyboard, kEventHotKeyPressed};
         InstallEventHandler(GetApplicationEventTarget(), hotkey, 1, &pressed, NULL, &handler);
     });

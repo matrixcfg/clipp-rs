@@ -60,7 +60,7 @@ fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain([0]).collect()
 }
 
-fn hwnd(ui: &Dashboard) -> Result<HWND> {
+fn hwnd(ui: &impl ComponentHandle) -> Result<HWND> {
     match ui.window().window_handle().window_handle()?.as_raw() {
         RawWindowHandle::Win32(handle) => Ok(HWND(handle.hwnd.get() as *mut _)),
         _ => bail!("clipp-rs requires a Windows window"),

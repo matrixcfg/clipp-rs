@@ -13,7 +13,7 @@ pub(super) fn attach(ui: &Dashboard) {
     let weak = ui.as_weak();
     ui.global::<Store>().on_record_shortcut(move |row| {
         if let Some(ui) = weak.upgrade() {
-            let active = (0..5).contains(&row) && ui.get_connected() && !ui.get_shortcuts_pending();
+            let active = (0..6).contains(&row) && ui.get_connected() && !ui.get_shortcuts_pending();
             ui.set_capture_row(if active { row } else { -1 });
         }
     });
@@ -95,6 +95,7 @@ pub(super) fn handle(ui: &Dashboard, event: &WindowEvent, modifiers: &mut Modifi
                 2 => draft.bookmark = chord.into(),
                 3 => draft.screenshot = chord.into(),
                 4 => draft.alternate = chord.into(),
+                5 => draft.preview = chord.into(),
                 _ => return false,
             }
             ui.set_capture_row(-1);

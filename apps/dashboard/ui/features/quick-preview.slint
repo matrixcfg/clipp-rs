@@ -1,0 +1,43 @@
+import { Theme } from "../shared/tokens.slint";
+import { Store } from "../shared/models.slint";
+import { Player, VideoOverlay } from "player.slint";
+
+export component QuickPreview inherits Window {
+    title: "Quick Clip Preview · clipp-rs";
+    icon: @image-url("../../../../assets/clipp.png");
+    background: Theme.player;
+    default-font-family: "Manrope";
+    default-font-size: 13px;
+    min-width: 320px;
+    min-height: 200px;
+    preferred-width: 720px;
+    preferred-height: 405px;
+    in property <string> clip-path;
+
+    // The native frame handles dragging and resizing. Only the player fills the client area.
+    out property <length> video-x: 0px;
+    out property <length> video-y: 0px;
+    out property <length> video-width: root.width;
+    out property <length> video-height: root.height;
+    out property <VideoOverlay> video-overlay;
+    out property <VideoOverlay> player-volume-overlay;
+    callback refresh-player;
+    changed video-overlay => { if Store.playback-ready { root.refresh-player(); } }
+    changed player-volume-overlay => { if Store.playback-ready { root.refresh-player(); } }
+    changed video-width => { if Store.playback-ready { root.refresh-player(); } }
+    changed video-height => { if Store.playback-ready { root.refresh-player(); } }
+    callback dismiss <=> player.dismiss;
+    callback play-toggle <=> player.play-toggle;
+    callback mute-toggle <=> player.mute-toggle;
+    callback change-playback-volume <=> player.change-playback-volume;
+    callback seek <=> player.seek;
+
+    player := Player {
+        width: root.width; height: root.height;
+        compact: true;
+        video-width: root.width;
+        video-height: root.height;
+        overlay-changed(bounds) => { root.video-overlay = bounds; }
+        volume-overlay-changed(bounds) => { root.player-volume-overlay = bounds; }
+    }
+}

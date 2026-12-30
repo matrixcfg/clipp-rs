@@ -1,14 +1,14 @@
 mod portal;
 mod x11;
 
-use super::super::{Chord, Keys, Trigger};
+use super::super::{Chord, KEY_COUNT, Keys, Trigger};
 use crate::{linux::portal_runtime, runtime::Event};
 use anyhow::Result;
 use std::sync::mpsc::SyncSender;
 use tokio::sync::watch;
 
 type Action = (&'static str, &'static str, fn() -> Event);
-const ACTIONS: [Action; 6] = [
+const ACTIONS: [Action; KEY_COUNT] = [
     ("save", "Save replay", || Event::Save),
     ("session", "Start or stop recording", || Event::Toggle),
     ("bookmark", "Bookmark recording", || Event::Bookmark),
@@ -18,6 +18,9 @@ const ACTIONS: [Action; 6] = [
     ("screenshot", "Take screenshot", || Event::Screenshot),
     ("alternate", "Save alternate replay", || {
         Event::AlternateReplay
+    }),
+    ("preview", "Quick Clip Preview", || {
+        Event::QuickPreview(None)
     }),
 ];
 

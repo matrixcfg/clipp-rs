@@ -50,6 +50,7 @@ If the switch fails, the saved target remains unarmed.
 | --- | --- |
 | Launch | The dashboard connects to its sibling engine, starting it if needed. The engine locks the library. Later launches activate the open dashboard using a Windows session mutex and window marker or a Unix lock and private datagram socket. |
 | Close dashboard | The player and window exit. The engine continues capture and handles registered shortcuts. |
+| Quick Clip Preview | The recorder opens a separate player window on demand. Closing it leaves the dashboard and recorder alone. |
 | Idle | The controller blocks on events. During capture it checks the spool on events or after 100 ms. |
 | Quit from tray, menu bar or Settings | Stop capture, finish pending recording exports, drain the library worker and close the dashboard. |
 
@@ -290,6 +291,14 @@ If accelerated startup fails before the native window is ready, the dashboard
 relaunches once with `--software-rendering`, preserving any requested clip.
 
 ### Playback and previews
+
+The [preview shortcut](../apps/engine/src/runtime/preview.rs) looks up the
+latest available clip on a worker and starts the sibling executable with
+`--quick-preview`. This [entry point](../apps/dashboard/src/app/quick_preview.rs)
+creates only the player window, before the dashboard instance check and IPC
+client startup. The recorder sends the managed file path and playback preferences
+over the child's private stdin pipe. Further presses reuse that pipe. EOF closes
+the player when the recorder exits. No preview process or timer runs at idle.
 
 The Rust application owns navigation, playback state and command dispatch.
 The Linux [player](../apps/dashboard/src/platform/linux/player.rs) decodes

@@ -12,6 +12,7 @@ import { PlaybackVolume } from "playback-volume.slint";
 export struct VideoOverlay { x: length, y: length, width: length, height: length, radius: length }
 
 export component Player inherits FocusScope {
+    in property <bool> compact;
     in property <length> video-top;
     in property <length> video-width;
     in property <length> video-height;
@@ -21,6 +22,7 @@ export component Player inherits FocusScope {
     callback restore-clip;
     callback delete-clip;
     callback play-toggle;
+    callback dismiss;
     callback mute-toggle;
     callback change-playback-volume(int);
     callback save-playback-volume;
@@ -82,7 +84,22 @@ export component Player inherits FocusScope {
         // Direct card entry can start fullscreen before the first change notification.
         root.overlay-changed(root.overlay);
     }
-    capture-key-pressed(event) => { root.wake-controls(); return reject; }
+    capture-key-pressed(event) => {
+        root.wake-controls();
+        if root.compact {
+            if event.text == Key.Escape { root.dismiss(); return accept; }
+            // These keys always control the video, even with a button or volume slider focused.
+            if event.text == Key.Space {
+                if Store.playback-ready && !event.repeat { root.play-toggle(); }
+                return accept;
+            }
+            if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                scrub.skip(event.text == Key.LeftArrow ? -5 : 5);
+                return accept;
+            }
+        }
+        return reject;
+    }
     key-pressed(event) => {
         if root.editing {
             if event.text == Key.Escape { Editor.close(); return accept; }
@@ -220,7 +237,7 @@ export component Player inherits FocusScope {
     }
 
     floating := Rectangle {
-        visible: root.fullscreen && (root.awake || root.pin-controls);
+        visible: root.fullscreen && (!root.compact || Store.playback-ready) && (root.awake || root.pin-controls);
         width: min(660px, root.width - 32px);
         height: transport.height + (root.bookmark-width > 0px ? min(252px, 44px + Store.mark-options.length * 36px) : 0px);
         x: (root.width - self.width) / 2; y: root.height - self.height - 20px;
@@ -325,8 +342,10 @@ export component Player inherits FocusScope {
         tools := HorizontalLayout {
             x: parent.width - self.width - (root.fullscreen ? 8px : 12px);
             width: self.preferred-width; y: playback.y; height: playback.height;
-            spacing: 6px;
+            // Hidden actions still reserve layout space. Keep the compact seek bar usable at 320px.
+            spacing: root.compact ? 0px : 6px;
             bookmarks-button := Action {
+                width: root.compact ? 0px : self.preferred-width;
                 client-tooltip: !root.fullscreen;
                 visible: !Editor.active && Store.mark-options.length > 0; label: "Session bookmarks"; display-text: "Bookmarks";
                 icon-only: root.fullscreen; suffix: Store.mark-options.length; quiet: true; selected: Store.bookmarks-open;
@@ -335,8 +354,8 @@ export component Player inherits FocusScope {
             }
             speed := Action {
                 client-tooltip: !root.fullscreen;
-                visible: !root.editing && Store.playback-rate > 0; label: "Playback speed"; display-text: "\{Store.playback-rate}×";
-                hint: "Change playback speed"; quiet: true; width: 52px; inset: 4px;
+                visible: !root.compact && !root.editing && Store.playback-rate > 0; label: "Playback speed"; display-text: "\{Store.playback-rate}×";
+                hint: "Change playback speed"; quiet: true; width: root.compact ? 0px : 52px; inset: 4px;
                 enabled: Store.playback-ready; clicked => { Store.cycle-speed(); }
             }
             Rectangle {
@@ -357,6 +376,8 @@ export component Player inherits FocusScope {
                 }
             }
             expand := Action {
+                visible: !root.compact;
+                width: root.compact ? 0px : self.preferred-width;
                 icon-ink: Theme.text; client-tooltip: !root.fullscreen;
                 label: Store.player-fullscreen ? "Exit fullscreen" : "Enter fullscreen"; quiet: true; icon-only: true;
                 symbol: Store.player-fullscreen ? @image-url("../../../../assets/icons/exit-fullscreen.svg") : @image-url("../../../../assets/icons/fullscreen.svg");

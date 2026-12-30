@@ -22,7 +22,7 @@ export struct PresetField { label: string, options: [string], index: int }
 export struct PresetGroup { name: string, fields: [PresetField] }
 export enum AppPage { clips, sessions, games, favorites, screenshots, trash, settings }
 export enum SettingsSection { capture, presets, quality, audio, storage, alerts, shortcuts, updates, about }
-export struct Shortcuts { replay: string, session: string, bookmark: string, screenshot: string, alternate: string }
+export struct Shortcuts { replay: string, session: string, bookmark: string, screenshot: string, alternate: string, preview: string }
 export enum UpdateAction { none, download, cancel, install }
 
 export struct UpdateView {
@@ -157,6 +157,7 @@ export global Store {
     in property <bool> connected;
     in property <bool> connecting;
     in property <bool> has-screenshot-support;
+    in property <bool> has-quick-preview;
 
     // Library
     in property <image> fallback-game-icon: @image-url("../../../../assets/icons/device-gamepad.svg");

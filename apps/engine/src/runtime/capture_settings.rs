@@ -165,6 +165,7 @@ mod tests {
         let next = Settings {
             playback_volume: Some(50),
             save_hotkey: "Ctrl+F8".into(),
+            preview_hotkey: Some("Ctrl+Alt+P".into()),
             recording_options: Some(RecordingOptions {
                 recording_sounds: !RecordingOptions::default().recording_sounds,
                 ..Default::default()

@@ -72,8 +72,9 @@ extern "C" fn send(events: *const c_void, action: i32) -> bool {
         3 => Event::SaveAndBookmark,
         4 => Event::Screenshot,
         5 => Event::AlternateReplay,
-        6 => Event::Quit,
-        7 => {
+        6 => Event::QuickPreview(None),
+        -1 => Event::Quit,
+        -2 => {
             if let Ok(mut command) = clipp_protocol::installation::dashboard_command()
                 && let Ok(mut child) = command.spawn()
             {
@@ -116,13 +117,14 @@ fn shortcut(key: Chord) -> u32 {
         | (u32::from(key.super_key) << 11)
 }
 
-const ACTIONS: [&str; 6] = [
+const ACTIONS: [&str; super::KEY_COUNT] = [
     "replay",
     "session",
     "bookmark",
     "replay and bookmark",
     "screenshot",
     "alternate replay",
+    "Quick Clip Preview",
 ];
 type KeyCodes = [u32; ACTIONS.len()];
 
@@ -254,7 +256,7 @@ mod tests {
     #[test]
     fn startup_conflicts_preserve_other_shortcuts_and_do_not_block_replay_changes() {
         let shortcuts = Shortcuts::default();
-        let keys = [8, 9, 10, 0, 7, 0];
+        let keys = [8, 9, 10, 0, 7, 0, 14];
         let active = Cell::new(KeyCodes::default());
         let register = |next: &KeyCodes| {
             if let Some(slot) = next.iter().position(|key| matches!(*key, 8 | 10 | 11)) {
@@ -265,22 +267,22 @@ mod tests {
         };
         let notice = shortcuts.register(keys, true, register).unwrap_err();
         assert!(notice.to_string().contains("replay, bookmark"));
-        assert_eq!(active.get(), [0, 9, 0, 0, 7, 0]);
+        assert_eq!(active.get(), [0, 9, 0, 0, 7, 0, 14]);
         shortcuts.register(keys, false, |_| unreachable!()).unwrap();
 
         let mut edited = keys;
         edited[0] = 11;
         assert!(shortcuts.register(edited, false, register).is_err());
-        assert_eq!(active.get(), [0, 9, 0, 0, 7, 0]);
+        assert_eq!(active.get(), [0, 9, 0, 0, 7, 0, 14]);
         edited[0] = 13;
         shortcuts.register(edited, false, register).unwrap();
-        assert_eq!(active.get(), [13, 9, 0, 0, 7, 0]);
+        assert_eq!(active.get(), [13, 9, 0, 0, 7, 0, 14]);
     }
 
     #[test]
     fn missing_native_handler_does_not_block_unrelated_settings() {
         let shortcuts = Shortcuts::default();
-        let keys = [8, 9, 10, 0, 7, 0];
+        let keys = [8, 9, 10, 0, 7, 0, 0];
         assert!(shortcuts.register(keys, true, |_| -1).is_err());
         shortcuts.register(keys, false, |_| unreachable!()).unwrap();
     }
