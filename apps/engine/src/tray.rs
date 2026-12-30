@@ -32,7 +32,7 @@ struct ShortcutRules {
 use macos::SHORTCUTS;
 #[cfg(not(target_os = "macos"))]
 const SHORTCUTS: ShortcutRules = ShortcutRules {
-    partial_registration: false,
+    partial_registration: cfg!(windows),
     last_function: 24,
     help: "Use Ctrl, Alt, Shift or Win with a letter, digit or F-key (F12 is reserved)",
     aliases: &[],
@@ -52,9 +52,9 @@ pub(crate) struct Chord {
     trigger: Trigger,
 }
 
-// Replay, session, bookmark, shared replay/bookmark, screenshot, alternate replay, preview.
-const KEY_COUNT: usize = 7;
-type Keys = [Option<Chord>; KEY_COUNT];
+// Replay, session, bookmark, shared replay/bookmark, screenshot, three alternate replays, clip and copy, preview.
+const SLOT_COUNT: usize = 10;
+type Keys = [Option<Chord>; SLOT_COUNT];
 
 fn chord(s: &str) -> Result<Option<Chord>> {
     if s.trim().is_empty() {
@@ -121,9 +121,13 @@ fn validate(save: &str, session: &str, bookmark: &str, screenshot: &str) -> Resu
         "Choose a separate screenshot shortcut"
     );
     if save.is_some() && save == bookmark {
-        Ok([None, session, None, save, screenshot, None, None])
+        Ok([
+            None, session, None, save, screenshot, None, None, None, None, None,
+        ])
     } else {
-        Ok([save, session, bookmark, None, screenshot, None, None])
+        Ok([
+            save, session, bookmark, None, screenshot, None, None, None, None, None,
+        ])
     }
 }
 
@@ -144,8 +148,7 @@ pub(crate) fn bind_initial(
     if result.is_ok() || (SHORTCUTS.partial_registration && bindings(settings).is_ok()) {
         return result;
     }
-    // Win32 rolls back the entire set on a conflict. Either or both optional
-    // shortcuts may have been claimed by another application since last launch.
+    // A conflicting optional shortcut must not disable unrelated recording keys.
     let assigned = |key: &Option<String>| key.as_ref().is_some_and(|s| !s.is_empty());
     for (skip_preview, skip_screenshot) in [(true, false), (false, true), (true, true)] {
         if (skip_preview && !assigned(&settings.preview_hotkey))
@@ -180,20 +183,29 @@ pub(crate) fn bindings(settings: &Settings) -> Result<Keys> {
         &settings.bookmark_hotkey,
         settings.screenshot_hotkey.as_deref().unwrap_or_default(),
     )?;
-    if let Some(p) = &settings.preferences {
-        let alt = chord(&p.alternate_key)?;
+    for (index, (key, _)) in settings.alternate_replays().into_iter().enumerate() {
+        let binding = chord(key)?;
         ensure!(
-            alt.is_none() || !keys[..5].contains(&alt),
-            "Choose a separate alternate replay shortcut"
+            binding.is_none() || !keys.contains(&binding),
+            "Choose a separate shortcut for replay {}",
+            index + 2
         );
-        keys[5] = alt;
+        keys[5 + index] = binding;
+    }
+    if let Some(options) = &settings.replay_options {
+        let binding = chord(&options.copy_key)?;
+        ensure!(
+            binding.is_none() || !keys.contains(&binding),
+            "Choose a separate shortcut for Clip and copy"
+        );
+        keys[8] = binding;
     }
     let preview = chord(settings.preview_hotkey.as_deref().unwrap_or_default())?;
     ensure!(
         preview.is_none() || !keys.contains(&preview),
         "Choose a separate Quick Clip Preview shortcut"
     );
-    keys[6] = preview;
+    keys[9] = preview;
 
     Ok(keys)
 }
@@ -242,19 +254,25 @@ mod tests {
             }),
             ..Default::default()
         };
+        let options = settings.replay_options.get_or_insert_default();
+        options.copy_key = "Ctrl+F8".into();
+        options.extra[0].key = "Shift+F8".into();
+        options.extra[1].key = "F10".into();
         let mut expected = super::bindings(&settings).unwrap();
-        assert_eq!(expected[6], None);
-        for key in ["f8", "F7", "F7 + ALT", "f9", "Ctrl+F12"] {
+        assert_eq!(expected[9], None);
+        for key in [
+            "f8", "F7", "F7 + ALT", "f9", "Ctrl+F8", "Shift+F8", "F10", "Ctrl+F12",
+        ] {
             settings.preview_hotkey = Some(key.into());
             assert!(super::bindings(&settings).is_err(), "{key}");
         }
         settings.preview_hotkey = Some("Ctrl+Alt+P".into());
-        expected[6] = chord("Ctrl+Alt+P").unwrap();
+        expected[9] = chord("Ctrl+Alt+P").unwrap();
         assert_eq!(super::bindings(&settings).unwrap(), expected);
     }
 
     #[test]
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     fn startup_preserves_recording_keys_through_optional_conflicts() {
         for (preview_taken, screenshot_taken) in [(true, false), (false, true), (true, true)] {
             let mut settings = Settings {
@@ -266,14 +284,57 @@ mod tests {
                 let keys = super::bindings(candidate)?;
                 assert_eq!(keys[3], chord("F8")?);
                 ensure!(!screenshot_taken || keys[4].is_none(), "Screenshot in use");
-                ensure!(!preview_taken || keys[6].is_none(), "Preview in use");
+                ensure!(!preview_taken || keys[9].is_none(), "Preview in use");
                 Ok(())
             });
             assert!(result.is_err());
             let keys = super::bindings(&settings).unwrap();
             assert_eq!(keys[4].is_none(), screenshot_taken);
-            assert_eq!(keys[6].is_none(), preview_taken);
+            assert_eq!(keys[9].is_none(), preview_taken);
         }
+    }
+
+    #[test]
+    fn replay_chords_must_be_distinct_even_with_shared_bookmarks() -> Result<()> {
+        let mut settings = clipp_protocol::Settings {
+            screenshot_hotkey: Some("F7".into()),
+            ..Default::default()
+        };
+        let second = settings.preferences.get_or_insert_default();
+        second.alternate_key = "Shift+F8".into();
+        second.alternate_seconds = 120;
+        let options = settings.replay_options.get_or_insert_default();
+        options.extra[0].key = "Ctrl+F8".into();
+        options.extra[1].key = "Alt+F8".into();
+        options.copy_key = "Ctrl+Shift+F8".into();
+        let keys = super::bindings(&settings)?;
+        assert_eq!(keys[3], chord("F8")?);
+        assert_eq!(
+            &keys[5..9],
+            &[
+                chord("Shift+F8")?,
+                chord("Ctrl+F8")?,
+                chord("Alt+F8")?,
+                chord("Ctrl+Shift+F8")?
+            ]
+        );
+        for conflict in [
+            "f8",
+            "f7 + ALT",
+            "F7",
+            "F8 + shift",
+            "Control+F8",
+            "Ctrl+Shift+F8",
+            "F12",
+        ] {
+            settings.replay_options.as_mut().unwrap().extra[1].key = conflict.into();
+            assert!(super::bindings(&settings).is_err(), "{conflict}");
+        }
+        settings.replay_options.as_mut().unwrap().extra[1]
+            .key
+            .clear();
+        assert_eq!(super::bindings(&settings)?[7], None);
+        Ok(())
     }
 
     #[test]
@@ -282,19 +343,30 @@ mod tests {
         let session = chord("Alt+F7").unwrap();
         assert_eq!(
             validate("F8", "Alt+F7", " f8 ", "F7").unwrap(),
-            [None, session, None, f8, chord("F7").unwrap(), None, None]
+            [
+                None,
+                session,
+                None,
+                f8,
+                chord("F7").unwrap(),
+                None,
+                None,
+                None,
+                None,
+                None
+            ]
         );
         assert_eq!(
             validate("F8", "", "Alt+F7", "").unwrap(),
-            [f8, None, session, None, None, None, None]
+            [f8, None, session, None, None, None, None, None, None, None]
         );
         assert_eq!(
             validate("", "Alt+F7", "F8", "").unwrap(),
-            [None, session, f8, None, None, None, None]
+            [None, session, f8, None, None, None, None, None, None, None]
         );
         assert_eq!(
             validate("F8", "Alt+F7", "", "").unwrap(),
-            [f8, session, None, None, None, None, None]
+            [f8, session, None, None, None, None, None, None, None, None]
         );
     }
 }

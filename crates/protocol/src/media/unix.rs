@@ -1,10 +1,12 @@
 use std::{
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 pub fn media_command(program: &Path) -> Command {
-    Command::new(program)
+    let mut command = Command::new(program);
+    command.stdin(Stdio::null());
+    command
 }
 
 #[cfg(target_os = "linux")]

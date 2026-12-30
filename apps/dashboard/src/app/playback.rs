@@ -43,21 +43,28 @@ impl App {
         if clip.kind == "screenshot" {
             return;
         }
-        let muted = ui.global::<crate::Store>().get_start_clips_muted()
+        // Both backends autoplay. Keep a retry silent until the editor restores its track.
+        let editing = self.editor.is_some();
+        let muted = editing
+            || ui.global::<crate::Store>().get_start_clips_muted()
             || start.is_some_and(|position| position.muted);
         let progress = start.map(|position| position.progress);
         let volume = ui.global::<crate::Store>().get_playback_volume() as u8;
         match Player::open(ui, &clip.path, &mut self.media, progress, muted, volume) {
             Ok(player) => {
                 self.player = Some(player);
-                ui.set_muted(muted);
+                if editing {
+                    self.begin_editor_retry();
+                } else {
+                    ui.set_muted(muted);
+                }
             }
             Err(error) => {
                 ui.set_playback_error(format!("{error:#}").into());
                 return;
             }
         }
-        self.player_interval(ui, 125);
+        self.player_interval(ui, if editing { 25 } else { 125 });
     }
 
     pub(super) fn player_interval(&self, ui: &Dashboard, millis: u64) {
@@ -77,6 +84,7 @@ impl App {
         crate::platform::frame::leave_player_fullscreen(ui);
         self.selected = None;
         ui.set_player_open(false);
+        self.close_editor(ui);
         self.clear_player(ui);
         let store = ui.global::<crate::Store>();
         self.details.cancel();
@@ -86,11 +94,13 @@ impl App {
     }
 
     fn clear_player(&mut self, ui: &Dashboard) {
-        self.close_editor(ui);
+        if let Some(edit) = &mut self.editor {
+            edit.preview = None;
+        }
+        self.editor_retry = Default::default();
         if self.player.is_some() {
             self.save_playback_volume(ui);
         }
-        self.player_timer.stop();
         ui.global::<crate::Store>().set_playback_rate(1.0);
         if let Some(player) = self.player.take() {
             player.hide(ui);
@@ -99,6 +109,11 @@ impl App {
         ui.global::<crate::Store>().set_playback_has_audio(false);
         ui.set_playback_error("".into());
         ui.set_playing(false);
+        // The editor can finish collecting filmstrip samples without a player.
+        if self.editor.is_some() {
+            return;
+        }
+        self.player_timer.stop();
         ui.set_muted(false);
         ui.set_play_position(0.0);
         let seconds = self
@@ -108,7 +123,7 @@ impl App {
         ui.set_time_label(format!("0:00 / {}", timestamp(seconds)).into());
     }
 
-    fn fail_player(&mut self, ui: &Dashboard, error: anyhow::Error) {
+    pub(super) fn fail_player(&mut self, ui: &Dashboard, error: anyhow::Error) {
         self.clear_player(ui);
         ui.set_playback_error(format!("{error:#}").into());
     }
@@ -136,11 +151,12 @@ impl App {
     }
 
     pub(super) fn save_playback_volume(&mut self, ui: &Dashboard) {
+        let volume = ui.global::<crate::Store>().get_playback_volume() as u8;
         if let Some(base) = self.submitted_settings.as_ref().or(self.settings.as_ref())
-            && base.playback_volume.is_some()
+            && base.playback_volume.is_some_and(|saved| saved != volume)
         {
             let mut next = base.clone();
-            next.playback_volume = Some(ui.global::<crate::Store>().get_playback_volume() as u8);
+            next.playback_volume = Some(volume);
             self.submit_settings(ui, next);
         }
     }
@@ -169,10 +185,15 @@ impl App {
 
     pub(super) fn tick_player(&mut self, ui: &Dashboard) {
         self.tick_editor(ui);
-        if let Some(player) = &mut self.player
-            && let Err(error) = player.tick(ui)
-        {
-            self.fail_player(ui, error);
+        let Some(player) = &mut self.player else {
+            return;
+        };
+        if let Err(error) = player.tick(ui) {
+            return self.fail_player(ui, error);
         }
+        if !matches!(self.editor_retry, super::editor::Retry::Idle) {
+            self.restore_editor_playback(ui);
+        }
+        self.tick_mix(ui);
     }
 }

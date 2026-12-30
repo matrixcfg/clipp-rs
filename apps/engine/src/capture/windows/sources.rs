@@ -91,13 +91,15 @@ pub(in crate::capture) fn targets(
         id: clipp_protocol::AUTO_GAME.into(),
         label: "Automatically detect a game".into(),
     });
+    let mut game_title = super::games::source_titles(|exe| {
+        super::games::recognize(library, exe)
+            .or_else(|| settings.preset_for(Some(exe)).map(|p| p.name.clone()))
+    });
     let mut choices: Vec<_> = window_choices(offers, selected)?
         .into_iter()
         .map(|(id, title)| {
-            let game = super::games::executable(&format!("hwnd={}", id.hwnd())).and_then(|exe| {
-                super::games::recognize(library, &exe)
-                    .or_else(|| settings.preset_for(Some(&exe)).map(|p| p.name.clone()))
-            });
+            let game =
+                super::games::executable(&format!("hwnd={}", id.hwnd())).and_then(&mut game_title);
             let recognized = game.is_some();
             let label = game.map_or(title, |name| format!("Game · {name}"));
             (

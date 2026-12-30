@@ -110,9 +110,18 @@ contains the video format, performance preference, AAC rate and microphone
 filter. The optional `theme` and `dashboard_hardware_acceleration` fields identify
 dashboard preferences. Configure accepts these fields inside `settings`.
 Omitted fields keep their saved values.
+The optional `replay_options` block carries the buffer minimum and the two
+additional replay actions. The first two retain their original settings fields.
 This keeps the strict `status.settings` schema readable by older dashboards.
 
 ## Capture and replay
+
+The engine registers all four replay actions. The Clip button and first
+shortcut use the active game's clip length or the global default. One run
+retains the longest of that length, the bound extra actions and the optional
+buffer minimum. A settings change updates the live retention limit. The next
+tick pins pending saves before pruning. Increasing the limit cannot restore
+segments already pruned.
 
 ### Windows
 
@@ -124,7 +133,9 @@ This keeps the strict `status.settings` schema readable by older dashboards.
    the codec and input layout. The C adapter handles [encoder options](../apps/engine/src/capture/windows/encoding.h)
    and [HDR conversion](../apps/engine/src/capture/windows/hdr.h). WASAPI supplies
    device or process-tree loopback and microphone audio. Apply [mic filtering](../apps/engine/src/capture/windows/audio/denoise.rs)
-   before mixing. See [media tools](media-tools.md) for clocks and limits.
+   before mixing. [Track order](../apps/engine/src/capture/tracks.rs) follows
+   the run settings. The save intent carries track names and recording levels
+   across recovery without executable paths. See [media tools](media-tools.md) for clocks and limits.
 3. **Save.** Pin the requested range in the [spool](../apps/engine/src/capture/spool.rs)
    before pruning. Sessions pin the same stream until stopped. The exporter
    remuxes to MP4 without re-encoding. [Recovery](../apps/engine/src/capture/recovery.rs)
@@ -149,7 +160,10 @@ This keeps the strict `status.settings` schema readable by older dashboards.
    receives BGRx video over stdin. The [audio backend](../apps/engine/src/capture/linux/audio/stream.rs)
    opens each selected device directly through libpulse and feeds stereo PCM
    over a private socket. It disables stream moves and checks the device name
-   and index before forwarding samples. Losing a device stops capture. Encoder
+   and index before forwarding samples. Losing a device stops capture.
+   [Application capture](../apps/engine/src/capture/linux/audio/applications.rs)
+   monitors individual sink inputs on their output monitors, matches local
+   process trees and writes fixed stereo slots on one clock. Encoder
    progress drives the same controller as on Windows.
 3. **Publish and drain.** FFmpeg renames complete one-second segments into the
    shared spool. H.264 uses MPEG-TS. HEVC and AV1 use fragmented MP4 with an
@@ -253,8 +267,21 @@ The media worker checks for expiry at startup and hourly. On upgrade, the first
 library open timestamps previously undated Trash entries. A disconnected
 library disables expiry in the fallback library.
 Permanent deletion journals the operation and removes only managed
-library files. Startup reconciles pending imports, captures and deletions.
+library files. An outstanding capture job protects its recording and bookmarks
+from deletion even if an earlier engine already indexed the recording.
+Startup reconciles pending imports, captures and deletions.
 [Library](../apps/engine/src/storage/mod.rs) · [Job queues](../apps/engine/src/work.rs) · [Files and backups](data-and-privacy.md)
+
+The journal fingerprints the staged output of imports, edits and screenshots.
+Recovery checks that fingerprint before accepting a published file or retrying
+deletion. New screenshots use `.part2` until publication. A legacy screenshot
+`.part` without a journal row could be either an interrupted save or a leftover
+link to a deleted image. Startup leaves it in place without indexing it.
+If a video journal insert fails, the worker can remove the file it still
+holds open. Startup leaves unindexed import and edit stages in place because
+their names alone cannot prove that they still belong to the failed save.
+Screenshot purges verify staging aliases while the PNG is still present.
+The worker credits space to the budget only after the catalog deletion commits.
 
 ### Clip editing
 
@@ -274,9 +301,37 @@ all tracks copies compatible AAC for full-length, uncapped exports. Trims and
 size limits use the selected AAC rate per track. The worker checks track layout,
 size and duration before publishing. Library saves use the import journal and
 shift retained bookmarks to the new origin. External exports and clipboard files
-omit game metadata. Only the dashboard writes to the clipboard after a request
-it initiated. [Editor](../apps/dashboard/src/app/editor.rs) ·
+omit game metadata. The dashboard handles editor copies. The recorder's
+**Clip and copy** hotkey copies the original file after indexing. The request
+is tied to one replay job in memory and never restored during recovery. [Editor](../apps/dashboard/src/app/editor.rs) ·
 [Rendering](../apps/engine/src/storage/edit.rs)
+
+### Editor audio
+
+For full-length uncapped edits, the worker can copy compatible H.264 at High
+or at Balanced up to 1080p. Copying stereo AAC requires an unchanged route and
+gain. A trim always re-encodes to avoid including audio before the selection.
+
+The MP4 tag `clipp_mix_v1` stores the optional system group, isolated source
+levels and whether each stream precedes its fader. Windows and Linux gate zero
+levels before splitting. Process selection, microphone gating and filtering
+remain upstream. An aggregate system track retains the balance of its members.
+Only separate streams following **Recording mix** are treated as isolated.
+Missing metadata means unity relative to the stored samples. Backends that
+apply gain before the split must mark those tracks as post-fader. In that case
+each slider applies the ratio between the new and recorded levels. A recorded
+zero stays silent.
+
+[Routing](../crates/protocol/src/mixer.rs) is shared by the dashboard and engine.
+Track zero supplies the original balance. Changing a source replaces that route
+with the weighted isolated tracks. Adjusted all-track exports apply the mix to
+each retained stream and mark those gains as baked in. Single-track exports drop
+the routing tag. The [preview](../apps/dashboard/src/app/editor/preview.rs)
+mutes the native player during processing, aligns a bounded queue of stereo
+samples to its video clock and changes weights at the output buffer. Device
+startup or a seek can briefly silence audio while decoding catches up.
+The [export filters](../apps/engine/src/storage/edit/audio.rs) use the same
+linear gain and soft knee above 0.9.
 
 ## Dashboard
 
@@ -329,9 +384,14 @@ On Linux the dashboard and recorder launch independent instances of the
 same AppImage so either process can exit first. A Debian installation keeps
 both binaries in `/usr/lib/clipp-rs`. The engine selects the running package
 in `latest-v2.json`, verifies its exact URL and platform-specific signature,
-and checks the staged copy again before installation. It replaces a user-owned
-AppImage by atomic rename and restores the previous file if spawning fails.
-For Debian it opens the verified package in the system installer.
+and budgets the installation copy against the destination filesystem's free
+space before stopping capture. It verifies that copy again before installation.
+For a user-owned AppImage, the engine checks both file identities around an
+atomic exchange. If spawning the update fails, the engine exchanges the
+files back when both names still match. If rollback fails, it keeps the
+backup and reports the paths it can verify, including any other displaced
+file. A recording restart failure preserves those recovery details.
+For Debian the engine opens the verified package in the system installer.
 
 On macOS both executables and the pinned media tools live in the app
 bundle. The engine selects the signed disk image for its build architecture.

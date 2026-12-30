@@ -413,7 +413,11 @@ impl Updates {
         let ((tag, json), _) = self.offer_for_action()?;
         let staged = self.staged.take().context("Verified setup is missing")?;
         self.start(Phase::Installing, 120, move |_, _| async move {
-            let result = helper::prepare(staged.dir, &tag, &json).await;
+            #[cfg(not(target_os = "linux"))]
+            let stage = staged.dir;
+            #[cfg(target_os = "linux")]
+            let stage = &staged;
+            let result = helper::prepare(stage, &tag, &json).await;
             drop(staged.locked);
             Ok(Completion::Prepared(result?))
         })

@@ -1,7 +1,7 @@
 use super::Engine;
 use crate::{storage::settings::store_settings, tray, work::MediaJob};
 use anyhow::{Context, Result, ensure};
-use clipp_protocol::{Command, Settings, Status};
+use clipp_protocol::{Command, EditOutput, GameMode, Settings, Status};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -11,6 +11,26 @@ fn local_path(path: &Path) -> Result<()> {
         "Choose a file on a local drive"
     );
     Ok(())
+}
+
+fn preset_status(capture: &mut Value, settings: &Settings, executable: Option<&Path>) {
+    let preset = settings.preset_for(executable);
+    let mode = preset.map_or(GameMode::Clips, |p| p.mode);
+    let height = preset
+        .and_then(|p| p.resolution)
+        .map_or(settings.height, |[_, height]| height);
+    let fps = preset.and_then(|p| p.fps).unwrap_or(settings.fps);
+    let seconds = preset
+        .and_then(|p| p.replay_seconds)
+        .unwrap_or(settings.replay_seconds);
+    capture["preset_mode"] = json!(mode);
+    capture["effective_replay_seconds"] = json!(seconds);
+    capture["effective_quality"] = json!(format!("{height}p · {fps} FPS"));
+    if let Some(p) = preset {
+        capture["active_preset"] = json!(p.name);
+        capture["preset_microphone"] = json!(p.microphone);
+        capture["preset_system_audio"] = json!(p.desktop_audio);
+    }
 }
 
 impl Engine {
@@ -50,20 +70,16 @@ impl Engine {
                 .used_bytes
                 .load(std::sync::atomic::Ordering::Acquire)
         );
-        let live_window = self.selected_window.as_deref().filter(|w| w.alive());
-        let (effective, mode) = super::effective(&self.settings, live_window);
-        capture["preset_mode"] = json!(mode);
-        capture["effective_replay_seconds"] = json!(effective.replay_seconds);
-        capture["effective_quality"] =
-            json!(format!("{}p · {} FPS", effective.height, effective.fps));
-        if let Some(p) = settings.preset_for(live_window.and_then(|w| w.executable.as_deref())) {
-            capture["active_preset"] = json!(p.name);
-            capture["preset_microphone"] = json!(p.microphone);
-            capture["preset_system_audio"] = json!(p.desktop_audio);
-        }
+        let executable = self
+            .selected_window
+            .as_deref()
+            .filter(|w| w.alive())
+            .and_then(|w| w.executable.as_deref());
+        preset_status(&mut capture, &settings, executable);
         Status {
             game_presets: Some(std::mem::take(&mut settings.game_presets)),
             preferences: Some(settings.preferences.take().unwrap_or_default()),
+            replay_options: Some(settings.replay_options.take().unwrap_or_default()),
             pid: std::process::id(),
             discord_game: Some(settings.discord_game.take().unwrap_or(true)),
             discord_presence: Some(settings.discord_presence.take().unwrap_or(true)),
@@ -127,6 +143,10 @@ impl Engine {
             .preferences
             .or_else(|| self.settings.preferences.clone())
             .filter(|p| *p != Default::default());
+        next.replay_options = next
+            .replay_options
+            .or_else(|| self.settings.replay_options.clone())
+            .filter(|r| *r != Default::default());
         next.recording_options = next
             .recording_options
             .or(self.settings.recording_options)
@@ -229,6 +249,9 @@ impl Engine {
             !restart || !state.recording,
             "Stop the current session before changing capture settings"
         );
+        #[cfg(windows)]
+        let shortcuts = self.tray.edit(&next)?;
+        #[cfg(not(windows))]
         self.tray.bind(&next)?;
         let apply = (|| -> Result<()> {
             let arm = restart
@@ -264,7 +287,15 @@ impl Engine {
             Ok(())
         })();
         if let Err(e) = apply {
-            let _ = self.tray.bind_saved(&self.settings);
+            #[cfg(windows)]
+            let e = match self.tray.restore(shortcuts) {
+                Ok(()) => e,
+                Err(error) => {
+                    anyhow::anyhow!("{e:#}. Could not signal shortcut restoration: {error:#}")
+                }
+            };
+            #[cfg(not(windows))]
+            let _ = self.tray.bind(&self.settings);
             if !restart {
                 return Err(e);
             }
@@ -272,8 +303,9 @@ impl Engine {
             self.collect();
             let e = super::replay::restart_failed(&self.root, &mut self.settings, e);
             if state.active && self.settings.replay_enabled {
-                let (old, _) = super::effective(&self.settings, self.selected_window.as_deref());
-                let _ = self.capture.start(&old, self.selected_window.as_deref());
+                let _ = self
+                    .capture
+                    .start(&old_capture, self.selected_window.as_deref());
             }
             return Err(e);
         }
@@ -310,6 +342,10 @@ impl Engine {
             self.game_finder = Default::default();
         }
         self.settings = next;
+        #[cfg(windows)]
+        if let Some(edit) = shortcuts {
+            edit.commit();
+        }
         // Release an automatic selection only after the new preset is saved.
         // Manually selected windows remain available for screenshots.
         self.selected_window =
@@ -402,11 +438,8 @@ impl Engine {
                 return Ok(json!({"registered":true}));
             }
             Command::Save { seconds } => {
-                ensure!(
-                    seconds > 0 && seconds <= self.replay_length(),
-                    "Replay length exceeds configured buffer"
-                );
-                self.capture.save(seconds)?;
+                // The live run validates against the shared limit, including game overrides.
+                self.capture.save(seconds, false)?;
                 self.last = "Saving replay".into();
             }
             Command::Bookmark => {
@@ -459,7 +492,7 @@ impl Engine {
                 self.last = "Finalizing session".into();
             }
             Command::Render { edit } => {
-                if let clipp_protocol::EditOutput::Export { path } = &edit.output {
+                if let EditOutput::Export { path } | EditOutput::Audio { path } = &edit.output {
                     local_path(path)?;
                 }
                 return Ok(json!({"pid": std::process::id(), "token": self.media.render(edit)?}));
@@ -487,5 +520,62 @@ impl Engine {
             }
         }
         Ok(json!({"accepted":true}))
+    }
+}
+
+#[test]
+fn preset_status_matches_capture_settings_and_keeps_raw_audio_overrides() {
+    use clipp_protocol::GamePreset;
+
+    let settings = Settings {
+        height: 1440,
+        fps: 90,
+        replay_seconds: 45,
+        game_presets: vec![
+            GamePreset {
+                executable: "first.exe".into(),
+                name: "First".into(),
+                mode: GameMode::Session,
+                fps: Some(30),
+                microphone: Some(String::new()),
+                ..Default::default()
+            },
+            GamePreset {
+                executable: "second.exe".into(),
+                name: "Second".into(),
+                mode: GameMode::Off,
+                resolution: Some([1280, 720]),
+                replay_seconds: Some(60),
+                desktop_audio: Some("device".into()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut capture = json!({});
+    preset_status(&mut capture, &settings, None);
+    assert_eq!(
+        capture,
+        json!({
+            "preset_mode": "clips", "effective_quality": "1440p · 90 FPS",
+            "effective_replay_seconds": 45
+        })
+    );
+    for preset in &settings.game_presets {
+        let mut effective = settings.clone();
+        preset.apply(&mut effective);
+        let mut capture = json!({});
+        preset_status(&mut capture, &settings, Some(&preset.executable));
+        assert_eq!(
+            capture,
+            json!({
+                "preset_mode": preset.mode,
+                "active_preset": preset.name,
+                "effective_quality": format!("{}p · {} FPS", effective.height, effective.fps),
+                "effective_replay_seconds": effective.replay_seconds,
+                "preset_microphone": preset.microphone,
+                "preset_system_audio": preset.desktop_audio
+            })
+        );
     }
 }

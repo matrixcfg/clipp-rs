@@ -2,7 +2,7 @@ use super::App;
 use crate::{
     AppPage, Dashboard,
     features::library,
-    platform::client::{Browse, Job, Page},
+    platform::client::{Browse, Job, Page, PageRequest},
 };
 use clipp_protocol::{Command, TrashAction};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, TimerMode, VecModel};
@@ -50,17 +50,18 @@ impl App {
         }
     }
 
-    pub(super) fn update_library(&mut self, ui: &Dashboard, browse: Browse, mut page: Page) {
-        if self.browse == browse {
+    pub(super) fn update_library(&mut self, ui: &Dashboard, token: u64, mut page: Page) {
+        // Back and Forward can revisit the same page before an earlier correction arrives.
+        if self.browse_token == token {
             for action in &self.pending_trash {
-                hide_pending(&mut page, action, browse.view);
+                hide_pending(&mut page, action, self.browse.view);
             }
             for clip in &mut page.clips {
                 if let Some((_, enabled)) = self.pending_favorites.get(&clip.id) {
                     clip.favorite = *enabled;
                 }
             }
-            if browse.view == AppPage::Favorites {
+            if self.browse.view == AppPage::Favorites {
                 page.clips.retain(|clip| clip.favorite);
             }
             let changed = self.page.clips != page.clips
@@ -130,12 +131,19 @@ impl App {
         if self.browse == browse {
             return true;
         }
-        if ui.get_connected() && !self.send(ui, Job::Browse(browse.clone())) {
+        // The worker remembers the last accepted view across reconnects.
+        let token = self.browse_token.wrapping_add(1);
+        let request = PageRequest {
+            token,
+            browse: browse.clone(),
+        };
+        if !self.send(ui, Job::Browse(request)) {
             return false;
         }
         ui.global::<crate::Store>()
             .set_selected_ids(Default::default());
         self.browse = browse;
+        self.browse_token = token;
         ui.set_library_ready(false);
         true
     }
@@ -295,6 +303,91 @@ fn grid_anchor_preserves_group_row_and_clamps_the_last_page() {
 }
 
 #[test]
+fn repeated_history_navigation_ignores_an_older_page_correction() -> anyhow::Result<()> {
+    use crate::platform::client::Update;
+    use std::sync::mpsc;
+
+    let ui = crate::test_dashboard()?;
+    let (tx, jobs) = mpsc::sync_channel(2);
+    let (updates, rx) = mpsc::channel();
+    let _app = super::bind_dashboard(&ui, None, tx, rx);
+    let send = |update| {
+        updates.send(update).unwrap();
+        ui.invoke_dispatch();
+    };
+    let next = || match jobs.try_recv()? {
+        Job::Browse(request) => Ok(request),
+        _ => anyhow::bail!("Expected a browse request"),
+    };
+    let reply = |token, number, has_next| {
+        send(Update::Library {
+            token,
+            page: Page {
+                number,
+                has_next,
+                ..Page::default()
+            },
+        });
+    };
+    let status: Box<clipp_protocol::Status> = serde_json::from_value(serde_json::json!({
+        "pid": 1, "settings": {}, "capture": {}, "last_event": "",
+        "library_revision": 1, "jobs": 0
+    }))?;
+    send(Update::Status(status.clone()));
+    assert!(jobs.try_recv().is_err());
+
+    ui.invoke_navigate(AppPage::Favorites);
+    send(Update::Offline("offline".into()));
+    ui.invoke_navigate(AppPage::Clips);
+    // Both requests are still queued. A rejected view must not replace All clips.
+    ui.invoke_navigate(AppPage::Games);
+    assert_eq!(ui.get_page(), AppPage::Clips);
+    let favorites = next()?;
+    assert_eq!(favorites.browse.view, AppPage::Favorites);
+    let clips = next()?;
+    assert!(clips.browse == Browse::default());
+
+    send(Update::Status(status.clone()));
+    reply(favorites.token, 0, false);
+    assert!(!ui.get_library_ready());
+    reply(clips.token, 0, true);
+    assert!(ui.get_library_ready());
+
+    ui.invoke_change_page(true);
+    reply(next()?.token, 1, false);
+    ui.invoke_navigate(AppPage::Favorites);
+    reply(next()?.token, 0, false);
+    send(Update::Offline("offline".into()));
+    ui.invoke_history_step(false);
+    let older = next()?;
+    ui.invoke_reconnect();
+    assert!(matches!(jobs.try_recv()?, Job::Connect));
+    assert!(ui.get_connecting() && ui.get_can_go_forward());
+    ui.invoke_history_step(true);
+    ui.invoke_history_step(false);
+    assert_eq!(next()?.browse.view, AppPage::Favorites);
+    let current = next()?;
+    assert!(older.browse == current.browse && current.browse.number == 1);
+
+    // Only 24 clips remained during the first reconnect. The newer read
+    // failed offline, then a 25th clip appeared before the next reconnect.
+    send(Update::Status(status.clone()));
+    reply(older.token, 0, false);
+    assert!(!ui.get_library_ready());
+    send(Update::Offline("offline".into()));
+    ui.invoke_reconnect();
+    assert!(matches!(jobs.try_recv()?, Job::Connect));
+    send(Update::Status(status));
+    reply(current.token, 1, false);
+    assert_eq!(ui.get_page_label(), "Page 2");
+    // A later correction from the current request still applies.
+    reply(current.token, 0, false);
+    assert_eq!(ui.get_page_label(), "Page 1");
+    assert!(jobs.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
 fn library_releases_distant_and_hidden_cards() -> anyhow::Result<()> {
     use std::sync::mpsc;
     let ui = crate::test_dashboard()?;
@@ -329,6 +422,49 @@ fn library_releases_distant_and_hidden_cards() -> anyhow::Result<()> {
 }
 
 #[test]
+fn dragging_a_card_suppresses_only_that_click() -> anyhow::Result<()> {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use std::sync::mpsc;
+
+    let ui = crate::test_dashboard()?;
+    ui.window().set_size(slint::LogicalSize::new(1170., 800.));
+    ui.set_clip_groups(ModelRc::new(VecModel::from(vec![crate::ClipGroup {
+        cards: ModelRc::new(VecModel::from(vec![crate::ClipCard {
+            id: "clip".into(),
+            duration: "0:30".into(),
+            ..Default::default()
+        }])),
+        ..Default::default()
+    }])));
+    ui.set_library_ready(true);
+    let store = ui.global::<crate::Store>();
+    store.set_supports_selection(true);
+    ui.show()?;
+    ui.window().take_snapshot()?;
+
+    let (drag, events) = mpsc::channel();
+    let open = drag.clone();
+    store.on_drag_card(move |_| drag.send("drag").unwrap());
+    ui.on_open_clip(move |_, _| open.send("open").unwrap());
+    let position = slint::LogicalPosition::new(410., 250.);
+    let button = PointerEventButton::Left;
+    for (distance, expected) in [(28., "drag"), (2., "open")] {
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        for dx in [distance, distance + 1., 0.] {
+            ui.window().dispatch_event(WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(position.x + dx, position.y),
+            });
+        }
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        assert_eq!(events.try_recv()?, expected);
+        assert!(events.try_recv().is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn trash_actions() -> anyhow::Result<()> {
     use std::sync::mpsc;
     let ui = crate::test_dashboard()?;
@@ -338,11 +474,10 @@ fn trash_actions() -> anyhow::Result<()> {
     ui.window().set_size(slint::LogicalSize::new(1186., 800.));
     ui.set_connected(true);
     ui.set_capture_source("Display 1".into());
-    let browse = Browse {
+    app.borrow_mut().browse = Browse {
         view: AppPage::Trash,
         ..Default::default()
     };
-    app.borrow_mut().browse = browse.clone();
     app.borrow().show_browse(&ui);
     let page = || Page {
         clips: ["Final round", "Overtime", "Match highlights"]
@@ -364,36 +499,20 @@ fn trash_actions() -> anyhow::Result<()> {
             .into(),
         ..Default::default()
     };
-    app.borrow_mut().update_library(&ui, browse.clone(), page());
+    app.borrow_mut().update_library(&ui, 0, page());
     ui.show()?;
     let snapshot = |name: &str| -> anyhow::Result<()> {
-        let frame = ui.window().take_snapshot()?;
         if let Some(dir) = std::env::var_os("CLIPP_TEST_TRASH_PNG") {
-            image::save_buffer(
-                std::path::PathBuf::from(dir).join(format!("{name}.png")),
-                frame.as_bytes(),
-                frame.width(),
-                frame.height(),
-                image::ColorType::Rgba8,
-            )?;
+            let frame = ui.window().take_snapshot()?;
+            let path = std::path::PathBuf::from(dir).join(format!("{name}.png"));
+            crate::save_snapshot(path, &frame)?;
         }
         Ok(())
     };
     snapshot("trash")?;
     let store = ui.global::<crate::Store>();
-    use slint::platform::{PointerEventButton, WindowEvent};
-    let click = |x, y| {
-        let position = slint::LogicalPosition::new(x, y);
-        let button = PointerEventButton::Left;
-        ui.window()
-            .dispatch_event(WindowEvent::PointerMoved { position });
-        ui.window()
-            .dispatch_event(WindowEvent::PointerPressed { position, button });
-        ui.window()
-            .dispatch_event(WindowEvent::PointerReleased { position, button });
-    };
-    click(280., 146.);
-    click(900., 250.);
+    ui.move_and_click(280., 146.);
+    ui.move_and_click(900., 250.);
     assert_eq!(store.get_selected_ids().row_count(), 2);
     snapshot("selection")?;
     store.invoke_trash_selection();
@@ -409,13 +528,13 @@ fn trash_actions() -> anyhow::Result<()> {
     };
     assert_eq!(count(), 1);
     // A stale read cannot resurrect the cards. A rejected operation must.
-    app.borrow_mut().update_library(&ui, browse.clone(), page());
+    app.borrow_mut().update_library(&ui, 0, page());
     assert_eq!(count(), 1);
     updates
         .send(crate::platform::client::Update::TrashSettled(1))
         .unwrap();
     ui.invoke_dispatch();
-    app.borrow_mut().update_library(&ui, browse, page());
+    app.borrow_mut().update_library(&ui, 0, page());
     assert_eq!(count(), 3);
     app.borrow_mut().apply_trash(&ui, TrashAction::Empty);
     assert_eq!(count(), 0);
@@ -425,8 +544,7 @@ fn trash_actions() -> anyhow::Result<()> {
         clip.trashed = false;
     }
     app.borrow_mut().browse = Browse::default();
-    app.borrow_mut()
-        .update_library(&ui, Browse::default(), live);
+    app.borrow_mut().update_library(&ui, 0, live);
     store.invoke_trash_card("Overtime".into());
     assert_eq!(count(), 2);
     drop(jobs);

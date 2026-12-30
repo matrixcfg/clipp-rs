@@ -18,16 +18,31 @@ use std::{fs, path::PathBuf, sync::mpsc, time::Duration};
 
 pub(crate) enum Event {
     Request(Box<Command>, Reply),
+    #[cfg(windows)]
+    PendingHotkey(Box<Event>, std::sync::Arc<std::sync::OnceLock<bool>>),
     Save,
     SaveAndBookmark,
-    AlternateReplay,
     QuickPreview(Option<String>),
+    SaveAndCopy,
+    AlternateReplay(usize),
     Toggle,
     Bookmark,
     Screenshot,
     Quit,
     Notice(String),
     Updated(Box<Result<updates::Completion>>),
+}
+
+#[cfg(windows)]
+impl Event {
+    // The controller finishes the settings request before reading the next
+    // event. Keep the original queue position without waiting on the tray.
+    pub(crate) fn committed(self) -> Option<Self> {
+        match self {
+            Self::PendingHotkey(event, saved) => (saved.get() == Some(&true)).then_some(*event),
+            event => Some(event),
+        }
+    }
 }
 
 fn shared_capture_key(
@@ -162,9 +177,9 @@ impl Engine {
         let mut saved = true;
         for event in self.capture.poll() {
             match event {
-                CaptureEvent::Completed { path, kind } => {
+                CaptureEvent::Completed { path, kind, copy } => {
                     self.recording_sound();
-                    if let Err(e) = self.media.enqueue(MediaJob::Recording(path, kind)) {
+                    if let Err(e) = self.media.enqueue(MediaJob::Recording(path, kind, copy)) {
                         self.media.rescan();
                         self.note(format!(
                             "{e}. Saved file will be indexed in the background."
@@ -218,7 +233,8 @@ pub(crate) fn run() -> Result<()> {
     let (events, rx) = mpsc::sync_channel(32);
     let tray = tray::spawn(events.clone())?;
     let (mut settings, source_notice) = restore_settings(&root)?;
-    let prefs = settings.preferences.clone().unwrap_or_default();
+    let defaults = clipp_protocol::Preferences::default();
+    let prefs = settings.preferences.as_ref().unwrap_or(&defaults);
     let mut storage_notice = None;
     let library_root = match prefs.library_folder.as_deref() {
         Some(folder) if folder.is_dir() => {
@@ -339,6 +355,10 @@ pub(crate) fn run() -> Result<()> {
         } else {
             rx.recv()?
         };
+        #[cfg(windows)]
+        let Some(event) = event.committed() else {
+            continue;
+        };
         match event {
             Event::Quit => break,
             Event::QuickPreview(activation_token) => {
@@ -377,6 +397,10 @@ pub(crate) fn run() -> Result<()> {
                     let _ = reply.send(result);
                 }
             }
+            Event::SaveAndCopy => match engine.capture.save(engine.replay_length(), true) {
+                Ok(()) => engine.last = "Saving replay".into(),
+                Err(e) => engine.note(format!("Recorder error: {e:#}")),
+            },
             Event::SaveAndBookmark => {
                 let message =
                     shared_capture_key(state.recording, engine.replay_length(), |command| {
@@ -385,21 +409,17 @@ pub(crate) fn run() -> Result<()> {
                 engine.note(message);
             }
             action => {
-                let save = Command::Save {
-                    seconds: engine.replay_length(),
-                };
                 let result = match action {
-                    Event::Save => engine.command(save),
-                    Event::AlternateReplay => engine
-                        .capture
-                        .save(
-                            engine
-                                .settings
-                                .preferences
-                                .as_ref()
-                                .map_or(0, |p| p.alternate_seconds),
-                        )
-                        .map(|_| serde_json::Value::Null),
+                    Event::Save => engine.command(Command::Save {
+                        seconds: engine.replay_length(),
+                    }),
+                    Event::AlternateReplay(index) => {
+                        let (key, seconds) = engine.settings.alternate_replays()[index];
+                        if key.trim().is_empty() {
+                            continue;
+                        }
+                        engine.command(Command::Save { seconds })
+                    }
                     Event::Bookmark => engine.command(Command::Bookmark),
                     Event::Screenshot => engine.command(Command::Screenshot {
                         expected_target: None,
@@ -433,6 +453,20 @@ pub(crate) fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_recovery_details_survive_recording_restart_failure() -> Result<()> {
+        updates::resume_after_failure(Ok(()), || panic!("restart after successful update"))?;
+        let update = anyhow::anyhow!("Previous AppImage at backup").context("Rollback failed");
+        let error = updates::resume_after_failure(Err(update), || {
+            Err(anyhow::anyhow!("source lost").context("Replay paused"))
+        })
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("Rollback failed: Previous AppImage at backup"));
+        assert!(message.contains("Replay paused: source lost"));
+        Ok(())
+    }
 
     #[test]
     fn shared_key_reports_each_requested_action() {

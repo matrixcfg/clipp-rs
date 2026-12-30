@@ -1,4 +1,5 @@
 mod audio;
+pub(in crate::capture) use audio::Game;
 pub(crate) mod display;
 mod encoding;
 mod frame;
@@ -8,7 +9,7 @@ mod pixels;
 mod portal;
 pub(crate) mod screenshot;
 mod target;
-mod x11;
+pub(super) mod x11;
 
 use anyhow::{Result, ensure};
 use clipp_protocol::{Settings, Sources};
@@ -28,8 +29,9 @@ pub(crate) fn replay_policy() -> super::ReplayPolicy {
     }
 }
 
-pub(crate) fn can_resume_auto_game(_selection: Option<&Binding>) -> bool {
-    true
+pub(crate) fn can_resume_auto_game(selection: Option<&Binding>) -> bool {
+    // Wayland uses portal grants and never selects an X11 game.
+    crate::linux::wayland() || target::game_ended(selection, x11::current_ticket)
 }
 
 pub(super) fn sources(
@@ -39,19 +41,19 @@ pub(super) fn sources(
     settings: &Settings,
 ) -> Result<Sources> {
     let targets = target::targets(offers, root, settings)?;
-    let (desktop_audio, microphones) = audio::choices();
+    let (desktop_audio, microphones, audio_applications) = audio::choices();
     Ok(Sources {
         targets,
         desktop_audio,
         microphones,
-        audio_applications: Vec::new(),
+        audio_applications,
     })
 }
 
 // Keep source selection fixed across hardware and software encoder attempts.
 pub(super) struct Prepared {
     pub(super) video: Arc<Input>,
-    audio: audio::Inputs,
+    pub(in crate::capture) audio: audio::Inputs,
 }
 
 pub(super) fn prepare(

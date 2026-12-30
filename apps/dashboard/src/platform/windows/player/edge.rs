@@ -31,19 +31,41 @@ impl OverlayCutout {
 // Render only a narrow rim. Leave the middle empty for the real controls.
 // The bitmap is symmetric, so the bottom-up GDI scan order is immaterial.
 fn rim(width: i32, height: i32, radius: f32, color: slint::Color) -> Vec<[u8; 4]> {
-    let mut pixels = vec![[0; 4]; (width * height) as usize];
-    for y in 0..height {
-        let dy = radius - y.min(height - 1 - y) as f32 - 0.5;
-        for x in 0..width {
-            let dx = radius - x.min(width - 1 - x) as f32 - 0.5;
+    const BAND: usize = INSET as usize + 2;
+    let (width, height) = (width as usize, height as usize);
+    let mut pixels = vec![[0; 4]; width * height];
+    let opaque = [color.blue(), color.green(), color.red(), 255];
+
+    // Outside the corners, distance is just the distance to the nearest side.
+    // Include the full band in the corner calculation when the radius is small.
+    let extent = (radius.ceil() as usize).max(BAND);
+    let corner_width = extent.min(width.div_ceil(2));
+    let corner_height = extent.min(height.div_ceil(2));
+    for y in 0..corner_height {
+        let start = y * width;
+        let row = &mut pixels[start..start + width];
+        if y < BAND && width > 2 * corner_width {
+            row[corner_width..width - corner_width].fill(opaque);
+        }
+        let dy = radius - y as f32 - 0.5;
+        for x in 0..corner_width {
+            let dx = radius - x as f32 - 0.5;
             let distance = dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - radius;
-            if distance > 0.5 || distance < -(INSET as f32 + 2.) {
+            if distance > 0.5 || distance < -(BAND as f32) {
                 continue;
             }
             let coverage = (0.5 - distance).clamp(0., 1.);
-            pixels[(y * width + x) as usize] = [color.blue(), color.green(), color.red(), 255]
-                .map(|channel| (channel as f32 * coverage).round() as u8);
+            let pixel = opaque.map(|channel| (channel as f32 * coverage).round() as u8);
+            row[x] = pixel;
+            row[width - 1 - x] = pixel;
         }
+        pixels.copy_within(start..start + width, (height - 1 - y) * width);
+    }
+    let side = BAND.min(width);
+    for y in corner_height..height - corner_height {
+        let row = &mut pixels[y * width..(y + 1) * width];
+        row[..side].fill(opaque);
+        row[width - side..].fill(opaque);
     }
     pixels
 }
@@ -132,6 +154,42 @@ pub(super) fn create(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rim_matches_per_pixel_coverage_even_when_corners_meet() {
+        let color = slint::Color::from_argb_u8(91, 13, 61, 242);
+        for (width, height, radius) in [
+            (5, 5, 2.5),
+            (6, 21, 3.),
+            (19, 7, 3.5),
+            (9, 9, 4.),
+            (21, 17, 8.5),
+            (59, 93, 10.5),
+            (825, 60, 30.),
+        ] {
+            let pixels = rim(width, height, radius, color);
+            assert_eq!(pixels.len(), (width * height) as usize);
+            for y in 0..height {
+                let dy = radius - y.min(height - 1 - y) as f32 - 0.5;
+                for x in 0..width {
+                    let dx = radius - x.min(width - 1 - x) as f32 - 0.5;
+                    let distance = dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - radius;
+                    let coverage = if distance < -(INSET as f32 + 2.) {
+                        0.
+                    } else {
+                        (0.5 - distance).clamp(0., 1.)
+                    };
+                    let expected =
+                        [242, 61, 13, 255].map(|channel| (channel as f32 * coverage).round() as u8);
+                    assert_eq!(
+                        pixels[(y * width + x) as usize],
+                        expected,
+                        "{width}x{height} r={radius} at ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn pill_blends_only_the_outer_curve_and_leaves_controls_uncovered() {

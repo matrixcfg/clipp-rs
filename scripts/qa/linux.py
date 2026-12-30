@@ -1,5 +1,8 @@
 """Run through scripts/test-linux.sh, never on a user's display."""
 
+if not __debug__:
+    raise SystemExit("Linux QA requires assertions. Disable PYTHONOPTIMIZE and run without -O.")
+
 from contextlib import contextmanager
 import fcntl
 import json
@@ -11,7 +14,10 @@ import subprocess as sp
 import sys
 import time
 
-from linux_audio import check_disconnect, check_monitor_rejected, check_tracks, private_audio
+from linux_audio import (
+    CHAT_TONES, MUSIC_TONE, check_app_tracks, check_disconnect, check_monitor_rejected,
+    check_tracks, private_audio, tone,
+)
 
 if os.environ.get("CLIPP_SCOPE") != "linux-smoke" or Path.home() / "run" != Path(os.environ["XDG_RUNTIME_DIR"]):
     sys.exit("Use scripts/test-linux.sh to create the isolated session")
@@ -86,16 +92,9 @@ def check_missing_display_at_startup():
     # A previous login selected a RandR monitor named "missing".
     path.write_text(json.dumps({**saved, "target": "display:x11:bWlzc2luZw",
                                 "replay_enabled": True, "microphone": "", "desktop_audio": ""}))
-    with sp.Popen([engine, "--background"]) as child:
-        try:
-            state = wait_for(lambda: recorder_ready(child), "Recorder did not start")
-            assert not state["capture"]["active"] and not state["settings"]["replay_enabled"]
-            assert not json.loads(path.read_text())["replay_enabled"]
-            command("quit")
-            assert child.wait(timeout=10) == 0
-        finally:
-            if child.poll() is None:
-                child.terminate()
+    with recorder() as state:
+        assert not state["capture"]["active"] and not state["settings"]["replay_enabled"]
+        assert not json.loads(path.read_text())["replay_enabled"]
     print("A missing display at startup leaves Replay off on disk")
 
 
@@ -175,8 +174,9 @@ def check_desktop_change():
     print("Saved Replay stays on the desktop that selected the display")
 
 
-def media(pattern):
-    return wait_for(lambda: next(library.rglob(pattern), None), f"Missing {pattern}")
+def media(pattern, before=()):
+    return wait_for(lambda: next((p for p in library.rglob(pattern) if p not in before), None),
+                    f"Missing {pattern}")
 
 
 def probe(path):
@@ -197,9 +197,7 @@ def check_window_cursor(settings, baseline):
     def snapshot():
         before = set(library.rglob("Screenshot-*.png"))
         command("screenshot")
-        image = wait_for(lambda: next(iter(set(library.rglob("Screenshot-*.png")) - before), None),
-                         "Missing window screenshot")
-        return cursor_pixels(image)
+        return cursor_pixels(media("Screenshot-*.png", before))
 
     def frames():
         return command("status")["capture"]["frames"]
@@ -310,11 +308,48 @@ def check_quick_preview(clip):
     print("Quick Clip Preview opened and closed during recording with the dashboard closed")
 
 
+def check_applications(mic):
+    chat, music = [shutil.copy(shutil.which("pacat"), Path.home() / name) for name in ("Chat", "Music")]
+    settings = dict(target="display:0", width=640, height=360, fps=30, replay_enabled=True,
+                    encoder="software", desktop_audio="clipp:apps", microphone=mic,
+                    preferences=dict(separate_tracks="per_application", game_volume=100,
+                                     applications=[dict(executable=str(chat), volume=50),
+                                                   dict(executable=str(music), volume=100)]))
+    previous = set(library.rglob("Clip-*.mp4"))
+    with tone("test", CHAT_TONES[0], chat):
+        with tone("test", MUSIC_TONE, music):
+            def discovered():
+                sources = command("sources")
+                return {str(chat), str(music)} <= {a["id"] for a in sources["audio_applications"]}
+            wait_for(discovered, "Application picker missed a playback stream")
+            command("configure", settings=settings)
+            time.sleep(2)
+        # A second stream from the same app plays only short notifications.
+        for _ in range(3):
+            time.sleep(0.32)
+            with tone("test", CHAT_TONES[1], chat):
+                time.sleep(0.18)
+        with tone("test", MUSIC_TONE, music):
+            time.sleep(2)
+            command("save", seconds=8)
+            command("configure", settings={**settings, "replay_enabled": False})
+    video = media("Clip-*.mp4", previous)
+    check_app_tracks(video, probe(video), mic, True)
+    target = Path.home() / "trim.mp4"
+    command("render", edit=dict(id=video.stem, start_us=250000, end_us=4750000, audio="all",
+                                 quality="balanced", limit_mb=4, output=dict(export=dict(path=str(target)))))
+    wait_for(target.exists, "Missing multitrack trim")
+    check_app_tracks(target, probe(target), mic, False)
+
+
 def exercise():
     app = sp.Popen([engine, "--background"] if engine_only else [dashboard, "--software-rendering"])
     try:
         wait_for(lambda: (runtime / "engine-v1.sock").is_socket(), "Engine did not start")
         assert Path(command("status")["capture"]["library_folder"]) == library
+        if os.environ.get("CLIPP_TEST_PULSE_CONFIG"):
+            check_applications("")
+            return
         if not engine_only:
             wait_for(lambda: (runtime / "dashboard.sock").is_socket(), "Dashboard did not start")
             sp.run([dashboard], check=True, timeout=15)
@@ -350,11 +385,17 @@ def exercise():
         time.sleep(2)
         command("stop_session")
         check_disconnect(command, settings, wait_for)
-        for video in [media("Clip-*.mp4"), media("Session-*.mp4")]:
+        for kind in ("Clip", "Session"):
+            video = media(f"{kind}-*.mp4")
             streams = probe(video)
             assert [s["codec_name"] for s in streams] == ["h264", "aac", "aac", "aac"], streams
-            assert float(streams[0]["duration"]) > 0.9
+            duration = float(streams[0]["duration"])
+            assert duration > 0.9
             assert (streams[0]["width"], streams[0]["height"]) == (640, 360)
+            if kind == "Session":
+                marks = json.loads(video.with_suffix(".bookmarks.json").read_text())["timestamps_ms"]
+                assert isinstance(marks, list) and len(marks) == 1, marks
+                assert type(marks[0]) is int and 0 < marks[0] < duration * 1000, (marks, duration)
             check_tracks(video)
 
         # A single live input still exports all three tracks. Exercise the
@@ -368,11 +409,8 @@ def exercise():
             wait_for(replay, "Single input stalled")
             previous = set(library.rglob("Clip-*.mp4"))
             command("save", seconds=2)
-            clip = wait_for(lambda: next(iter(set(library.rglob("Clip-*.mp4")) - previous), None),
-                            "Missing single-input clip")
-            check_tracks(clip, off)
+            check_tracks(media("Clip-*.mp4", previous), off)
         command("configure", settings=settings)
-        assert json.loads(media("Session-*.bookmarks.json").read_text())
         check_source_switches(settings)
 
         with sp.Popen(["xmessage", "-borderwidth", "0", "-geometry", "480x320+400+240",
@@ -416,6 +454,7 @@ def exercise():
         assert all(t["id"] != settings["target"] for t in command("sources")["targets"])
         print("Replay, session, bookmark, audio tracks and XComposite passed")
         check_game_presets()
+        check_applications("mic")
     finally:
         endpoint = runtime / "engine-v1.sock"
         if endpoint.is_socket():
@@ -427,20 +466,43 @@ def exercise():
                 reply = command("quit")
                 assert reply["accepted"]
                 wait_for(lambda: not endpoint.exists(), "Stale recorder socket", timeout=2)
-            def stopped():
-                with (runtime / "engine-v1.lock").open() as lock:
+            # The command server releases its socket before the recorder finishes
+            # draining media. A second launch exits successfully while this lock is held.
+            def released(path):
+                with path.open() as lock:
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         return True
                     except BlockingIOError:
                         return False
-            wait_for(stopped, "Engine did not stop")
+            wait_for(lambda: released(runtime / "engine-v1.lock"), "Engine did not release IPC")
+            wait_for(lambda: released(library / "engine.lock"), "Engine did not release the library")
             if engine_only:
                 assert app.wait(timeout=10) == 0
         if app.poll() is None:
             app.terminate()
             app.wait(timeout=10)
 
+
+if config := os.environ.get("CLIPP_TEST_PULSE_CONFIG"):
+    assert engine_only
+    pulse = Path(os.environ["XDG_RUNTIME_DIR"]) / "pulse"
+    os.environ.update(PULSE_RUNTIME_PATH=str(pulse), PULSE_SERVER=f"unix:{pulse}/native")
+    with sp.Popen(["pipewire"]) as core:
+        try:
+            wait_for(lambda: (pulse.parent / "pipewire-0").is_socket(), "No private PipeWire server")
+            with sp.Popen(["wireplumber"]) as policy, sp.Popen(["pipewire", "-c", config]) as server:
+                try:
+                    wait_for(lambda: (pulse / "native").is_socket(), "No private PipeWire-Pulse server")
+                    sp.run(["pactl", "load-module", "module-null-sink", "sink_name=test"], check=True)
+                    with tone("test", 400):
+                        exercise()
+                finally:
+                    server.terminate()
+                    policy.terminate()
+        finally:
+            core.terminate()
+    sys.exit(0)
 
 audio = ["pulseaudio", "--daemonize=no", "--use-pid-file=no", "--exit-idle-time=-1",
          "--log-level=error", "-n", "-L", "module-native-protocol-unix",

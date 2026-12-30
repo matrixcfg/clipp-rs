@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
 use ashpd::wire::{OwnedObjectPath, as_variant::to_owned_variant};
 use futures_util::StreamExt;
-use std::sync::mpsc::SyncSender;
+use std::{fmt::Write, sync::mpsc::SyncSender};
 use tokio::sync::watch;
 
 fn trigger(chord: Chord) -> String {
@@ -21,7 +21,7 @@ fn trigger(chord: Chord) -> String {
     }
     match chord.trigger {
         Trigger::Key(key) => name.push(char::from(key.to_ascii_lowercase())),
-        Trigger::Function(n) => name.push_str(&format!("F{n}")),
+        Trigger::Function(n) => write!(name, "F{n}").unwrap(),
     }
     name
 }
@@ -142,7 +142,11 @@ mod tests {
         let mut keys = Keys::default();
         keys[1] = chord("Alt+F7").unwrap();
         keys[4] = chord("F7").unwrap();
-        keys[6] = chord("Ctrl+Alt+P").unwrap();
+        keys[5] = chord("Shift+F8").unwrap();
+        keys[6] = chord("Ctrl+F8").unwrap();
+        keys[7] = chord("Alt+F8").unwrap();
+        keys[8] = chord("Ctrl+Shift+F8").unwrap();
+        keys[9] = chord("Ctrl+Alt+P").unwrap();
         assert_eq!(trigger(keys[1].unwrap()), "ALT+F7");
         let mut bindings = Bindings {
             session: "/current".try_into().unwrap(),
@@ -165,6 +169,21 @@ mod tests {
             bindings.activation("/current", "preview"),
             Some(Event::QuickPreview(None))
         ));
+        bindings.update(
+            "/current",
+            ["alternate", "third", "fourth", "clip-copy"].into_iter(),
+        );
+        assert!(matches!(
+            bindings.activation("/current", "clip-copy"),
+            Some(Event::SaveAndCopy)
+        ));
+        for (index, id) in ["alternate", "third", "fourth"].into_iter().enumerate() {
+            assert!(
+                matches!(bindings.activation("/current", id), Some(Event::AlternateReplay(slot)) if slot == index)
+            );
+        }
+        bindings.update("/current", ["screenshot"].into_iter());
+        assert!(bindings.activation("/current", "fourth").is_none());
         assert!(bindings.activation("/current", "session").is_none());
         assert!(matches!(
             bindings.activation("/current", "screenshot"),

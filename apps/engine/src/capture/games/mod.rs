@@ -65,6 +65,20 @@ pub(crate) fn recognize(root: &Path, exe: &Path) -> Option<String> {
     identify(root, exe, None).map(|(name, _)| name)
 }
 
+// One source list shares game labels, including misses, but never window identities.
+// OsString keeps the exact spelling even where Path equality folds separators or ".".
+pub(super) fn source_titles(
+    mut resolve: impl FnMut(&Path) -> Option<String>,
+) -> impl FnMut(PathBuf) -> Option<String> {
+    let mut titles = HashMap::new();
+    move |exe| {
+        titles
+            .entry(exe.into_os_string())
+            .or_insert_with_key(|key| resolve(Path::new(key)))
+            .clone()
+    }
+}
+
 pub(super) fn automatic_candidate(
     root: &Path,
     settings: &clipp_protocol::Settings,
@@ -280,6 +294,55 @@ mod tests {
     }
 
     #[test]
+    fn source_titles_share_hits_and_misses_only_for_exact_paths() {
+        #[cfg(windows)]
+        let invalid =
+            <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0xd800]);
+        #[cfg(unix)]
+        let invalid = <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(vec![0xff]);
+        let paths = [
+            PathBuf::from("bin/Pilot.exe"),
+            PathBuf::from("other/Pilot.exe"),
+            PathBuf::from("bin/pilot.exe"),
+            PathBuf::from("bin/./Pilot.exe"),
+            PathBuf::from("link/../bin/Pilot.exe"),
+            PathBuf::from(invalid.to_string_lossy().as_ref()),
+            PathBuf::from(invalid),
+        ];
+        let mut calls = 0;
+        {
+            let mut title = source_titles(|exe| {
+                calls += 1;
+                (exe != Path::new("Tool.exe")).then(|| calls.to_string())
+            });
+            for _ in 0..2 {
+                for (i, path) in paths.iter().enumerate() {
+                    assert_eq!(title(path.clone()), Some((i + 1).to_string()));
+                }
+                assert_eq!(title("Tool.exe".into()), None);
+            }
+        }
+        assert_eq!(calls, paths.len() + 1);
+    }
+
+    #[test]
+    fn a_new_source_list_sees_registration_changes() {
+        let scope = tempfile::tempdir().unwrap();
+        let root = scope.path();
+        let exe = root.join("Pilot.exe");
+        fs::write(&exe, []).unwrap();
+        let list = || {
+            let mut title = source_titles(|path| recognize(root, path));
+            title(exe.clone())
+        };
+        assert_eq!(list(), None);
+        register(root, &exe, "Pilot").unwrap();
+        assert_eq!(list().as_deref(), Some("Pilot"));
+        register(root, &exe, "New name").unwrap();
+        assert_eq!(list().as_deref(), Some("New name"));
+    }
+
+    #[test]
     fn automatic_capture_respects_presets_without_hiding_registered_games() {
         use clipp_protocol::{GameMode, GamePreset, Settings};
 
@@ -341,7 +404,10 @@ mod tests {
         fs::create_dir_all(&install).unwrap();
         fs::write(
             install.join("goggame-1.info"),
-            br#"{"name":"Sky Pilot","playTasks":[{"isPrimary":true,"path":"Game.exe"}]}"#,
+            br#"{"name":"Sky Pilot","playTasks":[
+                {"isPrimary":true,"path":"Game.exe"},
+                {"isPrimary":true,"path":"Game-Win64-Shipping.exe"}
+            ]}"#,
         )
         .unwrap();
         assert_eq!(

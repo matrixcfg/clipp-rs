@@ -103,6 +103,42 @@ fn dashboard_acceleration_is_off_for_old_settings_and_survives_a_restart() -> Re
 }
 
 #[test]
+fn legacy_replay_keys_and_custom_lengths_survive_upgrades_and_clears() -> Result<()> {
+    for (primary, second) in [("", ""), ("Ctrl+K", "Shift+F8")] {
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join("settings.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "save_hotkey": primary, "replay_seconds": 37,
+                "preferences": { "alternate_key": second, "alternate_seconds": 93 }
+            }))?,
+        )?;
+        let mut settings = load_settings(dir.path())?;
+        assert_eq!(
+            (settings.save_hotkey.as_str(), settings.replay_seconds),
+            (primary, 37)
+        );
+        assert_eq!(
+            settings.alternate_replays(),
+            [(second, 93), ("", 300), ("", 600)]
+        );
+        let options = settings.replay_options.get_or_insert_default();
+        options.buffer_seconds = Some(149);
+        options.extra[0].seconds = 365;
+        options.extra[0].key = "Ctrl+F8".into();
+        options.extra[1].key = "Alt+F8".into();
+        store_settings(dir.path(), &settings)?;
+        assert_eq!(load_settings(dir.path())?, settings);
+        settings.replay_options.as_mut().unwrap().extra[1]
+            .key
+            .clear();
+        store_settings(dir.path(), &settings)?;
+        assert_eq!(load_settings(dir.path())?.replay_buffer_seconds(), 365);
+    }
+    Ok(())
+}
+
+#[test]
 fn theme_survives_a_restart_and_can_be_reset() -> Result<()> {
     use clipp_protocol::AppTheme;
 

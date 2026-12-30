@@ -16,11 +16,52 @@ use windows::Win32::{
         },
         WindowsAndMessaging::{
             IDNO, IDOK, IDYES, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING, MB_OKCANCEL,
-            MB_YESNO, MB_YESNOCANCEL, MessageBoxW,
+            MB_YESNO, MB_YESNOCANCEL, MESSAGEBOX_RESULT, MessageBoxW,
         },
     },
 };
 use windows::core::{PCWSTR, w};
+
+fn file_data(path: &Path) -> Result<windows::Win32::System::Com::IDataObject> {
+    use windows::Win32::UI::Shell::{BHID_DataObject, SHCreateItemFromParsingName};
+    let path = wide(path.as_os_str());
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None)?;
+        Ok(item.BindToHandler(None, &BHID_DataObject)?)
+    }
+}
+
+pub fn drag_file(ui: &Dashboard, path: &Path) -> Result<()> {
+    use slint::ComponentHandle;
+    use windows::Win32::{
+        System::Ole::DROPEFFECT_COPY,
+        UI::{
+            Input::KeyboardAndMouse::{GetCapture, ReleaseCapture},
+            Shell::SHDoDragDrop,
+        },
+    };
+    let data = file_data(path)?;
+    let weak = ui.as_weak();
+    // Let Slint paint the source before entering the shell's drag loop.
+    slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let Ok(window) = hwnd(&ui) else { return };
+        let result = unsafe {
+            if GetCapture() != window {
+                return;
+            }
+            let _ = ReleaseCapture();
+            SHDoDragDrop(Some(window), &data, None, DROPEFFECT_COPY)
+        };
+        // The shell consumed the button release.
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerExited);
+        if result.is_err() {
+            crate::app::message(&ui, "Couldn’t drag the file. Try again.");
+        }
+    });
+    Ok(())
+}
 
 pub fn game_executable(ui: &Dashboard) -> Result<Option<PathBuf>> {
     pick_path(ui, false)
@@ -79,22 +120,24 @@ fn shell_path(item: &IShellItem) -> Result<PathBuf> {
     }
 }
 
+fn message_box_result(button: MESSAGEBOX_RESULT) -> windows::core::Result<MESSAGEBOX_RESULT> {
+    if button.0 == 0 {
+        return Err(windows::core::Error::from_thread());
+    }
+    Ok(button)
+}
+
 pub fn export_destination(
     ui: &Dashboard,
     export_name: &OsStr,
-    screenshot: bool,
+    ext: &str,
 ) -> Result<Option<PathBuf>> {
     let owner = hwnd(ui)?;
-    let (title, label, pattern, extension) = if screenshot {
-        (
-            w!("Export screenshot"),
-            w!("PNG image"),
-            w!("*.png"),
-            w!("png"),
-        )
-    } else {
-        (w!("Export clip"), w!("MP4 video"), w!("*.mp4"), w!("mp4"))
-    };
+    let (title, label) = crate::platform::export_filter(ext)?;
+    let title = wide(OsStr::new(title));
+    let label = wide(OsStr::new(label));
+    let pattern = wide(OsStr::new(&format!("*.{ext}")));
+    let extension = wide(OsStr::new(ext));
     let mut folder: Option<IShellItem> = None;
     let mut name = wide(export_name);
     loop {
@@ -107,11 +150,11 @@ pub fn export_destination(
                 FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST | FOS_STRICTFILETYPES,
             )?;
             dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
-                pszName: label,
-                pszSpec: pattern,
+                pszName: PCWSTR(label.as_ptr()),
+                pszSpec: PCWSTR(pattern.as_ptr()),
             }])?;
-            dialog.SetDefaultExtension(extension)?;
-            dialog.SetTitle(title)?;
+            dialog.SetDefaultExtension(PCWSTR(extension.as_ptr()))?;
+            dialog.SetTitle(PCWSTR(title.as_ptr()))?;
             if let Some(folder) = &folder {
                 dialog.SetFolder(folder)?;
             }
@@ -131,14 +174,14 @@ pub fn export_destination(
             "A file with that name already exists.\n\nSave a copy as \"{}\"?\n\nChoose No to enter a different name.",
             filename.to_string_lossy()
         )));
-        match unsafe {
+        match message_box_result(unsafe {
             MessageBoxW(
                 Some(owner),
                 PCWSTR(prompt.as_ptr()),
-                title,
+                PCWSTR(title.as_ptr()),
                 MB_YESNOCANCEL | MB_ICONINFORMATION,
             )
-        } {
+        })? {
             IDYES => return Ok(Some(copy)),
             IDNO => {
                 folder = Some(unsafe { item.GetParent()? });
@@ -182,7 +225,7 @@ pub fn confirm_delete(ui: &Dashboard, title: &str, screenshot: bool) -> Result<b
             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
         )
     };
-    Ok(selected == IDYES)
+    Ok(message_box_result(selected)? == IDYES)
 }
 
 pub fn confirm_trash(ui: &Dashboard, all: bool, count: usize) -> Result<bool> {
@@ -226,12 +269,27 @@ fn confirm(ui: &Dashboard, title: PCWSTR, text: PCWSTR) -> Result<bool> {
             MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
         )
     };
-    Ok(selected == IDOK)
+    Ok(message_box_result(selected)? == IDOK)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_box_distinguishes_failure_from_button_clicks() {
+        use windows::Win32::{
+            Foundation::{ERROR_ACCESS_DENIED, SetLastError},
+            UI::WindowsAndMessaging::IDCANCEL,
+        };
+
+        unsafe { SetLastError(ERROR_ACCESS_DENIED) };
+        let error = message_box_result(MESSAGEBOX_RESULT(0)).unwrap_err();
+        assert_eq!(error.code(), ERROR_ACCESS_DENIED.to_hresult());
+        for button in [IDYES, IDNO, IDOK, IDCANCEL] {
+            assert_eq!(message_box_result(button).unwrap(), button);
+        }
+    }
 
     #[test]
     fn suggests_the_first_available_copy_without_writing_anything() -> Result<()> {

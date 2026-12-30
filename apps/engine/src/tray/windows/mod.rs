@@ -1,26 +1,30 @@
-use super::{Chord, Keys, Trigger, bindings};
+use super::{Chord, Keys, SLOT_COUNT, Trigger, bindings};
+mod commands;
 mod menu;
 
 use crate::runtime::Event;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, bail};
+use commands::{BindingChange, Command, Commands};
 use std::{
     cell::Cell,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::{null, null_mut},
     sync::{
         Arc, Mutex,
         mpsc::{self, SyncSender},
     },
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
-    System::LibraryLoader::GetModuleHandleW,
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject},
+    },
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
 const TRAY: u32 = WM_APP + 10;
-const BIND: u32 = WM_APP + 11;
-const FINISHED: u32 = WM_APP + 12;
-const NOTICE: u32 = WM_APP + 13;
 const SHOW_MENU: u32 = WM_APP + 14;
 const RESTORE_ICON: u32 = WM_APP + 15;
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
@@ -79,23 +83,157 @@ fn native(chord: Chord) -> (u32, u32) {
     };
     (mods, key)
 }
-fn register(hwnd: HWND, keys: Keys) -> Result<()> {
-    for (i, key) in keys.into_iter().enumerate() {
-        if let Some((mods, k)) = key.map(native)
-            && unsafe { RegisterHotKey(hwnd, i as i32 + 1, mods, k) } == 0
-        {
-            for j in 0..i {
-                unsafe {
-                    UnregisterHotKey(hwnd, j as i32 + 1);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Hotkeys {
+    keys: Keys,
+    generations: [u16; SLOT_COUNT],
+    revision: u64,
+    changes_since_drain: u16,
+}
+
+impl Hotkeys {
+    fn new(keys: Keys) -> Self {
+        Self {
+            keys,
+            generations: [0; SLOT_COUNT],
+            revision: 0,
+            changes_since_drain: 0,
+        }
+    }
+
+    fn id(&self, slot: usize) -> i32 {
+        (usize::from(self.generations[slot]) * self.keys.len() + slot + 1) as i32
+    }
+
+    fn edit(&self, keys: Keys) -> Option<(Self, Self)> {
+        // Each action has its own sequence of IDs. Reserve two steps for
+        // changed slots so neither the attempt nor its rollback can reuse
+        // an ID while a message for that registration might still be queued.
+        let blocks = (0xbfff / self.keys.len()) as u16;
+        if self.changes_since_drain + 2 >= blocks {
+            return None;
+        }
+        let advance = |n, next| Self {
+            keys: next,
+            generations: std::array::from_fn(|i| {
+                let generation = self.generations[i];
+                if keys[i] == self.keys[i] {
+                    generation
+                } else {
+                    (generation + n) % blocks
+                }
+            }),
+            revision: self.revision + u64::from(n),
+            changes_since_drain: self.changes_since_drain + n,
+        };
+        Some((advance(1, keys), advance(2, self.keys)))
+    }
+
+    fn queue_drained(&mut self) {
+        self.changes_since_drain = 0;
+    }
+
+    fn install(
+        &mut self,
+        mut next: Self,
+        replace: impl FnOnce(Self, Self) -> Result<()>,
+    ) -> Result<()> {
+        let result = replace(*self, next);
+        if result.is_err() {
+            // Partial registrations were removed. The unchanged ones are still live.
+            for (key, old) in next.keys.iter_mut().zip(self.keys) {
+                if *key != old {
+                    *key = None;
                 }
             }
+        }
+        *self = next;
+        result
+    }
+}
+
+fn recorder_event(action: u32) -> Option<Event> {
+    Some(match action {
+        1 => return open_dashboard().err().map(|e| Event::Notice(e.to_string())),
+        2 => Event::Save,
+        3 => Event::Toggle,
+        4 => Event::Quit,
+        5 => Event::Bookmark,
+        6 => Event::SaveAndBookmark,
+        7 => Event::Screenshot,
+        8..=10 => Event::AlternateReplay((action - 8) as usize),
+        11 => Event::SaveAndCopy,
+        12 => Event::QuickPreview(None),
+        _ => return None,
+    })
+}
+
+fn hotkey_event(
+    active: &Hotkeys,
+    edit: Option<&BindingChange>,
+    id: WPARAM,
+    chord: LPARAM,
+) -> Option<Event> {
+    let slot = id.checked_sub(1)? % active.keys.len();
+    let (mods, key) = native(active.keys[slot]?);
+    // MOD_NOREPEAT controls registration, not the physical chord in WM_HOTKEY.
+    let received = chord as u32 | MOD_NOREPEAT;
+    if id != active.id(slot) as usize || received != (key << 16) | mods {
+        return None;
+    }
+    let event = recorder_event([2, 3, 5, 6, 7, 8, 9, 10, 11, 12][slot])?;
+    match edit {
+        Some(edit) => edit.hotkey(active, slot, event),
+        None => Some(event),
+    }
+}
+
+fn replace(hwnd: HWND, old: Hotkeys, new: Hotkeys) -> Result<()> {
+    replace_with(
+        old,
+        new,
+        |id| unsafe {
+            UnregisterHotKey(hwnd, id);
+        },
+        |id, binding| {
+            let (mods, key) = native(binding);
+            unsafe { RegisterHotKey(hwnd, id, mods, key) != 0 }
+        },
+    )
+}
+
+fn replace_with(
+    old: Hotkeys,
+    new: Hotkeys,
+    mut unregister: impl FnMut(i32),
+    mut register: impl FnMut(i32, Chord) -> bool,
+) -> Result<()> {
+    let mut clear_changed = |set: Hotkeys, end: usize| {
+        for i in 0..end {
+            if old.keys[i] != new.keys[i] && set.keys[i].is_some() {
+                unregister(set.id(i));
+            }
+        }
+    };
+    // Free all moved chords before registering any of them, including swaps.
+    clear_changed(old, old.keys.len());
+    for (i, key) in new.keys.into_iter().enumerate() {
+        if key != old.keys[i]
+            && let Some(binding) = key
+            && !register(new.id(i), binding)
+        {
+            clear_changed(new, i);
             let action = [
                 "replay",
                 "session",
                 "bookmark",
                 "shared replay and bookmark",
                 "screenshot",
-                "alternate replay",
+                "second replay",
+                "third replay",
+                "fourth replay",
+                "clip and copy",
                 "Quick Clip Preview",
             ][i];
             bail!("The {action} shortcut is already in use")
@@ -103,41 +241,75 @@ fn register(hwnd: HWND, keys: Keys) -> Result<()> {
     }
     Ok(())
 }
+
+// A busy shortcut at startup should not disable unrelated keys. Settings edits
+// still use a single transaction and roll back on any conflict.
+fn bind_startup(keys: Keys, mut apply: impl FnMut(Keys) -> Result<()>) -> Result<()> {
+    let Err(error) = apply(keys) else {
+        return Ok(());
+    };
+    let mut available = Keys::default();
+    for (i, key) in keys.into_iter().enumerate() {
+        if key.is_some() {
+            available[i] = key;
+            if apply(available).is_err() {
+                available[i] = None;
+            }
+        }
+    }
+    Err(error)
+}
+
 pub struct Tray {
     pub(crate) windows: crate::capture::WindowOffers,
     menu_state: Arc<Mutex<menu::State>>,
     hwnd: isize,
     thread: std::thread::JoinHandle<()>,
-    binding: SyncSender<(Keys, SyncSender<Result<(), String>>)>,
-    notices: SyncSender<String>,
+    commands: Arc<Commands>,
+    wake: Arc<OwnedHandle>,
 }
 impl Tray {
     pub fn set_capture_state(&self, active: bool, recording: bool) {
         *self.menu_state.lock().unwrap() = menu::State { active, recording };
     }
+    fn signal(&self) -> bool {
+        unsafe { SetEvent(self.wake.as_raw_handle()) != 0 }
+    }
+    fn signal_or_post(&self) -> bool {
+        self.signal() || unsafe { PostMessageW(self.hwnd as HWND, WM_NULL, 0, 0) != 0 }
+    }
     pub fn bind(&self, settings: &clipp_protocol::Settings) -> Result<()> {
-        let keys = bindings(settings)?;
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.binding.try_send((keys, tx))?;
-        ensure!(
-            unsafe { PostMessageW(self.hwnd as HWND, BIND, 0, 0) } != 0,
-            "Tray is unavailable"
-        );
-        rx.recv_timeout(std::time::Duration::from_secs(3))?
+        let deadline = Instant::now() + Duration::from_secs(3);
+        bind_startup(bindings(settings)?, |keys| {
+            if let Some(edit) = self.edit_keys(keys, deadline)? {
+                edit.commit();
+            }
+            Ok(())
+        })
+    }
+    pub fn edit(&self, settings: &clipp_protocol::Settings) -> Result<Option<BindingChange>> {
+        self.edit_keys(bindings(settings)?, Instant::now() + Duration::from_secs(3))
+    }
+    fn edit_keys(&self, keys: Keys, deadline: Instant) -> Result<Option<BindingChange>> {
+        self.commands
+            .bind(keys, deadline, || self.signal())?
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?
             .map_err(anyhow::Error::msg)
     }
+    pub fn restore(&self, rollback: Option<BindingChange>) -> Result<()> {
+        self.commands.restore(rollback, || self.signal_or_post())
+    }
     pub fn notify(&self, s: &str) {
-        if self.notices.try_send(s.to_owned()).is_ok() {
-            unsafe {
-                PostMessageW(self.hwnd as HWND, NOTICE, 0, 0);
-            }
-        }
+        self.commands.notify(s, || self.signal());
     }
     pub fn close(self) {
-        unsafe {
-            SendNotifyMessageW(self.hwnd as HWND, WM_CANCELMODE, 0, 0);
-            PostMessageW(self.hwnd as HWND, FINISHED, 0, 0);
-        }
+        self.commands.stop(
+            || self.signal_or_post(),
+            || unsafe {
+                SendNotifyMessageW(self.hwnd as HWND, WM_CANCELMODE, 0, 0);
+            },
+            || unsafe { WaitForSingleObject(self.thread.as_raw_handle(), 100) != WAIT_OBJECT_0 },
+        );
         let _ = self.thread.join();
     }
 }
@@ -167,8 +339,14 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
     let menu_state = Arc::new(Mutex::new(menu::State::default()));
     let current = menu_state.clone();
     let (ready, rx) = mpsc::sync_channel(1);
-    let (binding, bindings) = mpsc::sync_channel::<(Keys, SyncSender<Result<(), String>>)>(1);
-    let (notices, notice_rx) = mpsc::sync_channel::<String>(2);
+    let event = unsafe { CreateEventW(null(), 0, 0, null()) };
+    if event.is_null() {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let wake = Arc::new(unsafe { OwnedHandle::from_raw_handle(event) });
+    let signal = wake.clone();
+    let commands = Arc::new(Commands::new());
+    let pending = commands.clone();
     let thread = std::thread::Builder::new()
         .name("tray".into())
         .spawn(move || unsafe {
@@ -188,7 +366,7 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
             let hwnd = CreateWindowExW(
                 0,
                 name.as_ptr(),
-                wide("clipp-rs Engine").as_ptr(),
+                windows_sys::w!("clipp-rs Engine"),
                 0,
                 0,
                 0,
@@ -203,7 +381,7 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
                 let _ = ready.send(Err(std::io::Error::last_os_error().to_string()));
                 return;
             }
-            let explorer = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+            let explorer = RegisterWindowMessageW(windows_sys::w!("TaskbarCreated"));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, explorer as isize);
             let mut data = NOTIFYICONDATAW {
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -216,6 +394,8 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
             data.hIcon = LoadIconW(inst, 101usize as *const u16);
             let tip = wide("clipp-rs • Local recorder");
             data.szTip[..tip.len()].copy_from_slice(&tip);
+            let title = wide("clipp-rs");
+            data.szInfoTitle[..title.len()].copy_from_slice(&title);
             if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
                 let _ = ready.send(Err("Windows could not create the notification icon".into()));
                 return;
@@ -224,129 +404,90 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
             Shell_NotifyIconW(NIM_SETVERSION, &data);
             let _watch = observed.watch_on_message_thread(hwnd);
             let _ = ready.send(Ok(hwnd as isize));
-            let mut keys = Keys::default();
+            let mut active = Hotkeys::new(Keys::default());
+            let mut change = None;
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                let action = match msg.message {
-                    FINISHED => {
+            loop {
+                match pending.next() {
+                    Some(Command::Stop) => {
                         close_dashboard();
                         break;
                     }
-                    BIND => {
-                        if let Ok((new, reply)) = bindings.try_recv() {
-                            let result = if new == keys {
-                                Ok(())
-                            } else {
-                                for i in 1..=keys.len() as i32 {
-                                    UnregisterHotKey(hwnd, i);
-                                }
-                                match register(hwnd, new) {
-                                    Ok(()) => {
-                                        keys = new;
-                                        Ok(())
-                                    }
-                                    Err(e) => {
-                                        let restored = register(hwnd, keys);
-                                        if restored.is_err() {
-                                            keys = Keys::default()
-                                        }
-                                        Err(format!(
-                                            "{e}{}",
-                                            if restored.is_err() {
-                                                "; previous shortcuts could not be restored"
-                                            } else {
-                                                ""
-                                            }
-                                        ))
-                                    }
-                                }
-                            };
-                            let _ = reply.send(result);
-                        }
-                        0
-                    }
-                    NOTICE => {
-                        if let Ok(s) = notice_rx.try_recv() {
-                            data.uFlags = NIF_INFO;
-                            // Saved recordings have their own opt-in sound when the export completes.
-                            data.dwInfoFlags = if s.starts_with("Saved ") && s.ends_with(".mp4") {
-                                NIIF_NOSOUND
-                            } else {
-                                0
-                            };
-                            data.szInfo.fill(0);
-                            for (dst, src) in data.szInfo.iter_mut().take(254).zip(s.encode_utf16())
-                            {
-                                *dst = src;
+                    Some(Command::Bind(edit)) => {
+                        match edit.apply(&mut active, |old, new| replace(hwnd, old, new)) {
+                            Ok(bound) => change = bound,
+                            Err(error) => {
+                                let _ = events.try_send(Event::Notice(error));
                             }
-                            let title = wide("clipp-rs");
-                            data.szInfoTitle[..title.len()].copy_from_slice(&title);
-                            Shell_NotifyIconW(NIM_MODIFY, &data);
-                            data.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
                         }
-                        0
                     }
-                    WM_HOTKEY => match msg.wParam {
-                        1 => 2,
-                        2 => 3,
-                        3 => 5,
-                        4 => 6,
-                        5 => 7,
-                        6 => 8,
-                        7 => 9,
-                        _ => 0,
+                    Some(Command::Restore(rollback)) => {
+                        if let Err(error) =
+                            rollback.apply(&mut active, |old, new| replace(hwnd, old, new))
+                        {
+                            let _ = events.try_send(Event::Notice(format!(
+                                "Shortcut error: {error}; previous shortcuts could not be restored"
+                            )));
+                        }
+                    }
+                    Some(Command::Notice(s)) => {
+                        data.uFlags = NIF_INFO;
+                        // Saved recordings have their own opt-in sound when the export completes.
+                        data.dwInfoFlags = if s.starts_with("Saved ") && s.ends_with(".mp4") {
+                            NIIF_NOSOUND
+                        } else {
+                            0
+                        };
+                        data.szInfo.fill(0);
+                        for (dst, src) in data.szInfo.iter_mut().take(254).zip(s.encode_utf16()) {
+                            *dst = src;
+                        }
+                        Shell_NotifyIconW(NIM_MODIFY, &data);
+                        data.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
+                    }
+                    None => match MsgWaitForMultipleObjectsEx(
+                        1,
+                        &signal.as_raw_handle(),
+                        INFINITE,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    ) {
+                        WAIT_FAILED => break,
+                        WAIT_OBJECT_0 => continue,
+                        _ => {}
                     },
-                    WM_COMMAND => msg.wParam as u32 & 0xffff,
+                }
+                // Keep hotkeys and window lifetime callbacks moving during bursts of commands.
+                if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
+                    active.queue_drained();
+                    continue;
+                }
+                let event = match msg.message {
+                    WM_QUIT => break,
+                    WM_HOTKEY => hotkey_event(&active, change.as_ref(), msg.wParam, msg.lParam),
+                    WM_COMMAND => recorder_event(msg.wParam as u32 & 0xffff),
                     SHOW_MENU => {
                         let state = *current.lock().unwrap();
                         let action = menu::show(hwnd, state);
                         MENU_PENDING.set(false);
-                        action
+                        recorder_event(action)
                     }
                     RESTORE_ICON => {
                         Shell_NotifyIconW(NIM_ADD, &data);
                         Shell_NotifyIconW(NIM_SETVERSION, &data);
-                        0
+                        continue;
                     }
                     _ => {
                         TranslateMessage(&msg);
                         DispatchMessageW(&msg);
-                        0
+                        continue;
                     }
                 };
-                match action {
-                    9 => {
-                        let _ = events.try_send(Event::QuickPreview(None));
-                    }
-                    8 => {
-                        let _ = events.try_send(Event::AlternateReplay);
-                    }
-                    1 => {
-                        if let Err(e) = open_dashboard() {
-                            let _ = events.try_send(Event::Notice(e.to_string()));
-                        }
-                    }
-                    2 => {
-                        let _ = events.try_send(Event::Save);
-                    }
-                    3 => {
-                        let _ = events.try_send(Event::Toggle);
-                    }
-                    5 => {
-                        let _ = events.try_send(Event::Bookmark);
-                    }
-                    6 => {
-                        let _ = events.try_send(Event::SaveAndBookmark);
-                    }
-                    7 => {
-                        let _ = events.try_send(Event::Screenshot);
-                    }
-                    4 => {
-                        let _ = events.try_send(Event::Quit);
-                    }
-                    _ => {}
+                if let Some(event) = event {
+                    let _ = events.try_send(event);
                 }
             }
+            pending.disconnect();
             Shell_NotifyIconW(NIM_DELETE, &data);
             DestroyWindow(hwnd);
         })?;
@@ -356,17 +497,27 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
         menu_state,
         hwnd,
         thread,
-        binding,
-        notices,
+        commands,
+        wake,
     })
 }
 
 #[test]
 fn function_key_maps_to_win32_registration() {
-    assert_eq!(
-        native(super::chord("Ctrl+Alt+F8").unwrap().unwrap()),
-        (MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 119)
-    )
+    let active = Hotkeys::new(super::validate("F7", "Ctrl+Alt+F8", "", "").unwrap());
+    let mods = MOD_CONTROL | MOD_ALT;
+    assert_eq!(native(active.keys[1].unwrap()), (mods | MOD_NOREPEAT, 119));
+    let chord = (119 << 16) | mods as LPARAM;
+    let press = |id, chord| hotkey_event(&active, None, id, chord);
+    assert!(matches!(press(2, chord), Some(Event::Toggle)));
+    assert!(matches!(
+        press(2, chord | MOD_NOREPEAT as LPARAM),
+        Some(Event::Toggle)
+    ));
+    assert!(press(2, chord ^ MOD_ALT as LPARAM).is_none());
+    for id in [0, 1, 3, 7, usize::MAX] {
+        assert!(press(id, chord).is_none());
+    }
 }
 
 pub(crate) fn recording_sound() {

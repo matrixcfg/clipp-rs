@@ -314,16 +314,9 @@ fn record_fixture(format: VideoFormat, encoder: &str, apps: bool) -> Result<()> 
     worker.finish()?;
     drop(worker);
 
-    let names = crate::capture::tracks::names(&settings);
-    let mut job = Job::create(
-        dir.path(),
-        "Session",
-        spool::id(),
-        1,
-        None,
-        None,
-        names.clone(),
-    )?;
+    let audio = crate::capture::tracks::audio(&settings);
+    let names = audio.names.clone();
+    let mut job = Job::with_audio(dir.path(), "Session", spool::id(), 1, None, None, audio)?;
     job.bookmark(1.25)?;
     job.finish_at(2.)?;
     job.pin(&run, 2)?;

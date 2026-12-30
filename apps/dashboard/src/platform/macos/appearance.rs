@@ -9,7 +9,6 @@ pub(crate) fn configure(ui: &Dashboard) {
     store.set_has_quit_action(true);
     store.set_has_push_to_talk(true);
     store.set_right_alt_name("right Option".into());
-    store.set_supports_app_tracks(true);
     store.set_audio_apps_label("Running apps".into());
     store.set_capture_access_help(
         "To list windows, select Refresh sources. If macOS asks, allow Screen & System Audio Recording.".into(),
@@ -110,7 +109,6 @@ fn mac_audio_settings_preserve_the_selected_modifier() -> anyhow::Result<()> {
     base.desktop_audio = clipp_protocol::APPLICATION_AUDIO.into();
     base.preferences.as_mut().unwrap().audio_tracks = clipp_protocol::AudioTracks::PerApplication;
     let choices = settings::populate(&ui, &base, &mut sources);
-    assert!(store.get_supports_app_tracks());
     assert_eq!(store.get_audio_track_mode(), 2);
     snapshot("audio-macos")?;
     let updated = settings::read(&ui, base.clone(), &sources, &choices);

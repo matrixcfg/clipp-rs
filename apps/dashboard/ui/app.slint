@@ -9,6 +9,7 @@ import { Navigation, SectionHeader } from "shell/navigation.slint";
 import { Library } from "features/library.slint";
 import { Editor } from "features/editor-model.slint";
 export { Editor }
+export { Fader } from "features/editor-model.slint";
 import { Player, VideoOverlay } from "features/player.slint";
 import { Keybinds } from "features/keybinds.slint";
 import { Settings } from "features/settings.slint";
@@ -183,8 +184,6 @@ export component Dashboard inherits Window {
     in property fps-options <=> Store.fps-options;
     in-out property size-index <=> Store.size-index;
     in property size-options <=> Store.size-options;
-    in-out property buffer-index <=> Store.buffer-index;
-    in property buffer-options <=> Store.buffer-options;
     in-out property encoder-index <=> Store.encoder-index;
     in-out property quality-index <=> Store.quality-index;
     in property quality-options <=> Store.quality-options;
@@ -333,14 +332,14 @@ export component Dashboard inherits Window {
                     name-input := TextInput {
                         x: 8px; width: parent.width - 16px; height: 32px; vertical-alignment: center;
                         text <=> root.custom-name; color: Theme.text; accessible-label: "Game name"; single-line: true;
-                        accepted => { if self.text != "" { game-name.close(); root.register-game(root.custom-executable, root.custom-name); } }
+                        accepted => { if save-game.enabled { save-game.clicked(); } }
                     }
                 }
                 Text { text: root.custom-executable; color: Theme.muted; font-size: 11px; overflow: elide; }
                 HorizontalLayout {
                     spacing: 8px; alignment: end;
                     Action { label: "Cancel"; clicked => { game-name.close(); } }
-                    Action { label: "Save game"; enabled: root.custom-name != "" && Store.connected; clicked => { game-name.close(); root.register-game(root.custom-executable, root.custom-name); } }
+                    save-game := Action { label: "Save game"; enabled: root.custom-name != "" && Store.connected; clicked => { game-name.close(); root.register-game(root.custom-executable, root.custom-name); } }
                 }
             }
         }

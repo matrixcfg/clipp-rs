@@ -1,4 +1,3 @@
-#[cfg(any(windows, target_os = "macos"))]
 mod game_audio;
 pub(crate) mod games;
 #[cfg(target_os = "linux")]
@@ -32,6 +31,7 @@ pub(crate) use platform::{
 
 pub(crate) const FREE_SPACE_RESERVE: u64 = 256 << 20;
 
+use crate::work::CopyRequest;
 use anyhow::{Context, Result, bail, ensure};
 use clipp_protocol::{Settings, Sources};
 use games::tracking::{Detector, Timeline};
@@ -40,19 +40,34 @@ use serde_json::{Value, json};
 use spool::{Job, Segments};
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::{Arc, Weak},
     thread,
     time::{Duration, Instant},
 };
 
 pub enum CaptureEvent {
-    Completed { path: PathBuf, kind: String },
+    Completed {
+        path: PathBuf,
+        kind: String,
+        copy: Option<Weak<CopyRequest>>,
+    },
     Error(String),
+}
+
+impl Encoder {
+    fn position(&self) -> f64 {
+        self.progress.lock().unwrap().position()
+    }
+
+    fn message(&self) -> String {
+        self.progress.lock().unwrap().message()
+    }
 }
 
 struct Run {
     selector: Selector,
-    audio_tracks: Vec<String>,
+    audio_tracks: tracks::Audio,
     games: Timeline,
     id: String,
     dir: PathBuf,
@@ -63,9 +78,7 @@ struct Run {
     closed: u32,
     retain: u32,
     disk_check: Instant,
-    #[cfg(any(windows, target_os = "macos"))]
-    game_audio: game_audio::GameAudio,
-    backend: &'static str,
+    audio_game: game_audio::GameAudio,
     last_frame: u64,
     last_frame_at: Instant,
 }
@@ -94,6 +107,22 @@ impl Run {
         time.max(self.closed.saturating_sub(1) as f64)
     }
 
+    fn pin_and_prune(&mut self, jobs: &mut [Job]) -> Result<()> {
+        for job in jobs
+            .iter_mut()
+            .filter(|j| !j.failed && j.intent.run == self.id && !j.ready())
+        {
+            job.pin(&self.dir, self.closed)?;
+        }
+        // Keep one extra GOP for the independently decodable beginning of the oldest replay.
+        let first = self.closed.saturating_sub(self.retain + 1);
+        while self.first < first {
+            fs::remove_file(self.dir.join(self.segments.part(self.first)))?;
+            self.first += 1;
+        }
+        Ok(())
+    }
+
     fn requested_end(&mut self) -> f64 {
         // The confirmed prefix still supplies a lower bound if a lookup
         // fails. The next tick or final scan must retry before cleanup.
@@ -101,7 +130,7 @@ impl Run {
         self.position()
     }
 }
-type Export = thread::JoinHandle<Result<(PathBuf, String)>>;
+type Export = thread::JoinHandle<Result<(PathBuf, String, std::io::Result<()>)>>;
 const MAX_JOBS: usize = 8;
 
 pub(crate) struct CaptureState {
@@ -124,6 +153,8 @@ pub struct Capture {
     tools: PathBuf,
     run: Option<Run>,
     jobs: Vec<Job>,
+    // Keep ownership through indexing. Replacing this invalidates even a queued copy.
+    latest_copy: Option<(PathBuf, Arc<CopyRequest>)>,
     exporter: Option<(PathBuf, Export)>,
     events: Vec<CaptureEvent>,
 }
@@ -177,6 +208,7 @@ impl Capture {
             tools,
             run: None,
             jobs: vec![],
+            latest_copy: None,
             exporter: None,
             events: vec![],
         };
@@ -237,8 +269,8 @@ impl Capture {
             let dir = self.spool.join("runs").join(&id);
             fs::create_dir(&dir)?;
             let initial_game = initial_exe
-                .clone()
-                .filter(|exe| self.detector.game(Some(exe.as_path())).is_some());
+                .as_deref()
+                .filter(|exe| self.detector.game(Some(exe)).is_some());
             let started = Instant::now();
             match Encoder::spawn(&dir, settings, &input, name, initial_game) {
                 Ok(encoder) => {
@@ -246,7 +278,7 @@ impl Capture {
                     games.observe(0., initial_exe, 0., &self.detector);
                     self.run = Some(Run {
                         selector,
-                        audio_tracks: tracks::names(settings),
+                        audio_tracks: tracks::audio(settings),
                         games,
                         id,
                         dir,
@@ -257,9 +289,7 @@ impl Capture {
                         closed: 0,
                         retain: settings.replay_buffer_seconds(),
                         disk_check: Instant::now(),
-                        #[cfg(any(windows, target_os = "macos"))]
-                        game_audio: game_audio::GameAudio::new(settings),
-                        backend: platform::backend(selector),
+                        audio_game: game_audio::GameAudio::new(settings),
                         last_frame: 0,
                         last_frame_at: Instant::now(),
                     });
@@ -281,7 +311,11 @@ impl Capture {
         )
     }
 
-    pub fn save(&mut self, seconds: u32) -> Result<()> {
+    pub fn save(&mut self, seconds: u32, copy: bool) -> Result<()> {
+        let request = copy.then(|| {
+            self.latest_copy = None;
+            CopyRequest::new(crate::clipboard::sequence())
+        });
         let run = self.run.as_mut().context("Start replay capture first")?;
         ensure!(
             seconds > 0 && seconds <= run.retain,
@@ -298,7 +332,7 @@ impl Capture {
         );
         ensure!(end > 0.0, "Waiting for the first video frame");
         let start = ((end - seconds as f64).floor().max(0.) as u32).max(run.first);
-        let job = Job::create(
+        let job = Job::with_audio(
             &self.spool.join("jobs"),
             "Clip",
             run.id.clone(),
@@ -307,6 +341,9 @@ impl Capture {
             run.games.game_between(start as f64, end),
             run.audio_tracks.clone(),
         )?;
+        if let Some(request) = request {
+            self.latest_copy = Some((job.dir.clone(), request));
+        }
         self.jobs.push(job);
         Ok(())
     }
@@ -335,7 +372,7 @@ impl Capture {
         let start = (run.position().floor() as u32).max(run.first);
         run.selector.check()?;
         let exe = self.detector.sample(run.selector);
-        self.jobs.push(Job::create(
+        self.jobs.push(Job::with_audio(
             &self.spool.join("jobs"),
             "Session",
             run.id.clone(),
@@ -377,7 +414,7 @@ impl Capture {
             return Ok(());
         };
         // A source switch can start the next run before the next Discord update.
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         self.detector.end_run();
         let requested_end = run.requested_end();
         let stop = run.encoder.finish();
@@ -395,7 +432,7 @@ impl Capture {
                 continue;
             }
             // Ready jobs have pinned their entire range. The exporter may
-            // already be reading their files while we finish the run.
+            // already be removing their files while we finish the run.
             if job.ready() {
                 continue;
             }
@@ -466,16 +503,12 @@ impl Capture {
             return self.finish_run();
         }
         let exe = self.detector.sample(run.selector);
-        #[cfg(any(windows, target_os = "macos"))]
-        run.game_audio
+        run.audio_game
             .update(&mut self.detector, run.selector, &run.encoder);
-        run.games.observe(
-            run.position(),
-            exe.clone(),
-            run.first as f64,
-            &self.detector,
-        );
-        if let Some(game) = self.detector.game(exe.as_deref())
+        let game = self.detector.game(exe.as_deref());
+        run.games
+            .observe(run.position(), exe, run.first as f64, &self.detector);
+        if let Some(game) = game
             && let Some(job) = self
                 .jobs
                 .iter_mut()
@@ -483,20 +516,7 @@ impl Capture {
         {
             job.remember_game(&game.name);
         }
-        for job in self
-            .jobs
-            .iter_mut()
-            .filter(|j| !j.failed && j.intent.run == run.id)
-        {
-            job.pin(&run.dir, run.closed)?;
-        }
-        // Keep one extra GOP for the independently decodable beginning of the oldest replay.
-        let first = run.closed.saturating_sub(run.retain + 1);
-        while run.first < first {
-            fs::remove_file(run.dir.join(run.segments.part(run.first)))?;
-            run.first += 1;
-        }
-        Ok(())
+        run.pin_and_prune(&mut self.jobs)
     }
 
     fn advance_exports(&mut self) {
@@ -506,10 +526,16 @@ impl Capture {
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Export worker stopped")))
             {
-                Ok((path, kind)) => {
-                    self.events.push(CaptureEvent::Completed { path, kind });
+                Ok((path, kind, cleanup)) => {
+                    let copy = self
+                        .latest_copy
+                        .as_ref()
+                        .filter(|(job, _)| *job == dir)
+                        .map(|(_, request)| Arc::downgrade(request));
+                    self.events
+                        .push(CaptureEvent::Completed { path, kind, copy });
                     self.jobs.retain(|j| j.dir != dir);
-                    if let Err(e) = fs::remove_dir_all(dir) {
+                    if let Err(e) = cleanup {
                         self.events.push(CaptureEvent::Error(format!(
                             "Cleaning completed export: {e}"
                         )));
@@ -524,13 +550,27 @@ impl Capture {
                 }
             }
         }
+        self.start_export(spool::export, |dir| fs::remove_dir_all(dir));
+    }
+
+    fn start_export(
+        &mut self,
+        export: fn(&Path, &Path, &Path) -> Result<(PathBuf, String)>,
+        cleanup: fn(&Path) -> std::io::Result<()>,
+    ) {
         if self.exporter.is_none()
             && let Some(j) = self.jobs.iter().find(|j| j.ready())
         {
             let (dir, tools, media) = (j.dir.clone(), self.tools.clone(), self.media.clone());
             self.exporter = Some((
                 dir.clone(),
-                thread::spawn(move || spool::export(&dir, &tools, &media)),
+                thread::spawn(move || {
+                    let (path, kind) = export(&dir, &tools, &media)?;
+                    // A failed rename leaves the active job intact for retry.
+                    // Only the retired copy may be recursively removed.
+                    let retired = spool::retire(&dir)?;
+                    Ok((path, kind, spool::cleanup_retired(&retired, cleanup)))
+                }),
             ));
         }
     }
@@ -571,11 +611,17 @@ impl Capture {
         );
         for entry in fs::read_dir(self.spool.join("jobs"))? {
             let entry = entry?;
-            if entry.file_type()?.is_dir()
-                && spool::managed_job(&entry.file_name().to_string_lossy())
+            let path = entry.path();
+            // The worker can remove this entry before file_type looks it up.
+            // The drained check inspects any leftovers after the worker joins.
+            if !drained && self.exporter.as_ref().is_some_and(|(dir, _)| *dir == path) {
+                continue;
+            }
+            if spool::managed_job(&entry.file_name().to_string_lossy())
+                && entry.file_type()?.is_dir()
             {
                 ensure!(
-                    !drained && self.jobs.iter().any(|job| job.dir == entry.path()),
+                    !drained && self.jobs.iter().any(|job| job.dir == path),
                     "A saved recording still needs recovery. The update was stopped"
                 );
             }
@@ -633,7 +679,11 @@ impl Capture {
         if let Some(run) = &self.run {
             let stats = run.encoder.progress.lock().unwrap();
             status["encoder"] = run.encoder.name.clone().into();
-            status["backend"] = run.backend.into();
+            #[cfg(windows)]
+            let backend = stats.backend.unwrap_or("unknown");
+            #[cfg(not(windows))]
+            let backend = platform::backend(run.selector);
+            status["backend"] = backend.into();
             status["source_stalled"] = run.stalled().into();
             status["frames"] = stats.frames.into();
             status["dropped_frames"] = stats.dropped.into();
@@ -645,9 +695,149 @@ impl Capture {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn queue_export(capture: &mut Capture) -> Result<PathBuf> {
+        let run = spool::id();
+        let input = capture.spool.join("runs").join(&run);
+        fs::create_dir(&input)?;
+        fs::write(input.join(Segments::Transport.part(0)), b"segment")?;
+        let mut job = Job::create(&capture.spool.join("jobs"), "Clip", run, 0, Some(1.), None)?;
+        job.pin(&input, 1)?;
+        fs::remove_dir_all(input)?;
+        let dir = job.dir.clone();
+        capture.jobs.push(job);
+        Ok(dir)
+    }
+
+    #[test]
+    fn worker_removes_published_export_before_controller_collects_it() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut capture = Capture::new(root.path().into(), root.path().into())?;
+        let dir = queue_export(&mut capture)?;
+        capture.latest_copy = Some((dir.clone(), CopyRequest::new(Some(7))));
+        let published = capture
+            .media
+            .join(dir.file_name().unwrap())
+            .with_extension("mp4");
+        capture.start_export(
+            |dir, _, media| {
+                let path = media.join(dir.file_name().unwrap()).with_extension("mp4");
+                fs::write(&path, b"published")?;
+                Ok((path, "clip".into()))
+            },
+            |dir| fs::remove_dir_all(dir),
+        );
+        let (_, worker) = capture.exporter.as_ref().unwrap();
+        let start = Instant::now();
+        while !worker.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!dir.exists());
+        assert_eq!(capture.state().pending_exports, 1);
+        capture.check_update_exports(false)?;
+        assert!(capture.check_update_exports(true).is_err());
+        capture.stop()?;
+        capture.check_update_exports(true)?;
+        let events = capture.poll();
+        let [
+            CaptureEvent::Completed {
+                path,
+                kind,
+                copy: Some(copy),
+            },
+        ] = events.as_slice()
+        else {
+            panic!("missing completed copy request");
+        };
+        assert_eq!(path, &published);
+        assert_eq!(kind, "clip");
+        // Simulate the library worker waiting to index the first replay.
+        assert!(CopyRequest::current(copy, Some(7)));
+        assert!(!CopyRequest::current(copy, Some(8)));
+        capture.latest_copy = Some((queue_export(&mut capture)?, CopyRequest::new(Some(7))));
+        assert!(!CopyRequest::current(copy, Some(7)));
+        assert_eq!(fs::read(published)?, b"published");
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_published_export_keeps_the_recovered_job() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut capture = Capture::new(root.path().into(), root.path().into())?;
+        let dir = queue_export(&mut capture)?;
+        capture.latest_copy = Some((dir.clone(), CopyRequest::new(None)));
+        let published = capture
+            .media
+            .join(dir.file_name().unwrap())
+            .with_extension("mp4");
+        fs::write(&published, b"")?;
+        drop(capture);
+
+        let mut capture = Capture::new(root.path().into(), root.path().into())?;
+        assert!(capture.jobs[0].ready());
+        assert!(capture.latest_copy.is_none());
+        capture.stop()?;
+        assert!(matches!(
+            capture.poll().as_slice(),
+            [CaptureEvent::Error(_)]
+        ));
+        assert!(capture.jobs[0].failed);
+        assert_eq!(fs::read(published)?, b"");
+        assert_eq!(fs::read(dir.join(Segments::Transport.part(0)))?, b"segment");
+        assert_eq!(Job::load(dir)?.intent.end, Some(1.));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_export_keeps_pinned_data_for_recovery() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut capture = Capture::new(root.path().into(), root.path().into())?;
+        let dir = queue_export(&mut capture)?;
+        // Make playlist creation fail before launching a media process.
+        fs::create_dir(dir.join("inputs.m3u8"))?;
+        capture.stop()?;
+        assert!(matches!(capture.poll().as_slice(),
+            [CaptureEvent::Error(message)] if message.starts_with("Saving recording:")
+        ));
+        assert!(capture.jobs[0].failed);
+        assert!(capture.check_update_exports(false).is_err());
+        assert!(capture.check_update_exports(true).is_err());
+        assert_eq!(Job::load(dir.clone())?.intent.end, Some(1.));
+        assert_eq!(fs::read(dir.join(Segments::Transport.part(0)))?, b"segment");
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_error_follows_completion_and_leftovers_block_updates() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut capture = Capture::new(root.path().into(), root.path().into())?;
+        let dir = queue_export(&mut capture)?;
+        capture.exporter = Some((
+            dir,
+            thread::spawn(|| {
+                Ok((
+                    "saved.mp4".into(),
+                    "clip".into(),
+                    Err(std::io::Error::other("busy")),
+                ))
+            }),
+        ));
+        capture.check_update_exports(false)?;
+        capture.stop()?;
+        assert!(matches!(capture.poll().as_slice(),
+            [CaptureEvent::Completed { copy: None, .. }, CaptureEvent::Error(message)]
+            if message == "Cleaning completed export: busy"
+        ));
+        assert!(capture.jobs.is_empty());
+        assert!(capture.check_update_exports(true).is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
     #[test]
     fn active_capture_keeps_its_monitor_when_display_index_changes() {
         let target = "display:4294967295";

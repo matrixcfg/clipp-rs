@@ -39,7 +39,6 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cargo fetch --locked
           node scripts/release.mjs bump $env:VERSION
-          cargo metadata --locked --offline --no-deps --format-version 1 | Out-Null
           node scripts/release.mjs body $env:VERSION $env:GITHUB_STEP_SUMMARY
           git switch -c "feat/release-$env:VERSION"
           git config user.name "github-actions[bot]"
@@ -56,9 +55,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           gh auth setup-git
           git push origin "HEAD:refs/heads/feat/release-$env:VERSION"
-          $notesFile = Join-Path $env:RUNNER_TEMP 'release-body.md'
           $head = git rev-parse HEAD
           $description = "Prepare clipp-rs v$env:VERSION. Review the [changelog](https://github.com/$env:GITHUB_REPOSITORY/blob/$head/CHANGELOG.md), Cargo version and Windows resources."
           $body = "$description`n`nBased on $env:GITHUB_SHA. Mark this draft ready to start PR checks."
-          [IO.File]::WriteAllText($notesFile, $body)
-          gh pr create --draft --base main --head "feat/release-$env:VERSION" --title "chore(release): prepare $env:VERSION" --body-file $notesFile
+          gh pr create --draft --base main --head "feat/release-$env:VERSION" --title "chore(release): prepare $env:VERSION" --body "$body"

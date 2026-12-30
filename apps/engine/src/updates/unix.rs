@@ -2,14 +2,16 @@ use anyhow::{Context, Result, ensure};
 use rustix::fs::OFlags;
 use std::{
     fs::{self, File},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
-    sync::OnceLock,
 };
+#[cfg(target_os = "macos")]
+use std::{os::unix::fs::MetadataExt, sync::OnceLock};
 
 pub(super) const FEED: &str = "latest-v2.json";
 pub(super) const STAGED_FILE: &str = "package";
 
+#[cfg(target_os = "macos")]
 pub fn check_identity(meta: &fs::Metadata) -> Result<()> {
     static INITIAL: OnceLock<(u64, u64)> = OnceLock::new();
     let identity = (meta.dev(), meta.ino());

@@ -11,7 +11,18 @@
   <a href="https://github.com/ohne-b/clipp-rs/releases"><img src="https://img.shields.io/badge/Download-30A46C?style=flat-square&amp;logo=github&amp;logoColor=white" alt="Download clipp-rs"></a>
 </p>
 
-![The clipp-rs library with Forza Horizon 2 clips and Veloren screenshots](.github/assets/library.png)
+![The clipp-rs library with clips from Forza Horizon 5, Firewatch, Rocket League and Grand Theft Auto V](.github/assets/library.webp)
+
+<details>
+<summary><strong>More screenshots (3)</strong></summary>
+
+![Six games in the wide library view, including Arena Breakout: Infinite and ARK: Survival Evolved](.github/assets/library-wide.webp)
+
+<p>
+  <a href=".github/assets/editor-firewatch.webp"><img src=".github/assets/editor-firewatch.webp" width="49%" alt="Trimming a Firewatch clip on the timeline"></a>
+  <a href=".github/assets/editor-gta-v.webp"><img src=".github/assets/editor-gta-v.webp" width="49%" alt="Selecting part of a Grand Theft Auto V helicopter flight in the clip editor"></a>
+</p>
+</details>
 
 Press **F8** to save recent footage, **Alt+F7** (**Option+F7** on Mac) to record a session or **F7**
 to take a screenshot. Browse by game and hover over clips to preview them.

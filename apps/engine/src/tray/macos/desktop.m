@@ -10,7 +10,7 @@ static SendEvent sendEvent;
 static const void *eventQueue;
 static bool terminating;
 // Carbon uses zero-based slots. Menu-only actions must stay outside that range.
-enum { quitAction = -1, openAction = -2, slotCount = 7, signature = 0x434c4950 };
+enum { quitAction = -1, openAction = -2, slotCount = 10, signature = 0x434c4950 };
 
 @interface RecorderMenu : NSObject <NSApplicationDelegate>
 @property (strong) NSStatusItem *item;

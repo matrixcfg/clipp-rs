@@ -1,26 +1,26 @@
-pub(crate) use super::native::clipboard::sequence;
-use super::native::clipboard::write;
-use std::path::Path;
+#[path = "../../../clipboard.rs"]
+mod shared;
+#[cfg(target_os = "macos")]
+use arboard::SetExtApple;
+#[cfg(target_os = "linux")]
+use arboard::SetExtLinux;
+#[cfg(windows)]
+use arboard::SetExtWindows;
+pub use shared::sequence;
 
-pub(super) enum Content<'a> {
-    File(&'a Path),
-    Text(&'a str),
-}
-
-impl Content<'_> {
-    pub(super) fn set(self, data: arboard::Set<'_>) -> bool {
-        match self {
-            Self::File(path) => data.file_list(&[path]),
-            Self::Text(text) => data.text(text),
-        }
-        .is_ok()
-    }
-}
-
-pub fn file(path: &Path) -> bool {
-    path.is_file() && write(Content::File(path))
+pub fn file(path: &std::path::Path) -> bool {
+    shared::file(path, || true)
 }
 
 pub fn text(text: &str) -> bool {
-    write(Content::Text(text))
+    #[cfg(target_os = "linux")]
+    if shared::wayland() && shared::send("text/plain;charset=utf-8", text, || true) {
+        return true;
+    }
+    shared::write(|clipboard| {
+        let data = clipboard.set().exclude_from_history();
+        #[cfg(windows)]
+        let data = data.exclude_from_cloud();
+        data.text(text).is_ok()
+    })
 }

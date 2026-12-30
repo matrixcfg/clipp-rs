@@ -8,6 +8,8 @@ use std::{
 };
 #[derive(Default)]
 pub(in crate::capture) struct Progress {
+    #[cfg(windows)]
+    pub backend: Option<&'static str>,
     pub source_ready: bool,
     pub encoder_ready: bool,
     pub frames: u64,
@@ -15,49 +17,63 @@ pub(in crate::capture) struct Progress {
     pub duplicated: u64,
     pub time: f64,
     pub updated: Option<Instant>,
+    interval: f64,
     log: VecDeque<String>,
 }
 
 impl Progress {
-    pub fn watch(stderr: ChildStderr) -> Arc<Mutex<Self>> {
-        let progress = Arc::new(Mutex::new(Self::default()));
+    pub fn watch(stderr: ChildStderr, fps: u32) -> Arc<Mutex<Self>> {
+        let progress = Arc::new(Mutex::new(Self {
+            interval: (1.0 / f64::from(fps)).max(0.35),
+            ..Self::default()
+        }));
         let reader = BufReader::new(stderr);
         let stats = progress.clone();
         thread::spawn(move || {
             for line in reader.lines().map_while(Result::ok) {
-                let mut p = stats.lock().unwrap();
-                match line.split_once('=') {
-                    Some(("source_ready", "1")) => p.source_ready = true,
-                    Some(("encoder_ready", "1")) => p.encoder_ready = true,
-                    Some(("frame", v)) => p.frames = v.parse().unwrap_or(p.frames),
-                    Some(("drop_frames", v)) => p.dropped = v.parse().unwrap_or(p.dropped),
-                    Some(("dup_frames", v)) => p.duplicated = v.parse().unwrap_or(p.duplicated),
-                    Some(("out_time_us", v)) => {
-                        if let Ok(us) = v.parse::<i64>() {
-                            p.time = (us.max(0) as f64) / 1e6;
-                            p.updated = Some(Instant::now());
-                        }
-                    }
-                    _ if line.starts_with('[') || !line.contains('=') => {
-                        if p.log.len() == 12 {
-                            p.log.pop_front();
-                        }
-                        p.log.push_back(line);
-                    }
-                    _ => {}
-                }
+                stats.lock().unwrap().record(line);
             }
         });
 
         progress
     }
-    pub fn position(&self, interval: f64) -> f64 {
+    pub fn record(&mut self, line: String) {
+        match line.split_once('=') {
+            #[cfg(windows)]
+            Some(("capture_backend", "dxgi")) => self.backend = Some("dxgi"),
+            #[cfg(windows)]
+            Some(("capture_backend", "wgc")) => self.backend = Some("wgc"),
+            Some(("source_ready", "1")) => self.source_ready = true,
+            Some(("encoder_ready", "1")) => self.encoder_ready = true,
+            Some(("frame", v)) => self.frames = v.parse().unwrap_or(self.frames),
+            Some(("drop_frames", v)) => self.dropped = v.parse().unwrap_or(self.dropped),
+            Some(("dup_frames", v)) => self.duplicated = v.parse().unwrap_or(self.duplicated),
+            Some(("out_time_us", v)) => {
+                if let Ok(us) = v.parse::<i64>() {
+                    self.time = (us.max(0) as f64) / 1e6;
+                    self.updated = Some(Instant::now());
+                }
+            }
+            _ if line.starts_with('[') || !line.contains('=') => {
+                if self.log.len() == 12 {
+                    self.log.pop_front();
+                }
+                self.log.push_back(line);
+            }
+            _ => {}
+        }
+    }
+    pub fn position(&self) -> f64 {
         self.time
             + self
                 .updated
-                .map_or(0.0, |t| t.elapsed().as_secs_f64().min(interval))
+                .map_or(0.0, |t| t.elapsed().as_secs_f64().min(self.interval))
     }
     pub fn message(&self) -> String {
-        self.log.iter().cloned().collect::<Vec<_>>().join(" ")
+        self.log
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }

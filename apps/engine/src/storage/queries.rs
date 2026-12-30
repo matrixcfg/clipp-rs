@@ -1,10 +1,10 @@
 use super::{Library, checked, files::valid_media_name};
-use clipp_protocol::Clip;
+use clipp_protocol::{Clip, media::read_limited};
 use rusqlite::{OptionalExtension, Row, params};
 use serde::Deserialize;
 use std::{
     fs::File,
-    io::Read,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -12,6 +12,23 @@ const COLUMNS: &str = "id, title, filename, kind, duration_ms, created_ms, bytes
 pub(super) const MAX_RETURNED_BOOKMARKS: usize = 4096;
 
 impl Library {
+    // Recovery must distinguish an intentional empty edit from a sidecar
+    // that the catalog would silently discard or truncate.
+    pub(crate) fn verify_bookmarks(path: &Path, duration_ms: u64) -> anyhow::Result<()> {
+        let bytes = clipp_protocol::media::read_limited(
+            File::open(path)?,
+            MAX_RETURNED_BOOKMARKS * 21 + 1024,
+        )?;
+        let Bookmarks { timestamps_ms } = serde_json::from_slice(&bytes)?;
+        anyhow::ensure!(
+            (!timestamps_ms.is_empty() || bytes.trim_ascii_start().starts_with(b"{"))
+                && timestamps_ms.len() <= MAX_RETURNED_BOOKMARKS
+                && timestamps_ms.iter().all(|&time| time <= duration_ms),
+            "Cannot read all confirmed recording bookmarks"
+        );
+        Ok(())
+    }
+
     pub(super) fn register_bookmark_filter(&self) -> Result<(), String> {
         let media = self.root.join("media");
         checked(self.db.create_scalar_function(
@@ -23,7 +40,8 @@ impl Library {
                 let file: String = ctx.get(1)?;
                 let ms: i64 = ctx.get(2)?;
                 Ok(valid_media_name(&id, &file)
-                    && read_bookmarks(&media.join(file), ms.max(0) as u64).is_empty())
+                    && read_bookmarks(&media.join(file), ms.max(0) as u64)
+                        .is_ok_and(|marks| marks.is_empty()))
             },
         ))
     }
@@ -95,8 +113,8 @@ impl Library {
         // The original Browse and List responses contain videos understood by v1 dashboards.
         let filter = "ready=1 AND trashed BETWEEN ?1 AND ?2
                       AND (?3='all_media' OR (?3='unmarked_sessions' AND kind='session' AND clipp_unmarked(id,filename,duration_ms)) OR (?3='favorites' AND EXISTS(SELECT 1 FROM favorites WHERE clip_id=clips.id)) OR kind=?3 OR (?3='' AND kind!='screenshot'))
-                      AND (?4='' OR instr(lower(title),lower(?4))>0)";
-        let filter = format!("{filter} AND (?5='[]' OR game IN (SELECT value FROM json_each(?5)))");
+                      AND (?4='' OR instr(lower(title),lower(?4))>0)
+                      AND (?5='[]' OR game IN (SELECT value FROM json_each(?5)))";
         let selected = checked(serde_json::to_string(games))?;
         let end = if trashed { 2 } else { 0 };
         let tx = checked(self.db.unchecked_transaction())?;
@@ -140,28 +158,43 @@ impl Library {
         if query.len() > 256 || !(1..=64).contains(&limit) {
             return Err("Invalid games query".into());
         }
-        let filter = "ready=1 AND trashed=0 AND kind!='screenshot' AND game IS NOT NULL AND game!='' AND instr(lower(game), lower(?1))>0";
-        let tx = checked(self.db.unchecked_transaction())?;
-        let total = checked(tx.query_row(
-            &format!("SELECT COUNT(DISTINCT game) FROM clips WHERE {filter}"),
-            [query],
-            |r| get_u64(r, 0),
+        // Group once in a single snapshot. The left join keeps the total for empty pages.
+        // Pin thumbnail lookups to clips_game to avoid scanning clips_listing for each game.
+        let mut stmt = checked(self.db.prepare_cached(
+            "WITH counts AS MATERIALIZED (
+                 SELECT game, COUNT(*) AS videos FROM clips
+                 WHERE ready=1 AND trashed=0 AND game IS NOT NULL AND game!=''
+                   AND (?1='' OR instr(lower(game), lower(?1))>0) AND kind!='screenshot'
+                 GROUP BY game
+             ), page AS (
+                 SELECT game, videos FROM counts
+                 ORDER BY game COLLATE NOCASE, game LIMIT ?2 OFFSET ?3
+             )
+             SELECT total, page.game, page.videos,
+                    (SELECT id FROM clips INDEXED BY clips_game
+                     WHERE ready=1 AND trashed=0 AND game=page.game AND kind!='screenshot'
+                     ORDER BY created_ms DESC, id DESC LIMIT 1)
+             FROM (SELECT COUNT(*) AS total FROM counts)
+             LEFT JOIN page ON TRUE
+             ORDER BY page.game COLLATE NOCASE, page.game",
         ))?;
-        let mut stmt = checked(tx.prepare(&format!("SELECT game, COUNT(*), (SELECT id FROM clips c WHERE c.game=clips.game AND c.ready=1 AND c.trashed=0 AND c.kind!='screenshot' ORDER BY c.created_ms DESC, c.id DESC LIMIT 1) FROM clips WHERE {filter} GROUP BY game ORDER BY game COLLATE NOCASE,game LIMIT ?2 OFFSET ?3")))?;
-        let rows = checked(stmt.query_map(params![query, limit, offset], |r| {
-            let name: String = r.get(0)?;
+        let mut rows = checked(stmt.query(params![query, limit, offset]))?;
+        let mut games = Vec::new();
+        let mut total = 0;
+        while let Some(row) = checked(rows.next())? {
+            total = checked(get_u64(row, 0))?;
+            let Some(name) = checked(row.get::<_, Option<String>>(1))? else {
+                break;
+            };
             let icon = crate::capture::games::icon_path(&self.root, &name);
-            let thumbnail = self.thumbnail_path(&r.get::<_, String>(2)?);
-            Ok(clipp_protocol::GameSummary {
+            let thumbnail = self.thumbnail_path(&checked(row.get::<_, String>(3))?);
+            games.push(clipp_protocol::GameSummary {
                 name,
-                count: get_u64(r, 1)?,
+                count: checked(get_u64(row, 2))?,
                 icon: icon.is_file().then_some(icon),
                 thumbnail: thumbnail.is_file().then_some(thumbnail),
-            })
-        }))?;
-        let games = checked(rows.collect())?;
-        drop(stmt);
-        checked(tx.commit())?;
+            });
+        }
         Ok((total, games))
     }
 
@@ -208,7 +241,7 @@ impl Library {
         let kind: String = row.get(3)?;
         let duration_ms = get_u64(row, 4)?;
         let bookmarks_ms = if with_bookmarks && (kind == "session" || id.starts_with("Edit-")) {
-            read_bookmarks(&path, duration_ms)
+            read_bookmarks(&path, duration_ms).unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -240,29 +273,31 @@ struct Bookmarks {
     timestamps_ms: Vec<u64>,
 }
 
-fn read_bookmarks(video: &Path, duration_ms: u64) -> Vec<u64> {
-    fn read(path: &Path) -> Option<Bookmarks> {
-        const LIMIT: usize = MAX_RETURNED_BOOKMARKS * 21 + 1024;
-        let mut bytes = Vec::new();
-        File::open(path)
-            .ok()?
-            .take((LIMIT + 1) as u64)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() > LIMIT {
-            return None;
-        }
-        serde_json::from_slice(&bytes).ok()
+fn read_bookmarks(video: &Path, duration_ms: u64) -> io::Result<Vec<u64>> {
+    const LIMIT: usize = MAX_RETURNED_BOOKMARKS * 21 + 1024;
+    let path = video.with_extension("bookmarks.json");
+    let file = File::open(&path);
+    // A dangling link or an unavailable media directory can also return NotFound.
+    let missing = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+    if file.as_ref().is_err_and(missing)
+        && path.symlink_metadata().as_ref().is_err_and(missing)
+        && path.parent().is_some_and(Path::is_dir)
+    {
+        return Ok(Vec::new());
     }
-    read(&video.with_extension("bookmarks.json"))
-        .into_iter()
-        .flat_map(|data| data.timestamps_ms)
-        .filter(|&time| time <= duration_ms)
-        .take(MAX_RETURNED_BOOKMARKS)
-        .collect()
+    let bytes = read_limited(file?, LIMIT)?;
+    let Bookmarks { mut timestamps_ms } = serde_json::from_slice(&bytes)?;
+    timestamps_ms.retain(|&time| time <= duration_ms);
+    timestamps_ms.truncate(MAX_RETURNED_BOOKMARKS);
+    // Serde accepts positional arrays too. Preserve usable marks for playback,
+    // but only an object with timestamps_ms can establish an empty list.
+    if timestamps_ms.is_empty() && !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(timestamps_ms)
 }
 
-fn get_u64(row: &Row<'_>, column: usize) -> rusqlite::Result<u64> {
+pub(super) fn get_u64(row: &Row<'_>, column: usize) -> rusqlite::Result<u64> {
     let value: i64 = row.get(column)?;
     value
         .try_into()

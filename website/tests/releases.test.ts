@@ -13,7 +13,7 @@ function release(version: string, day: number) {
       {
         state: 'uploaded',
         name,
-        browser_download_url: `${releases}/download/v${version}/${name}`,
+        browser_download_url: `https://github.com/ohne-b/clipp-rs/releases/download/v${version}/${name}`,
       },
     ],
   };
@@ -88,12 +88,16 @@ test('accepts only the matching published Windows x64 setup attachment', () => {
   );
 });
 
+test('rejects unsupported prerelease channels even with a matching installer', () => {
+  assert.equal(selectInstaller([release('0.2.0-preview.1', 4)]), null);
+});
+
 test('falls back to releases on empty, malformed, rate limited or unavailable responses', async () => {
   for (const response of [
     Response.json([]),
     Response.json({}),
     new Response('oops'),
-    new Response(null, { status: 403 }),
+    Response.json([beta], { status: 403 }),
   ]) {
     assert.equal(await resolveDownload(async () => response), releases);
   }

@@ -49,9 +49,14 @@ pub(super) fn sources(
 pub(super) fn prepare(
     tools: &Path,
     selector: Selector,
-    _settings: &Settings,
+    settings: &Settings,
     _selected: Option<&Binding>,
 ) -> Result<Selector> {
+    ensure!(
+        settings.desktop_audio != clipp_protocol::APPLICATION_AUDIO
+            || desktop::build_number()? >= 20348,
+        "Application audio requires Windows build 20348 or later"
+    );
     let tool = tools.join(clipp_protocol::media::executable("ffmpeg"));
     ensure!(
         tool.is_file()
@@ -71,6 +76,7 @@ pub(super) fn candidates(settings: &Settings) -> Vec<&str> {
         "auto" if format.hdr() => vec!["nvenc", "amf", "qsv", "software"],
         "auto" => vec!["nvenc", "nvenc-nv12", "amf", "amf-nv12", "qsv", "software"],
         "nvenc" if !format.hdr() => vec!["nvenc", "nvenc-nv12"],
+        "amf" if !format.hdr() => vec!["amf", "amf-nv12"],
         _ => vec![settings.encoder.as_str()],
     }
 }
@@ -78,9 +84,6 @@ pub(super) fn candidates(settings: &Settings) -> Vec<&str> {
 pub(super) fn source_failure(message: &str) -> bool {
     message.contains("WASAPI")
         || message.contains("Audio endpoint")
+        || message.starts_with("Application audio:")
         || message.starts_with("No frames")
-}
-
-pub(super) fn backend(_selector: Selector) -> &'static str {
-    "wgc"
 }

@@ -365,18 +365,18 @@ pub(super) fn targets(
     } else {
         Vec::new()
     };
-    let mut titles = HashMap::new();
+    let mut game_title = games::source_titles(|exe| {
+        settings
+            .preset_for(Some(exe))
+            .map(|p| p.name.clone())
+            .or_else(|| games::recognize(root, exe))
+    });
     for (binding, row) in offers.refresh(&rows).into_iter().zip(&rows) {
-        let game = titles.entry(&row.path).or_insert_with(|| {
-            settings
-                .preset_for(Some(&row.path))
-                .map(|p| p.name.clone())
-                .or_else(|| games::recognize(root, &row.path))
-        });
+        let game = game_title(row.path.clone());
         targets.push(Choice {
             id: format!("window:{}", binding.ticket),
             label: match game {
-                Some(name) if row.label != *name => format!("Game · {name} — {}", row.label),
+                Some(name) if row.label != name => format!("Game · {name} — {}", row.label),
                 Some(name) => format!("Game · {name}"),
                 None => row.label.clone(),
             },

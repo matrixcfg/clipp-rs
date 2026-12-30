@@ -1,9 +1,5 @@
 use anyhow::Context;
-use std::{
-    fs::{self, File},
-    io::{self, ErrorKind},
-    path::{Path, PathBuf},
-};
+use std::path::PathBuf;
 
 #[cfg(target_os = "macos")]
 pub(super) fn data_dir() -> anyhow::Result<PathBuf> {
@@ -29,22 +25,4 @@ pub(super) fn data_dir() -> anyhow::Result<PathBuf> {
             })
         })
         .context("Set XDG_DATA_HOME or HOME to an absolute path")
-}
-
-pub(in crate::storage) fn open_import_source(path: &Path) -> io::Result<File> {
-    File::open(path)
-}
-
-pub(in crate::storage) fn delete_managed(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
-}
-
-pub(crate) fn publish_new(source: &Path, target: &Path) -> io::Result<()> {
-    // A rename could replace an existing clip. Link first to claim the name.
-    fs::hard_link(source, target)?;
-    let _ = fs::remove_file(source);
-    Ok(())
 }

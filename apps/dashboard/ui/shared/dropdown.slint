@@ -21,6 +21,10 @@ export component DropDown inherits Rectangle {
     in property <[string]> model;
     in property <image> toolbar-icon;
     in-out property <int> current-index;
+    // Controlled selections must keep their one-way binding to the owner.
+    in property <bool> controlled;
+    // Navigate from the latest request while the label still shows the confirmed value.
+    in property <int> requested-index: root.current-index;
     in property <length> menu-top: 4px;
     in property <length> menu-bottom: DropdownViewport.height - 4px;
     in property <length> menu-right: DropdownViewport.width - 4px;
@@ -64,8 +68,8 @@ export component DropDown inherits Rectangle {
     }
 
     function choose(index: int) {
-        if index >= 0 && index < root.model.length && index != root.current-index {
-            root.current-index = index;
+        if index >= 0 && index < root.model.length && (root.controlled || index != root.current-index) {
+            if !root.controlled { root.current-index = index; }
             root.selected(index);
         }
     }
@@ -107,7 +111,8 @@ export component DropDown inherits Rectangle {
                 return accept;
             }
             if event.text == Key.DownArrow || event.text == Key.UpArrow {
-                root.choose(clamp(root.current-index + (event.text == Key.DownArrow ? 1 : -1), 0, root.model.length - 1));
+                let next = clamp(root.requested-index + (event.text == Key.DownArrow ? 1 : -1), 0, root.model.length - 1);
+                if next != root.requested-index { root.choose(next); }
                 return accept;
             }
             return reject;
@@ -125,7 +130,7 @@ export component DropDown inherits Rectangle {
 
         menu := MenuPanel {
             model: root.model;
-            current-index: root.current-index;
+            current-index: root.requested-index;
             row-height: root.row-height;
             chosen(index) => { popup.close(); root.choose(index); }
             dismissed => { popup.close(); }

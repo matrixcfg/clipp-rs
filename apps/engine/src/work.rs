@@ -9,15 +9,44 @@ use anyhow::{Result, bail};
 use clipp_protocol::{ClipEdit, Command, RenderState, RenderStatus, TrashAction};
 use serde_json::Value;
 use std::{
+    hash::{BuildHasher, RandomState},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
     },
     thread,
     time::{Duration, Instant},
 };
+
+pub(crate) struct CopyRequest {
+    requested: Instant,
+    sequence: Option<u32>,
+}
+
+impl CopyRequest {
+    pub fn new(sequence: Option<u32>) -> Arc<Self> {
+        Arc::new(Self {
+            requested: Instant::now(),
+            sequence,
+        })
+    }
+
+    pub fn current(request: &Weak<Self>, sequence: Option<u32>) -> bool {
+        request.upgrade().is_some_and(|request| {
+            request.requested.elapsed() < Duration::from_secs(10)
+                && request.sequence == sequence
+                && sequence != Some(0)
+        })
+    }
+
+    fn copy(request: &Weak<Self>, path: &Path) -> bool {
+        crate::clipboard::file(path, || {
+            Self::current(request, crate::clipboard::sequence())
+        })
+    }
+}
 
 pub(crate) enum MediaJob {
     Import(PathBuf),
@@ -27,7 +56,7 @@ pub(crate) enum MediaJob {
     Purge(String),
     Restore(String),
     Render(Box<ClipEdit>, Arc<Render>),
-    Recording(PathBuf, String),
+    Recording(PathBuf, String, Option<Weak<CopyRequest>>),
     Screenshot { path: PathBuf, game: Option<String> },
     Scan,
     Flush(mpsc::Sender<()>),
@@ -81,6 +110,11 @@ impl Media {
         let thread = thread::Builder::new()
             .name("library".into())
             .spawn(move || {
+                let refresh_usage = || {
+                    if let Ok(bytes) = library.used_bytes() {
+                        used.store(bytes, Ordering::Release);
+                    }
+                };
                 let mut next_cleanup = Instant::now();
                 loop {
                     if scan.swap(false, Ordering::AcqRel) {
@@ -88,18 +122,14 @@ impl Media {
                             let _ = events
                                 .try_send(Event::Notice(format!("Library recovery error: {e}")));
                         }
-                        if let Ok(bytes) = library.used_bytes() {
-                            used.store(bytes, Ordering::Release);
-                        }
+                        refresh_usage();
                         rev.fetch_add(1, Ordering::Release);
                     }
                     if Instant::now() >= next_cleanup {
                         let result = library.expire_trash(retention.load(Ordering::Acquire));
                         // A partial failure can also change the catalog and free space.
                         if !matches!(result, Ok(false)) {
-                            if let Ok(bytes) = library.used_bytes() {
-                                used.store(bytes, Ordering::Release);
-                            }
+                            refresh_usage();
                             rev.fetch_add(1, Ordering::Release);
                             if let Err(error) = result {
                                 let _ = events.try_send(Event::Notice(format!(
@@ -117,7 +147,7 @@ impl Media {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
                     let saved_id = match &job {
-                        MediaJob::Recording(path, _) | MediaJob::Screenshot { path, .. } => path
+                        MediaJob::Recording(path, ..) | MediaJob::Screenshot { path, .. } => path
                             .file_stem()
                             .and_then(|id| id.to_str())
                             .map(str::to_owned),
@@ -129,12 +159,18 @@ impl Media {
                             continue;
                         }
                         MediaJob::Scan => continue,
-                        MediaJob::Recording(p, k) => library.ingest_recording(&p, &k).map(|_| {
-                            format!(
-                                "Saved {}",
-                                p.file_name().unwrap_or_default().to_string_lossy()
-                            )
-                        }),
+                        MediaJob::Recording(p, k, copy) => {
+                            library.ingest_recording(&p, &k).map(|_| {
+                                let name = p.file_name().unwrap_or_default().to_string_lossy();
+                                match copy {
+                                    None => format!("Saved {name}"),
+                                    Some(request) if CopyRequest::copy(&request, &p) => {
+                                        format!("Saved and copied {name}")
+                                    }
+                                    Some(_) => format!("Saved but couldn't copy {name}"),
+                                }
+                            })
+                        }
                         MediaJob::Screenshot { path, game } => library
                             .save_screenshot(&path, game)
                             .map(|_| "Saved screenshot".into()),
@@ -145,9 +181,7 @@ impl Media {
                                 Err(error) => RenderState::Failed(error),
                             };
                             // Publish the exact result separately from transient capture notices.
-                            if let Ok(bytes) = library.used_bytes() {
-                                used.store(bytes, Ordering::Release);
-                            }
+                            refresh_usage();
                             job.result.set(state).unwrap();
                             rev.fetch_add(1, Ordering::Release);
                             n.fetch_sub(1, Ordering::Release);
@@ -186,9 +220,13 @@ impl Media {
                         used.store(amount, Ordering::Release);
                         Ok(msg)
                     });
+                    let text = result.unwrap_or_else(|e| {
+                        // A failed batch or budget check can still have deleted some files.
+                        refresh_usage();
+                        format!("Library error: {e}")
+                    });
                     rev.fetch_add(1, Ordering::Release);
                     n.fetch_sub(1, Ordering::Release);
-                    let text = result.unwrap_or_else(|e| format!("Library error: {e}"));
                     let _ = events.try_send(Event::Notice(text));
                 }
             })?;
@@ -219,12 +257,20 @@ impl Media {
     }
 
     pub(crate) fn render(&mut self, edit: Box<ClipEdit>) -> Result<u64> {
-        if matches!(self.render_status().state, RenderState::Running(_)) {
+        if matches!(&self.render, Some(job) if job.result.get().is_none()) {
             bail!("A clip is already being rendered");
         }
+        // A dashboard can outlive the recorder. Start above legacy counters
+        // and leave room to increment within JSON's exact integer range.
+        const MAX_TOKEN: u64 = (1 << 53) - 1;
+        let token = match self.token {
+            0 => (RandomState::new().hash_one(std::process::id()) >> 13) | (1 << 51),
+            MAX_TOKEN => bail!("Restart the recorder before rendering another clip"),
+            previous => previous + 1,
+        };
         let job = Arc::new(Render::default());
         self.enqueue(MediaJob::Render(edit, job.clone()))?;
-        self.token += 1;
+        self.token = token;
         self.render = Some(job);
         Ok(self.token)
     }
@@ -393,4 +439,58 @@ pub(crate) fn library_reader(
             }
         })?;
     Ok(tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_cancel_cannot_reuse_a_previous_recorders_token() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let start = || {
+            let library = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+            let mut media = Media::new(library, mpsc::sync_channel(1).0, 0).unwrap();
+            // Hold the job in a fake queue so it cannot complete before Cancel.
+            let (tx, rx) = mpsc::sync_channel(1);
+            media.tx = tx;
+            (media, rx)
+        };
+        let edit = || {
+            Box::new(ClipEdit {
+                id: "fixture".into(),
+                start_us: 0,
+                end_us: 1000,
+                audio: None,
+                levels: vec![],
+                quality: clipp_protocol::Quality::Balanced,
+                limit_mb: None,
+                output: clipp_protocol::EditOutput::Clipboard,
+            })
+        };
+        let (mut first, _jobs) = start();
+        let old = first.render(edit())?;
+        first.finish();
+        let (mut next, jobs) = start();
+        let token = next.render(edit())?;
+        let MediaJob::Render(_, job) = jobs.try_recv()? else {
+            panic!("expected render")
+        };
+        assert_eq!(next.render_status().token, token);
+        assert!((1 << 32..1 << 53).contains(&token));
+        assert!(next.cancel_render(1).is_err());
+        assert!(next.cancel_render(old).is_err());
+        assert!(!job.cancelled());
+        next.cancel_render(token)?;
+        assert!(job.cancelled());
+        // Cancellation is only a request until the worker publishes a result.
+        job.progress(45);
+        assert!(next.render(edit()).is_err());
+        assert_eq!(next.render_status().state, RenderState::Running(45));
+        job.result.set(RenderState::Cancelled).unwrap();
+        assert_eq!(next.render_status().state, RenderState::Cancelled);
+        assert_eq!(next.render(edit())?, token + 1);
+        next.finish();
+        Ok(())
+    }
 }

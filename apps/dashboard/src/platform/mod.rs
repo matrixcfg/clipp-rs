@@ -30,7 +30,7 @@ pub(crate) use unix::{dialogs, frame, installation, preview};
 pub(crate) use windows::{ComApartment, dialogs, frame, installation, preview};
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::uses_package_installer;
+pub(crate) use linux::{drag, uses_package_installer};
 #[cfg(target_os = "macos")]
 pub(crate) use macos::start_at_login;
 #[cfg(not(target_os = "linux"))]
@@ -41,6 +41,17 @@ pub(crate) fn uses_package_installer(_: &clipp_protocol::UpdateStatus) -> bool {
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/appearance.rs"]
 mod macos_appearance;
+
+fn export_filter(ext: &str) -> anyhow::Result<(&'static str, &'static str)> {
+    Ok(match ext {
+        "png" => ("Export screenshot", "PNG image"),
+        "mp4" => ("Export clip", "MP4 video"),
+        "wav" => ("Export audio", "WAV audio"),
+        "flac" => ("Export audio", "FLAC audio"),
+        "m4a" => ("Export audio", "M4A audio (AAC)"),
+        _ => anyhow::bail!("Unsupported export format"),
+    })
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct PreviewPosition {

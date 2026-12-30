@@ -54,12 +54,35 @@ If setup requests a Windows restart, restart before opening Clipp-RS.
 Choose **Settings → Updates → Uninstall…** or use **Windows Settings → Apps → Installed apps**.
 
 > [!WARNING]
-> Leave **Delete my recordings and settings** unchecked to keep your videos,
-> bookmarks and preferences. [Back up the library](data-and-privacy.md#back-up-and-restore)
-> before removing it.
+> Leave **Delete my recordings and settings** unchecked to keep your data.
+> Checking it permanently deletes everything in `%LOCALAPPDATA%\clipp-rs`,
+> including any recordings there and the setting that points to your library.
+> A library outside that folder stays on disk.
+> [Back up both locations](data-and-privacy.md#back-up-and-restore) before uninstalling.
 
-If cleanup stops, close any open clips and run the same setup EXE with
-`/UNINSTALL` to finish deleting files or removing the shortcut.
+### If cleanup is pending
+
+After a crash, hard links in `spool` can block data cleanup even with all
+clips closed. Setup requires you to cancel or finish pending data cleanup
+before reinstalling.
+
+To **cancel pending deletion** after the app has been removed, use the same
+Windows account. Open PowerShell in the folder containing the downloaded
+setup EXE. Replace `VERSION` with the version in its filename.
+
+```powershell
+.\clipp-rs-VERSION-windows-x64-setup.exe /UNINSTALL /REMOVEDATA=0
+```
+
+Leave **Delete my recordings and settings** unchecked and finish the wizard.
+This keeps the remaining files but cannot restore files already deleted.
+
+Keep `spool` intact. Connect the library drive, reinstall normally and open
+the dashboard. The recorder tries to finish interrupted saves from completed
+segments. Check your clips before trying removal again.
+
+To **retry pending cleanup** of files or a shortcut, close any open clips
+and run the same setup EXE with `/UNINSTALL`. **This can resume deletion.**
 
 ## Portable ZIP
 

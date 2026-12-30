@@ -74,15 +74,19 @@ impl Selector {
     }
 
     pub(crate) fn executable(self) -> Option<PathBuf> {
+        self.process()?.executable()
+    }
+
+    pub(in crate::capture) fn process(self) -> Option<x11::WindowProcess> {
         match self {
             Self::Window(ticket) => {
                 let x = desktop().ok()?;
                 x.check(ticket).ok()?;
-                x.executable(ticket.xid)
+                x.process(ticket.xid)
             }
             Self::Display(monitor) => {
                 let x = desktop().ok()?;
-                x.executable(x.foreground(monitor)?)
+                x.process(x.foreground(monitor)?)
             }
             _ => None,
         }
@@ -92,6 +96,17 @@ impl Selector {
 pub(crate) struct Binding {
     ticket: Ticket,
     pub(crate) executable: Option<PathBuf>,
+}
+
+// Unlike a liveness check, a failed sync is not evidence that the game ended.
+pub(super) fn game_ended(
+    selection: Option<&Binding>,
+    current_ticket: impl FnOnce(u32) -> Result<Option<Ticket>>,
+) -> bool {
+    selection.is_some_and(|binding| {
+        let ticket = binding.ticket;
+        current_ticket(ticket.xid).is_ok_and(|current| current != Some(ticket))
+    })
 }
 
 impl Binding {
@@ -137,13 +152,6 @@ impl Binding {
 #[derive(Default)]
 pub(crate) struct WindowOffers(Mutex<Vec<Ticket>>);
 
-fn title(root: &Path, settings: &Settings, exe: &Path) -> Option<String> {
-    settings
-        .preset_for(Some(exe))
-        .map(|p| p.name.clone())
-        .or_else(|| games::recognize(root, exe))
-}
-
 pub(super) fn targets(
     offers: &WindowOffers,
     root: &Path,
@@ -179,10 +187,14 @@ pub(super) fn targets(
         id: AUTO_GAME.into(),
         label: "Automatically detect a game".into(),
     });
+    let mut game_title = games::source_titles(|exe| {
+        settings
+            .preset_for(Some(exe))
+            .map(|p| p.name.clone())
+            .or_else(|| games::recognize(root, exe))
+    });
     for (ticket, name) in windows {
-        let game = x
-            .executable(ticket.xid)
-            .and_then(|path| title(root, settings, &path));
+        let game = x.executable(ticket.xid).and_then(&mut game_title);
         offered.push(ticket);
         targets.push(Choice {
             id: format!("window:{}", ticket.id),
@@ -239,4 +251,23 @@ impl GameFinder {
         }
         Ok(None)
     }
+}
+
+#[test]
+fn automatic_replay_requires_a_confirmed_window_exit() {
+    let ticket = Ticket { xid: 42, id: 7 };
+    let binding = Binding {
+        ticket,
+        executable: None,
+    };
+    let selected = Some(&binding);
+    assert!(!game_ended(selected, |xid| {
+        assert_eq!(xid, ticket.xid);
+        Ok(Some(ticket))
+    }));
+    assert!(game_ended(selected, |_| Ok(None)));
+    let reused = Ticket { id: 8, ..ticket };
+    assert!(game_ended(selected, |_| Ok(Some(reused))));
+    assert!(!game_ended(selected, |_| anyhow::bail!("X11 sync failed")));
+    assert!(!game_ended(None, |_| panic!("no window to query")));
 }

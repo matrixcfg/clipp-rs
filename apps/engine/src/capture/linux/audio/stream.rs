@@ -14,13 +14,25 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-pub(super) fn record(
+use crate::capture::unix::audio::Track;
+impl Track {
+    pub(super) fn attach(
+        cmd: &mut std::process::Command,
+        name: &'static str,
+        source: &Source,
+    ) -> Result<Self> {
+        let writer = Self::pipe(cmd, "s16le")?;
+        let source = source.to_owned();
+        Self::spawn(name, move |stop| record(name, &source, writer, stop))
+    }
+}
+
+pub(super) fn open(
+    client: &mut Client,
     name: &str,
-    device: &Source,
-    mut pipe: UnixStream,
-    stop: &AtomicBool,
-) -> Result<()> {
-    let mut client = Client::connect()?;
+    device: &str,
+    playback: Option<u32>,
+) -> Result<Stream> {
     let spec = Spec {
         format: Format::S16le,
         channels: 2,
@@ -45,11 +57,20 @@ pub(super) fn record(
     let mut input =
         Stream::new_with_proplist(&mut client.context, name, &spec, None, &mut properties)
             .context("Create audio stream")?;
+    if let Some(index) = playback {
+        input.set_monitor_stream(index)?;
+    }
     input.connect_record(
-        Some(&device.name),
+        Some(device),
         Some(&attr),
         stream::FlagSet::DONT_MOVE | stream::FlagSet::ADJUST_LATENCY,
     )?;
+    Ok(input)
+}
+
+fn record(name: &str, device: &Source, mut pipe: UnixStream, stop: &AtomicBool) -> Result<()> {
+    let mut client = Client::connect()?;
+    let mut input = open(&mut client, name, &device.name, None)?;
     while !stop.load(Ordering::Relaxed) {
         client.poll()?;
         ensure!(

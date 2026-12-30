@@ -1,7 +1,9 @@
 //! Forward each pinned source over its own inherited socket. Both backends
 //! supply 48 kHz stereo. The source format and device reader are platform-specific.
+#[cfg(target_os = "macos")]
 use crate::capture::tracks::{self, Track as Source};
 use anyhow::{Context, Result, ensure};
+#[cfg(target_os = "macos")]
 use clipp_protocol::Settings;
 use std::{
     os::{
@@ -28,6 +30,8 @@ impl Track {
         writer.set_write_timeout(Some(Duration::from_secs(2)))?;
         let fd = reader.as_raw_fd();
         ensure!(fd > 2, "Audio pipe would replace a standard stream");
+        #[cfg(target_os = "linux")]
+        cmd.args(["-thread_queue_size", "64"]);
         cmd.args([
             "-probesize",
             "32",
@@ -94,6 +98,7 @@ impl Drop for Track {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(in crate::capture) fn configure<T>(
     cmd: &mut Command,
     settings: &Settings,

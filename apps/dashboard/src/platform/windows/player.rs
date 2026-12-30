@@ -42,21 +42,32 @@ struct Events {
     error: AtomicU64,
 }
 
+impl Events {
+    fn ready(&self) -> Result<bool> {
+        if let Some(code) = self.error.load(Ordering::Acquire).checked_sub(1) {
+            ensure!(code != 0, "Windows could not play this clip.");
+            anyhow::bail!("Windows could not play this clip (0x{code:08X})");
+        }
+        Ok(self.ready.load(Ordering::Acquire))
+    }
+}
+
 #[implement(IMFMediaEngineNotify)]
 struct Notify(Arc<Events>);
 
 #[allow(non_snake_case)]
 impl IMFMediaEngineNotify_Impl for Notify_Impl {
-    fn EventNotify(&self, event: u32, _: usize, error: u32) -> windows::core::Result<()> {
+    fn EventNotify(&self, event: u32, _: usize, param2: u32) -> windows::core::Result<()> {
         let event = event as i32;
         if event == MF_MEDIA_ENGINE_EVENT_CANPLAY.0
             || event == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY.0
         {
             self.0.ready.store(true, Ordering::Release);
-        } else if event == MF_MEDIA_ENGINE_EVENT_ERROR.0
-            || event == MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR.0
-        {
-            self.0.error.store(u64::from(error) + 1, Ordering::Release);
+        } else if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 {
+            self.0.error.store(u64::from(param2) + 1, Ordering::Release);
+        } else if event == MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR.0 {
+            // Neither parameter is defined. Store the generic error (zero HRESULT plus one).
+            self.0.error.store(1, Ordering::Release);
         }
         Ok(())
     }
@@ -224,11 +235,7 @@ impl MediaPlayback {
     }
 
     pub(super) fn ready(&self) -> Result<bool> {
-        if let Some(code) = self.events.error.load(Ordering::Acquire).checked_sub(1) {
-            ensure!(code != 0, "Windows could not play this clip.");
-            anyhow::bail!("Windows could not play this clip (0x{code:08X})");
-        }
-        Ok(self.events.ready.load(Ordering::Acquire))
+        self.events.ready()
     }
 }
 
@@ -603,6 +610,24 @@ impl Drop for Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_media_engine_errors_supply_a_playback_hresult() -> Result<()> {
+        let hresult = 0xC00D36C4;
+        let generic = "Windows could not play this clip.";
+        let specific = "Windows could not play this clip (0xC00D36C4)";
+        for (event, param2, expected) in [
+            (MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR, hresult, generic),
+            (MF_MEDIA_ENGINE_EVENT_ERROR, 0, generic),
+            (MF_MEDIA_ENGINE_EVENT_ERROR, hresult, specific),
+        ] {
+            let events = Arc::new(Events::default());
+            let callback: IMFMediaEngineNotify = Notify(events.clone()).into();
+            unsafe { callback.EventNotify(event.0 as u32, 0, param2)? };
+            assert_eq!(events.ready().unwrap_err().to_string(), expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn recorder_overlay_cutout_uses_video_local_pixels() {

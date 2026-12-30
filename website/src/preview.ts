@@ -1,4 +1,5 @@
 import { releases, repository } from './lib/releases';
+import { createPlayer } from './lib/preview-player';
 import init, { Preview } from '../demo/pkg/dashboard';
 import packedModule from '../demo/pkg/dashboard_bg.wasm.gz?url';
 
@@ -9,8 +10,11 @@ const status = document.querySelector<HTMLElement>('#status')!;
 const video = document.querySelector('video')!;
 const surface = document.querySelector<HTMLElement>('#surface')!;
 let ui: Preview;
-let hovering = '';
-let timer = 0;
+const player = createPlayer(video, surface, base, {
+  layout: layoutPlayer,
+  sync: syncPlayer,
+  failed: (preview) => ui.media_failed(preview),
+});
 
 // The Slint window has a minimum logical size. Scale its isolated frame as a unit.
 function resize() {
@@ -37,7 +41,7 @@ function resize() {
 // The desktop player uses a native video surface. Place a browser video in the
 // bounds exported by the same Slint component, behind its floating controls.
 function layoutPlayer() {
-  if (video.hidden || hovering) return;
+  if (video.hidden || player.hovering) return;
   const [x = 0, y = 0, w, h, ox = 0, oy = 0, ow = 0, oh = 0] = ui.video_rect();
   const left = ox - x,
     top = oy - y;
@@ -61,7 +65,7 @@ function layoutThumbnail(id: string, rect: Float32Array, favorite: boolean) {
   // Slint may publish geometry just before the hover callback.
   const [x = 0, y = 0, w = 0, h = 0, top = 0, bottom = 0, inset = 0, size = 0, r = 0] = rect;
   queueMicrotask(() => {
-    if (hovering !== id || !id) return;
+    if (player.hovering !== id || !id) return;
     const button = (left: number, up: number) => {
       const edge = size - 2 * r;
       return `M${left + r} ${up} h${edge} q${r} 0 ${r} ${r} v${edge} q0 ${r} -${r} ${r}
@@ -85,7 +89,7 @@ function layoutThumbnail(id: string, rect: Float32Array, favorite: boolean) {
 
 function syncPlayer() {
   if (!Number.isFinite(video.duration) || !video.duration || video.readyState < 2) return;
-  if (hovering) {
+  if (player.hovering) {
     ui.preview_progress(video.currentTime / video.duration, video.muted);
   } else if (!video.hidden) {
     layoutPlayer();
@@ -93,38 +97,14 @@ function syncPlayer() {
   }
 }
 
-function stop() {
-  clearInterval(timer);
-  video.pause();
-  video.hidden = true;
-  hovering = '';
-  surface.style.clipPath = '';
-}
-
-function play(id: string, preview = false) {
-  // A favorite toggle rebuilds the same tile under the pointer.
-  if (preview && id && hovering === id) return;
-  stop();
-  if (!id) return;
-  hovering = preview ? id : '';
-  video.loop = preview;
-  video.hidden = preview;
-  video.muted = true;
-  video.src = base + 'media/' + id + '.mp4';
-  if (!preview) requestAnimationFrame(layoutPlayer);
-  void video.play().catch(syncPlayer);
-  // Only the Slint controls need polling. The browser presents all video frames.
-  timer = window.setInterval(syncPlayer, 100);
-}
-
 const links = { github: repository, releases, notices: base + 'notices.txt' };
 Object.assign(window, {
   previewMedia: {
-    play,
-    stop,
+    play: player.play,
+    stop: player.stop,
     layout: layoutThumbnail,
-    hover: (id: string) => play(id, true),
-    toggle: () => (video.paused ? void video.play().catch(syncPlayer) : video.pause()),
+    hover: (id: string) => player.play(id, true),
+    toggle: player.toggle,
     mute: () => {
       video.muted = !video.muted;
     },

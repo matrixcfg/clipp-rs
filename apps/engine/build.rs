@@ -48,6 +48,7 @@ fn build_macos() {
     let mut native = cc::Build::new();
     native.flag("-fobjc-arc").flag("-fblocks");
     for path in [
+        "../clipboard.m",
         "src/tray/macos/desktop.m",
         "src/updates/macos/identity.m",
         "src/capture/games/macos.m",

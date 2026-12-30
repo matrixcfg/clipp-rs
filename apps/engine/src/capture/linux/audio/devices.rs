@@ -15,7 +15,8 @@ struct Defaults {
 }
 
 #[derive(Default)]
-pub(in crate::capture::linux) struct Inputs {
+pub(in crate::capture) struct Inputs {
+    pub(in crate::capture) game: super::Game,
     pub(super) output: Option<Source>,
     pub(super) microphone: Option<Source>,
 }
@@ -154,7 +155,7 @@ fn choices_for(sources: Vec<Source>) -> (Vec<Choice>, Vec<Choice>) {
     (output, mics)
 }
 
-pub(in crate::capture::linux) fn choices() -> (Vec<Choice>, Vec<Choice>) {
+pub(super) fn choices() -> (Vec<Choice>, Vec<Choice>) {
     choices_for(
         Client::connect()
             .and_then(|mut client| sources(&mut client))

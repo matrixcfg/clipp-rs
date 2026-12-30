@@ -28,7 +28,6 @@ pub fn run_media(
     read_output: impl FnOnce(std::process::ChildStdout) -> io::Result<Vec<u8>> + Send,
 ) -> Result<Vec<u8>, String> {
     let mut child = command
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

@@ -150,10 +150,7 @@ mod tests {
     #[test]
     fn sidebar_opens_updates_only_for_a_connected_versioned_offer() -> anyhow::Result<()> {
         use crate::{AppPage, SettingsSection, app};
-        use slint::{
-            ComponentHandle, LogicalPosition,
-            platform::{PointerEventButton, WindowEvent},
-        };
+        use slint::ComponentHandle;
         use std::sync::mpsc;
 
         let ui = crate::test_dashboard()?;
@@ -163,8 +160,6 @@ mod tests {
         ui.set_capture_source("Display 1".into());
         ui.window().set_size(slint::LogicalSize::new(1186., 800.));
         ui.show()?;
-        let position = LogicalPosition::new(28., 637.); // One row above Settings.
-        let button = PointerEventButton::Left;
         use UpdatePhase as Phase;
         for (phase, version, connected, visible) in [
             (Phase::Available, Some("0.2.0"), true, true),
@@ -189,25 +184,14 @@ mod tests {
                 version: version.map(str::to_owned),
                 ..Default::default()
             }));
-            let frame = ui.window().take_snapshot()?;
             if phase == Phase::Available
                 && visible
                 && let Some(path) = std::env::var_os("CLIPP_TEST_UPDATE_PNG")
             {
-                image::save_buffer(
-                    path,
-                    frame.as_bytes(),
-                    frame.width(),
-                    frame.height(),
-                    image::ColorType::Rgba8,
-                )?;
+                let frame = ui.window().take_snapshot()?;
+                crate::save_snapshot(path, &frame)?;
             }
-            ui.window()
-                .dispatch_event(WindowEvent::PointerMoved { position });
-            ui.window()
-                .dispatch_event(WindowEvent::PointerPressed { position, button });
-            ui.window()
-                .dispatch_event(WindowEvent::PointerReleased { position, button });
+            ui.move_and_click(28., 637.); // One row above Settings.
             assert_eq!(ui.get_page() == AppPage::Settings, visible, "{phase:?}");
             assert_eq!(
                 ui.get_settings_section() == SettingsSection::Updates,

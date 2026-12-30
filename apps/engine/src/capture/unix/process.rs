@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clipp_protocol::Settings;
 use std::{
     io,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Child, ChildStdin, Stdio},
     sync::{
         Arc, Mutex,
@@ -55,9 +55,10 @@ pub(in crate::capture) struct Encoder {
     pub name: String,
     pub(in crate::capture) input: Arc<Input>,
     audio: Vec<audio::Track>,
+    #[cfg(target_os = "linux")]
+    game: platform::Game,
     writer: Option<thread::JoinHandle<Result<()>>>,
     stop: mpsc::Sender<()>,
-    interval: f64,
 }
 
 // Opening audio devices and hardware codecs can block the pipe at startup.
@@ -103,41 +104,62 @@ fn feed(
 }
 
 impl Encoder {
+    #[cfg(target_os = "linux")]
+    pub(in crate::capture) fn needs_game_lookup(_settings: &Settings) -> bool {
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn set_audio_game(&self, exe: Option<std::path::PathBuf>) {
+        *self.game.lock().unwrap() = exe;
+    }
+
     pub fn spawn(
         dir: &Path,
         settings: &Settings,
         prepared: &Prepared,
         name: &str,
-        game: Option<PathBuf>,
+        initial_game: Option<&Path>,
     ) -> Result<Self> {
         let path = clipp_protocol::media::media_dir()?.join("ffmpeg");
         let input = &prepared.video;
+        #[cfg(target_os = "linux")]
+        let game = prepared.audio.game.clone();
         let EncoderCommand {
             mut cmd,
             audio,
             compressed,
-        } = platform::command(&path, prepared, settings, name, game)?;
+        } = platform::command(
+            &path,
+            prepared,
+            settings,
+            name,
+            initial_game.map(Path::to_owned),
+        )?;
         let mut child = cmd
             .current_dir(dir)
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
-            .stdout(Stdio::null())
+            // Progress goes to stderr. Keep the run lease on FFmpeg's unused
+            // stdout so it survives an engine crash until the last HLS rename.
+            .stdout(crate::capture::spool::writer_lease(dir)?)
             .spawn()
             .context("Start FFmpeg encoder")?;
         drop(cmd);
-        let progress = Progress::watch(child.stderr.take().unwrap());
+        let fps = settings.fps;
+        let progress = Progress::watch(child.stderr.take().unwrap(), fps);
         let (stop, rx) = mpsc::channel();
         let pipe = child.stdin.take().unwrap();
-        let fps = settings.fps;
         let mut encoder = Self {
             child,
             progress,
             name: name.into(),
             input: input.clone(),
             audio,
+            #[cfg(target_os = "linux")]
+            game,
             writer: None,
             stop,
-            interval: (1. / f64::from(fps)).max(0.35),
         };
         let stream = input.clone();
         encoder.writer = Some(
@@ -161,13 +183,6 @@ impl Encoder {
         bail!("Encoder produced no video frames. {}", encoder.message())
     }
 
-    pub fn position(&self) -> f64 {
-        self.progress.lock().unwrap().position(self.interval)
-    }
-    pub fn message(&self) -> String {
-        self.progress.lock().unwrap().message()
-    }
-
     pub fn input_error(&mut self) -> Option<String> {
         let video = if self.writer.as_ref().is_some_and(|w| w.is_finished()) {
             match self.writer.take()?.join() {
@@ -182,7 +197,10 @@ impl Encoder {
     }
 
     pub fn finish(&mut self) -> Result<()> {
+        #[cfg(target_os = "macos")]
         let drain = self.input.begin_audio_drain();
+        #[cfg(target_os = "linux")]
+        let drain = false;
         let _ = self.stop.send(());
         // A successful muxer exit alone does not guarantee delivery of the
         // final samples. Let buffered tracks flush before EOF.

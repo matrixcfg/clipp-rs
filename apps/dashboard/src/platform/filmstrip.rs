@@ -16,6 +16,7 @@ const HEIGHT: u32 = 90;
 const SCALE: &str = "scale=160:90:force_original_aspect_ratio=increase,crop=160:90";
 
 pub struct Info {
+    pub mix: clipp_protocol::mixer::RecordedMix,
     pub frame_us: f64,
     pub audio: Vec<(u32, String)>,
     #[cfg(windows)]
@@ -212,7 +213,7 @@ fn single_frame_requires_exact_rgb_data() {
 fn inspect(media: &Path, path: &Path, stopped: impl Fn() -> bool) -> Result<Info, String> {
     let mut cmd = media_command(&media.join(clipp_protocol::media::executable("ffprobe")));
     cmd.args(["-v","error","-of","json","-show_entries",
-        "stream=index,codec_type,avg_frame_rate,r_frame_rate:stream_tags=handler_name,title:stream_disposition=attached_pic"]);
+        "format_tags=clipp_mix_v1:stream=index,codec_type,avg_frame_rate,r_frame_rate:stream_tags=handler_name,title:stream_disposition=attached_pic"]);
     let bytes = run_media(
         file_input(&mut cmd, path, "mov"),
         "Clip details",
@@ -244,16 +245,22 @@ fn inspect(media: &Path, path: &Path, stopped: impl Fn() -> bool) -> Result<Info
         let name = ["title", "handler_name"]
             .iter()
             .filter_map(|&key| stream["tags"][key].as_str())
-            .find(|name| {
-                !name.trim().is_empty()
-                    && *name != "SoundHandler"
-                    && !name.contains(char::is_control)
-            })
-            .map(|name| name.chars().take(48).collect())
+            .find(|name| *name != "SoundHandler" && clipp_protocol::mixer::valid_track_name(name))
+            .map(str::to_owned)
             .unwrap_or_else(|| format!("Audio track {}", audio.len() + 1));
         audio.push((index, name));
     }
+    let first = streams
+        .iter()
+        .find(|s| s["codec_type"] == "audio")
+        .and_then(|s| s["tags"]["handler_name"].as_str())
+        .unwrap_or_default();
     Ok(Info {
+        mix: clipp_protocol::mixer::RecordedMix::read(
+            data["format"]["tags"]["clipp_mix_v1"].as_str(),
+            audio.len(),
+            first,
+        ),
         frame_us,
         audio,
         #[cfg(windows)]

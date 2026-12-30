@@ -8,6 +8,8 @@ mod previews;
 mod quick_preview;
 mod recorder;
 mod resize;
+#[cfg(test)]
+mod settings_tests;
 mod updates;
 
 use crate::{
@@ -41,16 +43,22 @@ struct App {
     checked_on_launch: bool,
     last_event: String,
     browse: Browse,
+    browse_token: u64,
     page: Page,
     thumbnails: crate::features::library::Thumbnails,
+    #[cfg(target_os = "linux")]
+    drag: Option<crate::platform::drag::Drag>,
     details: crate::features::library::Loader,
     pending_trash: std::collections::VecDeque<clipp_protocol::TrashAction>,
     pending_favorites: std::collections::HashMap<String, (usize, bool)>,
     sources: Sources,
     sources_checked: Option<std::time::Instant>,
+    preset_microphone: recorder::PresetDevice,
+    preset_system_audio: recorder::PresetDevice,
     presets: Vec<clipp_protocol::GamePreset>,
     preset_editor: Option<presets::Editor>,
-    pending_presets: usize,
+    pending_presets: std::collections::HashMap<String, presets::Pending>,
+    preset_name_drafts: std::collections::HashMap<String, SharedString>,
     history: History,
     pending_clip: Option<String>,
     next_detail: u64,
@@ -59,6 +67,7 @@ struct App {
     editor: Option<editor::Session>,
     render: editor::Output,
     player: Option<Player>,
+    editor_retry: editor::Retry,
     last_audible_volume: u8,
     player_timer: Timer,
     preview: Option<crate::platform::preview::Preview>,
@@ -205,35 +214,44 @@ fn run_window(
     let closing = app.clone();
     let mut resize = resize::Resize::default();
     ui.window().on_winit_window_event(move |window, event| {
+        let Some(ui) = weak.upgrade() else {
+            return EventResult::Propagate;
+        };
         if matches!(
             event,
             WindowEvent::Focused(false) | WindowEvent::Occluded(true)
-        ) && let Some(ui) = weak.upgrade()
-            && !ui.global::<crate::Store>().get_preview_id().is_empty()
+        ) && !ui.global::<crate::Store>().get_preview_id().is_empty()
             && let Ok(mut state) = app.try_borrow_mut()
         {
             state.stop_preview(&ui);
         }
         if window.has_winit_window()
             && let Some(marker) = marker.take()
-            && let Some(ui) = weak.upgrade()
         {
             ready.set(true);
+            #[cfg(target_os = "linux")]
+            {
+                app.borrow_mut().drag = crate::platform::drag::Drag::attach(&ui);
+            }
             match frame::InstanceWindow::attach(&ui, marker) {
                 Ok(window) => instance = Some(window),
                 Err(error) => message(&ui, error.to_string()),
             }
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
+        if let Ok(mut app) = app.try_borrow_mut()
+            && let Some(drag) = &mut app.drag
+            && drag.handle(event)
+        {
+            return EventResult::PreventDefault;
+        }
+        #[cfg(target_os = "linux")]
         if let Some(frame) = instance.as_mut()
-            && let Some(ui) = weak.upgrade()
             && frame.handle(&ui, event)
         {
             return EventResult::PreventDefault;
         }
-        if let Some(ui) = weak.upgrade()
-            && resize.defer(&ui, event)
-        {
+        if resize.defer(&ui, event) {
             return EventResult::PreventDefault;
         }
         let _keep_alive = &instance;
@@ -283,16 +301,22 @@ fn bind_dashboard(
         checked_on_launch: false,
         last_event: String::new(),
         browse: Browse::default(),
+        browse_token: 0,
         page: Page::default(),
         thumbnails: Default::default(),
+        #[cfg(target_os = "linux")]
+        drag: None,
         details: Default::default(),
         pending_trash: Default::default(),
         pending_favorites: Default::default(),
         sources: Sources::default(),
         sources_checked: None,
+        preset_microphone: Default::default(),
+        preset_system_audio: Default::default(),
         presets: Vec::new(),
         preset_editor: None,
-        pending_presets: 0,
+        pending_presets: Default::default(),
+        preset_name_drafts: Default::default(),
         history: History::new(),
         pending_clip,
         next_detail: 0,
@@ -301,6 +325,7 @@ fn bind_dashboard(
         editor: None,
         render: Default::default(),
         player: None,
+        editor_retry: Default::default(),
         last_audible_volume: 100,
         audible_preview: None,
         media: None,

@@ -54,7 +54,10 @@ mod tests {
         });
         assert!(GameAudio::new(&settings).next.is_some());
         settings.target = clipp_protocol::AUTO_GAME.into();
-        assert_eq!(GameAudio::new(&settings).next.is_some(), cfg!(windows));
+        assert_eq!(
+            GameAudio::new(&settings).next.is_some(),
+            cfg!(not(target_os = "macos"))
+        );
         settings.target = "display:0".into();
         settings.desktop_audio = "default".into();
         assert!(GameAudio::new(&settings).next.is_none());

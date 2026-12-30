@@ -9,10 +9,13 @@ pub(crate) mod settings;
 mod tests;
 mod video;
 pub(crate) use files::{data_root, publish_new};
+#[cfg(unix)]
+pub(crate) use files::{on_unsupported, rename_exclusive};
 
 use clipp_protocol::Clip;
-use files::{delete_managed, valid_media_name};
+use files::{VerifiedMedia, delete_managed, valid_media_name};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use screenshot::PurgeBatch;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -46,10 +49,13 @@ impl Library {
                 DELETE FROM favorites WHERE clip_id=old.id;
              END;
              CREATE INDEX IF NOT EXISTS clips_listing
-             ON clips (trashed, ready, created_ms DESC, id DESC);",
+             ON clips (trashed, ready, created_ms DESC, id DESC);
+             CREATE INDEX IF NOT EXISTS clips_stage_id ON clips(id COLLATE NOCASE);
+             CREATE INDEX IF NOT EXISTS clips_stage_name ON clips(filename COLLATE NOCASE);",
         ))?;
         for (name, definition) in [
             ("source_sha256", "BLOB"),
+            ("media_sha256", "BLOB"),
             ("game", "TEXT"),
             ("trashed_ms", "INTEGER"),
         ] {
@@ -107,45 +113,55 @@ impl Library {
     }
 
     pub fn used_bytes(&self) -> Result<u64, String> {
+        let (ready, pending) = self.library_bytes()?;
+        Ok(ready.saturating_add(pending))
+    }
+
+    fn library_bytes(&self) -> Result<(u64, u64), String> {
+        // Keep the eviction total exact. Malformed pending sizes must not
+        // overflow SQLite's integer SUM and prevent the worker from starting.
         checked(self.db.query_row(
-            "SELECT COALESCE(SUM(bytes),0) FROM clips WHERE ready=1",
+            "SELECT COALESCE(SUM(bytes) FILTER (WHERE ready=1),0),
+                    TOTAL(bytes) FILTER (WHERE ready=0 AND typeof(id)='text'
+                        AND typeof(media_sha256)='blob' AND length(media_sha256)=32
+                        AND typeof(bytes)='integer' AND bytes>0)
+             FROM clips",
             [],
-            |r| r.get::<_, i64>(0),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as u64,
+                    r.get::<_, f64>(1)? as u64,
+                ))
+            },
         ))
-        .map(|n| n.max(0) as u64)
     }
 
     pub fn enforce_budget(&self, gib: u32, newest: &str) -> Result<u64, String> {
-        let mut used = self.used_bytes()?;
-        while gib > 0 && used > u64::from(gib) * (1 << 30) {
-            let item: Option<(String, i64)> = checked(
-                self.db
-                    .query_row(
-                        "SELECT id,bytes FROM clips
-                 WHERE ready=1 AND id!=?1 AND kind IN ('clip','session','screenshot')
-                   AND NOT EXISTS (SELECT 1 FROM favorites WHERE clip_id=clips.id)
-                 ORDER BY trashed DESC,created_ms,id LIMIT 1",
-                        [newest],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional(),
+        // Report deferred saves, but never evict a recording to pay for one.
+        let (mut used, pending) = self.library_bytes()?;
+        let limit = u64::from(gib) * (1 << 30);
+        if gib > 0 && used > limit {
+            // Take one bounded pass, finishing interrupted deletions before
+            // choosing new victims. Never retry a changed file in this pass.
+            let ids = self.item_ids(
+                "SELECT id FROM clips
+                 WHERE ready=1 AND id!=?1 AND (trashed=2 OR (
+                   trashed IN(0,1) AND kind IN ('clip','session','screenshot')
+                   AND NOT EXISTS (SELECT 1 FROM favorites WHERE clip_id=clips.id)))
+                 ORDER BY trashed DESC,created_ms,id",
+                [newest],
             )?;
-            let Some((id, size)) = item else {
-                break;
-            };
-            // A favorite may have been set since the eviction candidate was selected.
-            if checked(self.db.execute(
-                "UPDATE clips SET trashed=2 WHERE id=?1 AND NOT EXISTS
-                 (SELECT 1 FROM favorites WHERE clip_id=?1)",
-                [&id],
-            ))? == 0
-            {
-                continue;
+            let batch = PurgeBatch::new(&ids);
+            for id in &ids {
+                if let Some(size) = self.purge_item(id, true, &batch)? {
+                    used = used.saturating_sub(size);
+                    if used <= limit {
+                        break;
+                    }
+                }
             }
-            self.purge(&id)?;
-            used = used.saturating_sub(size.max(0) as u64);
         }
-        Ok(used)
+        Ok(used.saturating_add(pending))
     }
 
     pub fn favorite(&self, id: &str, enabled: bool) -> Result<(), String> {
@@ -198,11 +214,13 @@ impl Library {
 
     pub fn trash_batch(&self, action: clipp_protocol::TrashAction) -> Result<String, String> {
         use clipp_protocol::TrashAction;
-        type Operation = fn(&Library, &str) -> Result<(), String>;
+        type Operation<'a> = &'a dyn Fn(&str, &PurgeBatch<'_>) -> Result<(), String>;
+        let delete = |id: &str, batch: &PurgeBatch<'_>| self.purge_with(id, batch);
+        let reversible = matches!(action, TrashAction::Move(_) | TrashAction::Restore(_));
         let (ids, operation, success): (_, Operation, _) = match action {
-            TrashAction::Move(ids) => (ids, Self::trash, "Moved to Trash"),
-            TrashAction::Restore(ids) => (ids, Self::restore, "Restored from Trash"),
-            TrashAction::Delete(ids) => (ids, Self::purge, "Deleted from Trash"),
+            TrashAction::Move(ids) => (ids, &|id, _| self.trash(id), "Moved to Trash"),
+            TrashAction::Restore(ids) => (ids, &|id, _| self.restore(id), "Restored from Trash"),
+            TrashAction::Delete(ids) => (ids, &delete, "Deleted from Trash"),
             TrashAction::Empty => {
                 let mut query = checked(
                     self.db
@@ -210,15 +228,45 @@ impl Library {
                 )?;
                 let rows = checked(query.query_map([], |row| row.get::<_, String>(0)))?;
                 let ids = checked(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-                (ids, Self::purge, "Deleted from Trash")
+                (ids, &delete, "Deleted from Trash")
             }
         };
+        let batch = PurgeBatch::new(&ids);
         let mut failures = 0;
         let mut first_error = None;
-        for id in &ids {
-            if let Err(error) = operation(self, id) {
+        let mut record = |result: Result<(), String>| {
+            if let Err(error) = result {
                 failures += 1;
                 first_error.get_or_insert(error);
+            }
+        };
+        // Bound how long a large selection holds the writer lock against favorite edits.
+        for chunk in ids.chunks(128) {
+            let mut attempted = Vec::new();
+            if reversible
+                && chunk.len() > 1
+                && let Ok(tx) = self.db.unchecked_transaction()
+            {
+                attempted.reserve(chunk.len());
+                for id in chunk {
+                    attempted.push(operation(id, &batch));
+                    if tx.is_autocommit() {
+                        break;
+                    }
+                }
+                if !tx.is_autocommit() && tx.commit().is_ok() {
+                    attempted.into_iter().for_each(&mut record);
+                    continue;
+                }
+            }
+            // SQLite can roll back the whole transaction on a statement or commit error.
+            // Keep individual failures and retry only uncommitted writes in input order.
+            let mut attempted = attempted.into_iter();
+            for id in chunk {
+                match attempted.next() {
+                    Some(Err(error)) => record(Err(error)),
+                    _ => record(operation(id, &batch)),
+                }
             }
         }
         if let Some(error) = first_error {
@@ -236,12 +284,57 @@ impl Library {
     }
 
     pub fn purge(&self, id: &str) -> Result<(), String> {
-        let filename: String = checked(
+        self.purge_with(id, &PurgeBatch::default())
+    }
+
+    fn purge_with(&self, id: &str, batch: &PurgeBatch<'_>) -> Result<(), String> {
+        self.purge_item(id, false, batch)?
+            .ok_or("Clip changed before deletion")?;
+        Ok(())
+    }
+
+    // Older versions could index an export before its capture job retired.
+    // Neither the MP4 nor its bookmarks are ours to delete during verification.
+    fn ensure_recording_released(&self, id: &str) -> Result<(), String> {
+        let mut path = self.root.clone();
+        for component in ["spool", "jobs"] {
+            path.push(component);
+            match path.symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error.to_string()),
+                Ok(meta) if meta.is_dir() => (),
+                Ok(_) => return Err("Cannot verify the capture jobs directory".into()),
+            }
+        }
+        match path.join(id).symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.to_string()),
+            Ok(_) => Err("Recording is pending capture verification".into()),
+        }
+    }
+
+    // Skip known conflicts during eviction. Propagate I/O failures so a lock
+    // or partial deletion never causes us to remove a second, healthy file.
+    fn purge_item(
+        &self,
+        id: &str,
+        evict: bool,
+        batch: &PurgeBatch<'_>,
+    ) -> Result<Option<u64>, String> {
+        let (filename, bytes, trashed, digest) = checked(
             self.db
                 .query_row(
-                    "SELECT filename FROM clips WHERE id=?1 AND ready=1 AND trashed IN(1,2)",
-                    [id],
-                    |row| row.get(0),
+                    "SELECT filename,bytes,trashed,media_sha256 FROM clips
+                     WHERE id=?1 AND ready=1 AND (trashed IN(1,2) OR ?2)",
+                    params![id, evict],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            queries::get_u64(row, 1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, Option<[u8; 32]>>(3)?,
+                        ))
+                    },
                 )
                 .optional(),
         )?
@@ -249,22 +342,71 @@ impl Library {
         if !valid_media_name(id, &filename) {
             return Err("Clip has an invalid media filename".into());
         }
-        let media = self.managed_dir("media")?.join(filename);
+        let dir = self.managed_dir("media")?;
+        let media = dir.join(filename);
         let thumb = self.managed_dir("thumbnails")?.join(format!("{id}.jpg"));
-        checked(
-            self.db
-                .execute("UPDATE clips SET trashed=2 WHERE id=?1", [id]),
-        )?;
-        checked(delete_managed(&media))?;
+        let staged =
+            id.starts_with("Screenshot-") || id.starts_with("Import-") || id.starts_with("Edit-");
+        if !staged {
+            self.ensure_recording_released(id)?;
+        }
+        let verified = if staged {
+            match VerifiedMedia::for_deletion(&media, bytes, digest, trashed == 2) {
+                Err(e) if evict && e.kind() == std::io::ErrorKind::InvalidData => return Ok(None),
+                result => checked(result)?,
+            }
+        } else {
+            None
+        };
+        let digest = digest.or_else(|| verified.as_ref().map(|output| output.digest));
+        // Reserve only after verification, committing the fingerprint and
+        // checking for a newly added favorite in the same statement.
+        if checked(self.db.execute(
+            "UPDATE clips SET trashed=2,media_sha256=?2
+             WHERE id=?1 AND ready=1 AND trashed=?3 AND (NOT ?4 OR trashed=2 OR
+                 NOT EXISTS (SELECT 1 FROM favorites WHERE clip_id=?1))",
+            params![id, digest, trashed, evict],
+        ))? == 0
+        {
+            return Ok(None);
+        }
+        let stages = if id.starts_with("Screenshot-") {
+            self.purge_screenshot_stages(&dir, id, bytes, verified.as_ref(), batch)?
+        } else if staged {
+            self.staging_paths(&dir, id, bytes, &batch.initial)?
+        } else {
+            Vec::new()
+        };
+        for stage in stages {
+            let output = verified
+                .as_ref()
+                .ok_or("Cannot verify the remaining stage")?;
+            checked(output.remove_alias(&stage, &media))?;
+        }
+        if let Some(output) = verified {
+            checked(output.delete(&media))?;
+        } else if !staged {
+            // The reservation can wait on another SQLite writer.
+            self.ensure_recording_released(id)?;
+            checked(delete_managed(&media))?;
+        }
         checked(delete_managed(&thumb))?;
         if id.starts_with("Session-") || id.starts_with("Edit-") {
             checked(delete_managed(&media.with_extension("bookmarks.json")))?;
         }
-        checked(
-            self.db
-                .execute("DELETE FROM clips WHERE id=?1 AND trashed=2", [id]),
-        )?;
-        Ok(())
+        let tx = checked(self.db.unchecked_transaction())?;
+        checked(tx.execute("DELETE FROM clips WHERE id=?1 AND trashed=2", [id]))?;
+        // A writer may have delayed the DELETE. Keep ownership if a staging
+        // name appeared while we waited, even after the PNG was removed.
+        if id.starts_with("Screenshot-") {
+            for ext in ["part", "part2"] {
+                if checked(files::media_exists(&media.with_extension(ext), bytes))? {
+                    return Err("A screenshot stage appeared during deletion".into());
+                }
+            }
+        }
+        checked(tx.commit())?;
+        Ok(Some(bytes))
     }
 
     fn managed_dir(&self, dir: &str) -> Result<PathBuf, String> {
@@ -278,28 +420,49 @@ impl Library {
     }
 
     fn set_trashed(&self, id: &str, trashed: bool) -> Result<(), String> {
-        let updated = checked(self.db.execute(
+        let mut update = checked(self.db.prepare_cached(
             "UPDATE clips SET trashed=?2,
              trashed_ms=CASE WHEN ?2 THEN COALESCE(trashed_ms,?3) END
              WHERE id=?1 AND ready=1 AND trashed<2",
-            params![id, trashed, now_ms()],
         ))?;
+        let updated = checked(update.execute(params![id, trashed, now_ms()]))?;
         if updated == 0 {
             return Err("Clip was not found".into());
         }
         Ok(())
     }
 
+    fn journal(
+        &self,
+        clip: &Clip,
+        filename: &str,
+        staging: &Path,
+        digest: Option<&[u8]>,
+    ) -> Result<VerifiedMedia, String> {
+        let output = checked(VerifiedMedia::open(staging, clip.bytes))?;
+        if let Err(error) = self.insert(clip, filename, Some(&output.digest), digest) {
+            // SQLite can wait for another writer while the entry is replaced.
+            // Roll back only our verified video. Screenshots retry at startup.
+            if !clip.id.starts_with("Screenshot-")
+                && let Ok(dir) = self.managed_dir("media")
+            {
+                let _ = output.delete(&dir.join(format!("{}.part", clip.id)));
+            }
+            return Err(error);
+        }
+        Ok(output)
+    }
+
     fn insert(
         &self,
         clip: &Clip,
         filename: &str,
-        ready: bool,
+        output: Option<&[u8; 32]>,
         digest: Option<&[u8]>,
     ) -> Result<(), String> {
         checked(self.db.execute(
-            "INSERT INTO clips (id, title, filename, kind, duration_ms, created_ms, bytes, ready, source_sha256, game)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO clips (id, title, filename, kind, duration_ms, created_ms, bytes, ready, source_sha256, game, media_sha256)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 clip.id,
                 clip.title,
@@ -308,21 +471,29 @@ impl Library {
                 checked(i64::try_from(clip.duration_ms))?,
                 checked(i64::try_from(clip.created_ms))?,
                 checked(i64::try_from(clip.bytes))?,
-                ready,
+                output.is_none(),
                 digest,
                 clip.game,
+                output,
             ],
         ))?;
         Ok(())
     }
 
-    fn finish_publish(&self, id: &str, path: &Path) -> Result<(), String> {
+    fn publish(&self, clip: &Clip, staging: &Path, output: &VerifiedMedia) -> Result<(), String> {
+        checked(output.publish(staging, &clip.path))
+            .and_then(|()| self.finish_publish(&clip.id, &clip.path, output))
+            .map_err(|error| format!("Save pending. The next library scan will retry it. {error}"))
+    }
+
+    fn finish_publish(&self, id: &str, path: &Path, output: &VerifiedMedia) -> Result<(), String> {
         self.try_thumbnail(id, path);
-        checked(
-            self.db
-                .execute("UPDATE clips SET ready=1 WHERE id=?1", [id]),
-        )?;
-        Ok(())
+        // A catalog writer can delay this update. Check the final entry while
+        // we still have the option to roll back the readiness change.
+        let tx = checked(self.db.unchecked_transaction())?;
+        checked(tx.execute("UPDATE clips SET ready=1 WHERE id=?1", [id]))?;
+        checked(output.verify(path))?;
+        checked(tx.commit())
     }
 
     fn has_clip(&self, id: &str) -> Result<bool, String> {

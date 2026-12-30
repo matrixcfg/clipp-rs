@@ -1,6 +1,6 @@
 use super::{
     Library, checked,
-    files::{publish_new, unique_suffix, valid_media_name},
+    files::{VerifiedMedia, publish_new, unique_suffix, valid_media_name},
     ingest::epoch_millis,
 };
 use crate::{media_process::mp4_metadata, work::Render};
@@ -9,11 +9,16 @@ use clipp_protocol::{
     media::{file_input, media_command, run_media},
 };
 use std::{
-    fs::{self, File},
-    io::{BufRead, BufReader, Write},
+    fs,
+    io::{BufRead, BufReader},
     path::Path,
     time::{Duration, SystemTime},
 };
+
+mod audio;
+#[cfg(test)]
+mod mixer_tests;
+use audio::{AudioPlan, complete};
 
 impl Library {
     pub(crate) fn render(&self, edit: &ClipEdit, job: &Render) -> Result<RenderState, String> {
@@ -46,6 +51,7 @@ impl Library {
                 self.clean_share_cache();
                 self.root.join("shares").join(&filename)
             }
+            EditOutput::Audio { path } => path.clone(),
             EditOutput::Export { path } => {
                 if !path
                     .extension()
@@ -60,62 +66,46 @@ impl Library {
             return Err("That file already exists. Choose a new name.".into());
         }
         let staging = target.with_file_name(format!("{id}.part"));
+        let mut journal_started = false;
         let result = (|| {
-            let all = if edit.audio == Some(EditAudio::All) {
-                let mut info = self.probe(&source.path)?;
-                if !(1..=32).contains(&info.audio_tracks.len()) {
-                    return Err("Choose a video with 1 to 32 audio tracks".into());
+            let mut input = self.probe(&source.path)?;
+            for (i, track) in input.audio_tracks.iter_mut().enumerate() {
+                if !clipp_protocol::mixer::valid_track_name(&track.name) {
+                    track.name = format!("Track {}", i + 1);
                 }
-                for (i, track) in info.audio_tracks.iter_mut().enumerate() {
-                    if !crate::capture::tracks::valid_name(&track.name) {
-                        track.name = format!("Track {}", i + 1);
-                    }
-                }
-                Some(info)
-            } else {
-                None
-            };
-            let count = all
-                .as_ref()
-                .map_or(usize::from(edit.audio.is_some()), |info| {
-                    info.audio_tracks.len()
-                });
-            // Seeking to a video keyframe can include audio before the selection.
-            // Copy complete AAC streams only when neither a trim nor a size cap applies.
-            let copy = all.as_ref().is_some_and(|info| {
-                info.aac
-                    && info.audio_tracks.iter().all(|track| track.stereo)
-                    && edit.start_us == 0
-                    && edit.end_us == source.duration_ms * 1000
-                    && edit.limit_mb.is_none()
-            });
-            let tracks = all
-                .as_ref()
-                .map(|info| info.audio_tracks.as_slice())
-                .unwrap_or_default();
-            let bytes = self.encode_selection(&source, &staging, edit, job, tracks, copy)?;
-            checked(
-                File::options()
-                    .write(true)
-                    .open(&staging)
-                    .and_then(|f| f.sync_all()),
-            )?;
-            let output = self.probe(&staging)?;
-            let duration = (edit.end_us - edit.start_us) / 1000;
-            if !output.h264
-                || !output.aac
-                || output.audio_tracks.len() != count
-                || output.audio_tracks.iter().enumerate().any(|(i, track)| {
-                    !track.stereo
-                        || track.default != (i == 0)
-                        || tracks.get(i).is_some_and(|input| input.name != track.name)
-                })
-                || output.duration_ms.abs_diff(duration) > 125
-            {
-                return Err(
-                    "Could not verify the rendered clip. Try adjusting the selection.".into(),
-                );
             }
+            let audio = AudioPlan::new(edit, &input)?;
+            let bytes = self.encode_selection(&source, &staging, edit, job, &input, &audio)?;
+            checked(super::files::sync_staging(&staging))?;
+            let duration = (edit.end_us - edit.start_us) / 1000;
+            let duration_ms = if matches!(edit.output, EditOutput::Audio { .. }) {
+                self.verify_audio(&staging, audio.codec, duration)?;
+                duration
+            } else {
+                let output = self.probe(&staging)?;
+                if !output.h264
+                    || !output.aac
+                    || output.audio_tracks.len() != audio.count
+                    || audio
+                        .metadata
+                        .as_ref()
+                        .is_some_and(|mix| mix != &output.mix)
+                    || output.audio_tracks.iter().enumerate().any(|(i, track)| {
+                        !track.stereo
+                            || track.default != (i == 0)
+                            || audio
+                                .tracks
+                                .get(i)
+                                .is_some_and(|input| input.name != track.name)
+                    })
+                    || output.duration_ms.abs_diff(duration) > 125
+                {
+                    return Err(
+                        "Could not verify the rendered clip. Try adjusting the selection.".into(),
+                    );
+                }
+                output.duration_ms
+            };
             if job.cancelled() {
                 return Err("Render cancelled".into());
             }
@@ -128,21 +118,23 @@ impl Library {
                         .filter(|us| (edit.start_us..edit.end_us).contains(us))
                         .map(|us| (us - edit.start_us) / 1000)
                         .collect();
-                    let sidecar = target.with_extension("bookmarks.json");
-                    if !marks.is_empty() {
-                        let data = serde_json::json!({"timestamps_ms": marks});
-                        let mut file = checked(File::create_new(&sidecar))?;
-                        checked(
-                            file.write_all(data.to_string().as_bytes())
-                                .and_then(|_| file.sync_all()),
-                        )?;
-                    }
+                    let bookmarks = if !marks.is_empty() {
+                        let sidecar = self
+                            .managed_dir("media")?
+                            .join(format!("{id}.bookmarks.json"));
+                        let data = serde_json::json!({"timestamps_ms": marks}).to_string();
+                        let verified =
+                            checked(VerifiedMedia::create_sidecar(&sidecar, data.as_bytes()))?;
+                        Some((sidecar, verified))
+                    } else {
+                        None
+                    };
                     let clip = Clip {
                         id,
                         title: title.trim().to_owned(),
                         path: target,
                         bytes,
-                        duration_ms: output.duration_ms,
+                        duration_ms,
                         kind: "clip".into(),
                         created_ms: epoch_millis(SystemTime::now()),
                         favorite: false,
@@ -152,15 +144,21 @@ impl Library {
                         game_icon: None,
                         bookmarks_ms: marks,
                     };
-                    if let Err(error) = self.publish_video(&clip, &filename, &staging, None) {
-                        if !clip.path.exists() && !clip.bookmarks_ms.is_empty() {
-                            let _ = fs::remove_file(sidecar);
-                        }
-                        return Err(error);
-                    }
+                    journal_started = true;
+                    let output =
+                        self.journal(&clip, &filename, &staging, None)
+                            .inspect_err(|_| {
+                                if let Some((path, verified)) = &bookmarks
+                                    && matches!(clip.path.try_exists(), Ok(false))
+                                {
+                                    let _ = verified.delete(path);
+                                }
+                            })?;
+                    drop(bookmarks);
+                    self.publish(&clip, &staging, &output)?;
                     Ok(RenderState::Saved(clip.id))
                 }
-                EditOutput::Export { .. } => {
+                EditOutput::Export { .. } | EditOutput::Audio { .. } => {
                     checked(publish_new(&staging, &target))?;
                     Ok(RenderState::Exported)
                 }
@@ -170,7 +168,7 @@ impl Library {
                 }
             }
         })();
-        if result.is_err() {
+        if result.is_err() && !journal_started {
             let _ = fs::remove_file(staging);
         }
         result
@@ -211,8 +209,8 @@ impl Library {
         staging: &Path,
         edit: &ClipEdit,
         job: &Render,
-        tracks: &[super::video::AudioInfo],
-        copy: bool,
+        input: &super::video::VideoInfo,
+        plan: &AudioPlan<'_>,
     ) -> Result<u64, String> {
         let duration = edit.end_us - edit.start_us;
         let (crf, height, audio_rate) = match edit.quality {
@@ -220,8 +218,19 @@ impl Library {
             Quality::Balanced => ("22", Some(1080), 160),
             Quality::Compact => ("26", Some(720), 96),
         };
-        let count = tracks.len().max(usize::from(edit.audio.is_some()));
-        let mut budget = video_budget(edit, audio_rate * count as u64)?;
+        let audio_only = matches!(edit.output, EditOutput::Audio { .. });
+        let mut budget = if audio_only {
+            None
+        } else {
+            video_budget(edit, audio_rate * plan.count as u64)?
+        };
+        let copy_video = complete(edit, input)
+            && input.h264
+            && match edit.quality {
+                Quality::High => true,
+                Quality::Balanced => input.height.is_some_and(|h| h <= 1080),
+                Quality::Compact => false,
+            };
         for _ in 0..3 {
             if job.cancelled() {
                 return Err("Render cancelled".into());
@@ -246,65 +255,83 @@ impl Library {
             file_input(&mut command, &source.path, "mov").args([
                 "-t",
                 &format!("{duration}us"),
-                "-map",
-                "0:V:0",
                 "-map_metadata",
+                "-1",
+                "-map_metadata:s",
                 "-1",
                 "-map_chapters",
                 "-1",
-                "-c:v",
-                "libx264",
-                "-threads:v",
-                "3",
-                "-preset",
-                "veryfast",
-                "-pix_fmt",
-                "yuv420p",
-                "-fps_mode",
-                "vfr",
-                "-crf",
-                crf,
             ]);
-            // Native-resolution exports can queue several full 4K frames.
-            // Keep lookahead parallel with two queued inputs and preserve the
-            // preset's rate control depth.
-            if height.is_none() {
-                command.args(["-x264-params", "sync-lookahead=2"]);
-            }
-            let scale = height.map_or_else(
-                || "scale=ceil(iw/2)*2:ceil(ih/2)*2".into(),
-                |h| format!("scale=-2:min({h}\\,ceil(ih/2)*2)"),
-            );
-            command.args(["-vf", &super::video::share_filter(&scale)]);
-            if let Some((_, rate)) = budget {
-                // Leave headroom for the initial VBV burst, container and encoder delay.
-                command.args([
-                    "-maxrate",
-                    &format!("{rate}k"),
-                    "-bufsize",
-                    &format!("{}k", rate / 2),
-                ]);
-            }
-            if let Some(audio) = edit.audio {
-                let map = match audio {
-                    EditAudio::Track(index) => format!("0:a:{index}"),
-                    EditAudio::All => "0:a".into(),
-                };
+            if audio_only {
+                command.arg("-vn");
+                if plan.filters.is_none() {
+                    command.args(["-af", "aresample=48000:first_pts=0,apad"]);
+                }
+            } else if copy_video {
+                command.args(["-map", "0:V:0", "-c:v", "copy"]);
+            } else {
                 command.args([
                     "-map",
-                    &map,
-                    "-disposition:a",
-                    "0",
-                    "-disposition:a:0",
-                    "default",
+                    "0:V:0",
+                    "-c:v",
+                    "libx264",
+                    "-threads:v",
+                    "3",
+                    "-preset",
+                    "veryfast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-fps_mode",
+                    "vfr",
+                    "-crf",
+                    crf,
                 ]);
-                if copy {
+                // Native-resolution exports can queue several full 4K frames.
+                // Keep lookahead parallel with two queued inputs and preserve the
+                // preset's rate control depth.
+                if height.is_none() {
+                    command.args(["-x264-params", "sync-lookahead=2"]);
+                }
+                let scale = height.map_or_else(
+                    || "scale=ceil(iw/2)*2:ceil(ih/2)*2".into(),
+                    |h| format!("scale=-2:min({h}\\,ceil(ih/2)*2)"),
+                );
+                command.args(["-vf", &super::video::share_filter(&scale)]);
+                if let Some((_, rate)) = budget {
+                    // Leave headroom for the initial VBV burst, container and encoder delay.
+                    command.args([
+                        "-maxrate",
+                        &format!("{rate}k"),
+                        "-bufsize",
+                        &format!("{}k", rate / 2),
+                    ]);
+                }
+            }
+            if let Some(audio) = edit.audio {
+                if let Some(filters) = &plan.filters {
+                    command.args(["-filter_complex_threads", "1", "-filter_complex", filters]);
+                    for i in 0..plan.count {
+                        command.args(["-map", &format!("[out{i}]")]);
+                    }
+                } else {
+                    let map = match audio {
+                        EditAudio::Track(index) => format!("0:a:{index}"),
+                        EditAudio::All => "0:a".into(),
+                    };
+                    command.args(["-map", &map]);
+                }
+                command.args(["-disposition:a", "0", "-disposition:a:0", "default"]);
+                if plan.copy {
                     command.args(["-c:a", "copy"]);
                 } else {
-                    command.args(["-c:a", "aac", "-b:a", &format!("{audio_rate}k"), "-ac", "2"]);
+                    command.args(["-c:a", plan.codec, "-ac", "2"]);
+                    if plan.codec == "aac" {
+                        let rate = if audio_only { 192 } else { audio_rate };
+                        command.args(["-b:a", &format!("{rate}k")]);
+                    }
                 }
                 // Restore only the names after dropping private input metadata.
-                for (i, track) in tracks.iter().enumerate() {
+                for (i, track) in plan.tracks.iter().enumerate() {
                     command.args([
                         format!("-metadata:s:a:{i}"),
                         format!("handler_name={}", track.name),
@@ -313,14 +340,16 @@ impl Library {
             } else {
                 command.arg("-an");
             }
-            // Only library derivatives retain the game's private catalog metadata.
-            let game = matches!(edit.output, EditOutput::Library { .. })
-                .then_some(source.game.as_deref())
-                .flatten();
-            mp4_metadata(&mut command, game);
+            if !audio_only {
+                // Only library derivatives retain the game's private catalog metadata.
+                let game = matches!(edit.output, EditOutput::Library { .. })
+                    .then_some(source.game.as_deref())
+                    .flatten();
+                mp4_metadata(&mut command, game, plan.metadata.as_ref());
+            }
             let timeout = Duration::from_secs((duration / 100000).clamp(60, 12 * 3600));
             run_media(
-                command.args(["-f", "mp4"]).arg(staging),
+                command.args(["-f", plan.muxer]).arg(staging),
                 "FFmpeg",
                 timeout,
                 || job.cancelled(),

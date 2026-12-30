@@ -30,7 +30,7 @@ pub(in crate::capture) fn command(
     prepared: &Prepared,
     s: &Settings,
     name: &str,
-    _game: Option<std::path::PathBuf>,
+    game: Option<std::path::PathBuf>,
 ) -> Result<EncoderCommand> {
     let frame = prepared.video.snapshot();
     let encoding = s.encoding.unwrap_or_default();
@@ -46,6 +46,7 @@ pub(in crate::capture) fn command(
         cmd.args(["-vaapi_device", &node]);
     }
     encoding::raw_video(&mut cmd, "bgr0", frame.width, frame.height, s);
+    *prepared.audio.game.lock().unwrap() = game;
     let tracks = audio::configure(&mut cmd, s, &prepared.audio)?;
     let mut filter = format!(
         "scale={}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2:out_color_matrix=bt709,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1",

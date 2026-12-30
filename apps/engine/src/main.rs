@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 
 mod capture;
+#[path = "../../clipboard.rs"]
+mod clipboard;
 mod discord;
 mod ipc;
 #[cfg(target_os = "linux")]

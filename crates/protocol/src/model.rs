@@ -54,12 +54,14 @@ pub struct Sources {
     #[serde(default)]
     pub audio_applications: Vec<Choice>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     #[serde(default)]
     pub game_presets: Option<Vec<crate::GamePreset>>,
     #[serde(default)]
     pub preferences: Option<crate::Preferences>,
+    #[serde(default)]
+    pub replay_options: Option<crate::ReplayOptions>,
     pub pid: u32,
     pub settings: Settings,
     #[serde(default)]
@@ -258,6 +260,9 @@ pub struct ClipEdit {
     pub quality: Quality,
     pub limit_mb: Option<u32>,
     pub output: EditOutput,
+    /// Master, optional system group, isolated tracks. Muted faders send zero.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub levels: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,6 +287,7 @@ pub enum Quality {
 pub enum EditOutput {
     Library { title: String },
     Export { path: PathBuf },
+    Audio { path: PathBuf },
     Clipboard,
 }
 

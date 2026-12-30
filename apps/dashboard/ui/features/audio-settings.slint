@@ -99,7 +99,7 @@ export component AudioSettings inherits VerticalLayout {
             label: "Audio tracks"; last: true;
             SettingChoice {
                 accessible-label: "Audio tracks";
-                model: root.app-audio && Store.supports-app-tracks ? ["Mixed", "Separate", "Per application"] : ["Mixed", "Separate"];
+                model: root.app-audio ? ["Mixed", "Separate", "Per application"] : ["Mixed", "Separate"];
                 current-index <=> Store.audio-track-mode;
             }
         }

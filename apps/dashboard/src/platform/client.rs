@@ -4,8 +4,15 @@ pub(super) use startup::start_recorder;
 
 use crate::{AppPage, Dashboard, Shortcuts};
 use anyhow::{Context, Result};
-use clipp_protocol::{Clip, Command, Settings, Sources, Status, UpdatePhase, request};
+use clipp_protocol::{
+    Clip, ClipEdit, Command, RenderState, Settings, Sources, Status, UpdatePhase, cancel_render,
+    request,
+};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread;
 use std::time::Duration;
 
@@ -17,11 +24,12 @@ pub enum Job {
     Preset(Command),
     SaveShortcuts(Shortcuts),
     Request(Command),
-    Render(Box<clipp_protocol::ClipEdit>),
+    Render(Box<ClipEdit>, RenderHandle),
+    CheckRenderCancel,
     Updater(Command),
     Sources,
     RefreshCaptureSources,
-    Browse(Browse),
+    Browse(PageRequest),
     Detail { id: String, token: u64 },
     Stop,
 }
@@ -38,6 +46,12 @@ pub struct Browse {
 }
 
 #[derive(Default)]
+pub struct PageRequest {
+    pub token: u64,
+    pub browse: Browse,
+}
+
+#[derive(Default)]
 pub struct Page {
     pub number: u32,
     pub clips: Vec<Clip>,
@@ -49,16 +63,22 @@ pub struct Page {
 pub enum Update {
     TrashSettled(usize),
     Connecting,
-    Render(Result<(u32, u64), String>),
+    // No job key if the user cancelled before submission.
+    Render(Result<Option<(u32, u64)>, String>),
     Favorite(String, Result<(), String>),
     Offline(String),
     Status(Box<Status>),
     UpdaterResult(Result<(), String>),
     PresetResult(std::path::PathBuf, bool, Result<(), String>),
     SettingsResult(Result<(), String>),
+    MicrophoneResult {
+        status: Option<Box<Status>>,
+        result: Result<(), String>,
+        from_settings: bool,
+    },
     ShortcutsResult(Result<(), String>),
     Library {
-        browse: Browse,
+        token: u64,
         page: Page,
     },
     Detail {
@@ -67,6 +87,74 @@ pub enum Update {
     },
     Sources(Sources),
     Message(String),
+}
+
+// The worker owns cancellation even if the UI exits before dispatching the reply.
+#[derive(Clone, Default)]
+pub struct RenderHandle(Arc<AtomicBool>);
+
+pub(crate) struct ActiveRender {
+    key: (u32, u64),
+    handle: RenderHandle,
+}
+
+impl ActiveRender {
+    pub(crate) fn check_cancel(
+        &self,
+        cancel: impl FnOnce(u32, u64) -> Result<()>,
+        send: impl Fn(Update),
+    ) {
+        if self.handle.0.swap(false, Ordering::AcqRel)
+            && let Err(error) = cancel(self.key.0, self.key.1)
+        {
+            send(Update::Message(error.to_string()));
+        }
+    }
+
+    fn running(&self, status: &Status) -> bool {
+        status.render.as_ref().is_some_and(|job| {
+            self.key == (status.pid, job.token) && matches!(job.state, RenderState::Running(_))
+        })
+    }
+}
+
+impl RenderHandle {
+    pub fn cancel(&self, jobs: &SyncSender<Job>) {
+        // A full queue already guarantees the worker will wake up.
+        if !self.0.swap(true, Ordering::AcqRel) {
+            let _ = jobs.try_send(Job::CheckRenderCancel);
+        }
+    }
+
+    pub(crate) fn submit(
+        self,
+        edit: Box<ClipEdit>,
+        request: impl FnOnce(&Command) -> Result<serde_json::Value>,
+        cancel: impl FnOnce(u32, u64) -> Result<()>,
+        send: impl Fn(Update),
+    ) -> Option<ActiveRender> {
+        if self.0.load(Ordering::Acquire) {
+            send(Update::Render(Ok(None)));
+            return None;
+        }
+        let result = request(&Command::Render { edit }).and_then(|reply| {
+            let pid = u32::try_from(reply["pid"].as_u64().context("Missing recorder PID")?)?;
+            let token = reply["token"].as_u64().context("Missing render token")?;
+            Ok((pid, token))
+        });
+        match result {
+            Ok(key) => {
+                let active = ActiveRender { key, handle: self };
+                active.check_cancel(cancel, &send);
+                send(Update::Render(Ok(Some(key))));
+                Some(active)
+            }
+            Err(error) => {
+                send(Update::Render(Err(error.to_string())));
+                None
+            }
+        }
+    }
 }
 
 pub struct Client {
@@ -134,7 +222,11 @@ pub fn start() -> Result<Client> {
 }
 
 // Combine only adjacent reads. Never reorder writes, recorder commands or Stop.
-fn latest_browse(mut next: Browse, jobs: &Receiver<Job>, pending: &mut Option<Job>) -> Browse {
+fn latest_browse(
+    mut next: PageRequest,
+    jobs: &Receiver<Job>,
+    pending: &mut Option<Job>,
+) -> PageRequest {
     while let Ok(job) = jobs.try_recv() {
         match job {
             Job::Browse(newer) => next = newer,
@@ -154,7 +246,8 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
     let mut pending_trash = 0;
     let mut connected = false;
     let mut status_before: Option<Status> = None;
-    let mut browse = Browse::default();
+    let mut render: Option<ActiveRender> = None;
+    let mut browse = PageRequest::default();
     loop {
         let job = if pending.is_some() {
             pending.take()
@@ -185,25 +278,33 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                 Err(_) => return,
             }
         };
+        if let Some(active) = &render {
+            active.check_cancel(cancel_render, &send);
+        }
         let connect = matches!(job, Some(Job::Connect));
         let mut after_status = None;
+        let mut microphone = None;
         match job {
             Some(Job::Stop) => return,
             Some(Job::Connect) => send(Update::Connecting),
             Some(Job::Settings(edit)) => {
                 let (before, after) = *edit;
+                let microphone_changed = before.microphone != after.microphone;
                 let result = configure(|settings| {
                     crate::features::settings::apply_edit(settings, &before, after)
                 });
-                after_status = Some(Update::SettingsResult(result));
+                if microphone_changed {
+                    microphone = Some((result, true));
+                } else {
+                    after_status = Some(Update::SettingsResult(result));
+                }
             }
             Some(Job::Microphone(id)) => {
-                if let Err(error) = configure(|settings| {
+                let result = configure(|settings| {
                     settings.microphone = id;
                     Ok(())
-                }) {
-                    send(Update::Message(error));
-                }
+                });
+                microphone = Some((result, false));
             }
             Some(Job::SaveShortcuts(shortcuts)) => {
                 let result = configure(|settings| {
@@ -212,15 +313,10 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                 });
                 after_status = Some(Update::ShortcutsResult(result));
             }
-            Some(Job::Render(edit)) => {
-                let result = request(&Command::Render { edit }).and_then(|reply| {
-                    Ok((
-                        reply["pid"].as_u64().context("Missing recorder PID")? as u32,
-                        reply["token"].as_u64().context("Missing render token")?,
-                    ))
-                });
-                send(Update::Render(result.map_err(|e| e.to_string())));
+            Some(Job::Render(edit, handle)) => {
+                render = handle.submit(edit, request, cancel_render, &send);
             }
+            Some(Job::CheckRenderCancel) => {}
             Some(Job::Request(command)) => {
                 if matches!(command, Command::TrashBatch { .. }) {
                     pending_trash += 1;
@@ -276,8 +372,9 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                 revision = None;
                 if let Some(current) = &status_before {
                     refresh_page(&mut browse, &mut revision, current, &send);
-                    continue;
                 }
+                // Offline navigation only changes the view for the next successful status.
+                continue;
             }
             Some(Job::Detail { id, token }) => send(Update::Detail {
                 token,
@@ -291,17 +388,27 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
         } else {
             status()
         };
+        // Status.last_event can report the same rejection. Deliver it with the
+        // result so retry is available before a library refresh can block.
+        let publish = |status| {
+            if let Some((result, from_settings)) = microphone {
+                send(Update::MicrophoneResult {
+                    status,
+                    result,
+                    from_settings,
+                });
+            } else if let Some(status) = status {
+                send(Update::Status(status));
+            }
+        };
         match result {
             Ok(status) => {
+                render = render.filter(|active| active.running(&status));
                 let first_connection = !connected;
                 connected = true;
-                if status_before
-                    .as_ref()
-                    .is_none_or(|old| !same_status(old, &status))
-                {
-                    send(Update::Status(Box::new(status.clone())));
-                    status_before = Some(status.clone());
-                }
+                publish(
+                    (status_before.as_ref() != Some(&status)).then(|| Box::new(status.clone())),
+                );
                 // An accepted command can still be waiting on the media worker.
                 // Reconcile exactly the requests sent before this idle status.
                 if pending_trash > 0 && status.jobs == 0 {
@@ -309,6 +416,7 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                     revision = None;
                 }
                 refresh_page(&mut browse, &mut revision, &status, &send);
+                status_before = Some(status);
                 if first_connection {
                     match sources() {
                         Ok(value) => send(Update::Sources(value)),
@@ -323,6 +431,7 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                 status_before = None;
                 revision = None;
                 send(Update::Offline(error.to_string()));
+                publish(None);
             }
         }
         if let Some(update) = after_status {
@@ -343,24 +452,13 @@ fn configure(edit: impl FnOnce(&mut Settings) -> Result<()>) -> Result<(), Strin
     .map_err(|e| e.to_string())
 }
 
-fn same_status(old: &Status, new: &Status) -> bool {
-    old.pid == new.pid
-        && old.settings == new.settings
-        && old.game_presets == new.game_presets
-        && old.capture == new.capture
-        && old.last_event == new.last_event
-        && old.library_revision == new.library_revision
-        && old.jobs == new.jobs
-        && old.render == new.render
-        && old.update == new.update
+fn status() -> Result<Status> {
+    decode_status(request(&Command::Status)?)
 }
 
-fn status() -> Result<Status> {
-    let mut status: Status = serde_json::from_value(request(&Command::Status)?)?;
-    status
-        .settings
-        .screenshot_hotkey
-        .clone_from(&status.screenshot_hotkey);
+fn decode_status(reply: serde_json::Value) -> Result<Status> {
+    let mut status: Status = serde_json::from_value(reply)?;
+    status.settings.screenshot_hotkey = status.screenshot_hotkey.take();
     status.settings.preview_hotkey = status.preview_hotkey.take();
     status.settings.discord_game = status.discord_game;
     status.settings.discord_presence = status.discord_presence;
@@ -370,6 +468,7 @@ fn status() -> Result<Status> {
     status.settings.trash_retention_days = status.trash_retention_days;
     status.settings.dashboard_hardware_acceleration = status.dashboard_hardware_acceleration;
     status.settings.preferences = status.preferences.take();
+    status.settings.replay_options = status.replay_options.take();
     status.settings.recording_options = status.recording_options;
     status.settings.encoding = status.encoding;
     Ok(status)
@@ -384,7 +483,7 @@ fn detail(id: String) -> Result<Clip> {
 }
 
 fn refresh_page(
-    browse: &mut Browse,
+    request: &mut PageRequest,
     revision: &mut Option<(u32, u64)>,
     status: &Status,
     send: impl Fn(Update),
@@ -393,14 +492,12 @@ fn refresh_page(
     if *revision == Some(marker) {
         return;
     }
-    match read_page(browse, status.screenshot_hotkey.is_some()) {
+    match read_page(&request.browse, status.settings.screenshot_hotkey.is_some()) {
         Ok(page) => {
             *revision = Some(marker);
-            // The UI matches the original request even if the last page disappeared.
-            let requested = browse.clone();
-            browse.number = page.number;
+            request.browse.number = page.number;
             send(Update::Library {
-                browse: requested,
+                token: request.token,
                 page,
             });
         }
@@ -490,17 +587,66 @@ fn read_page(browse: &Browse, screenshot_support: bool) -> Result<Page> {
 }
 
 #[test]
+fn normalized_status_detects_independent_changes_from_legacy_replies() -> Result<()> {
+    use serde_json::json;
+
+    let legacy = json!({
+        "pid": 1, "settings": {}, "capture": {}, "last_event": "",
+        "library_revision": 0, "jobs": 0
+    });
+    let before = decode_status(legacy.clone())?;
+    assert!(before.settings.screenshot_hotkey.is_none());
+    assert!(before.render.is_none());
+    let changes = json!({
+        "pid": 2, "settings": {"fps": 30}, "capture": {"active": true},
+        "last_event": "Saved", "library_revision": 1, "jobs": 1,
+        "game_presets": [], "preferences": {"budget_gib": 25},
+        "render": {"token": 7, "state": {"running": 20}},
+        "update": clipp_protocol::UpdateStatus {
+            phase: UpdatePhase::Checking, ..Default::default()
+        },
+        "screenshot_hotkey": "", "recording_options": {}, "encoding": {},
+        "discord_presence": false, "discord_game": false, "start_clips_muted": false,
+        "playback_volume": 0, "theme": "oled", "dashboard_hardware_acceleration": false,
+        "trash_retention_days": 0, "replay_options": {"buffer_seconds": 367}
+    });
+    for (field, value) in changes.as_object().unwrap() {
+        let mut reply = legacy.clone();
+        reply[field] = value.clone();
+        let changed = decode_status(reply.clone())?;
+        assert_ne!(before, changed, "{field}");
+        assert_eq!(changed, decode_status(reply)?, "{field}");
+    }
+
+    for key in ["", "F7"] {
+        let mut reply = legacy.clone();
+        reply["screenshot_hotkey"] = json!(key);
+        let wire = serde_json::to_value(serde_json::from_value::<Status>(reply)?)?;
+        assert_eq!(wire["screenshot_hotkey"], key);
+        assert!(wire["settings"].get("screenshot_hotkey").is_none());
+        let status = decode_status(wire)?;
+        assert_eq!(status.settings.screenshot_hotkey.as_deref(), Some(key));
+        assert!(status.screenshot_hotkey.is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn rapid_browsing_stops_at_the_first_non_navigation_job() {
     let (tx, rx) = mpsc::channel();
-    let page = |number| Browse {
-        number,
-        ..Default::default()
+    let page = |number, token| PageRequest {
+        token,
+        browse: Browse {
+            number,
+            ..Default::default()
+        },
     };
-    tx.send(Job::Browse(page(2))).unwrap();
+    tx.send(Job::Browse(page(2, 12))).unwrap();
     tx.send(Job::Favorite("clip".into(), true)).unwrap();
-    tx.send(Job::Browse(page(3))).unwrap();
+    tx.send(Job::Browse(page(3, 13))).unwrap();
     let mut pending = None;
-    assert_eq!(latest_browse(page(1), &rx, &mut pending).number, 2);
+    let latest = latest_browse(page(1, 11), &rx, &mut pending);
+    assert_eq!((latest.browse.number, latest.token), (2, 12));
     assert!(matches!(pending, Some(Job::Favorite(_, true))));
-    assert!(matches!(rx.try_recv(),Ok(Job::Browse(b)) if b.number==3));
+    assert!(matches!(rx.try_recv(), Ok(Job::Browse(b)) if b.browse.number == 3 && b.token == 13));
 }

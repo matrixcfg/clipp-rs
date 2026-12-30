@@ -141,8 +141,8 @@ impl App {
         if !self.begin_navigation(ui) {
             return;
         }
-        match &route {
-            Route::Browse(browse) => {
+        match route {
+            Route::Browse(ref browse) => {
                 if !self.load_browse(ui, browse.clone()) {
                     return;
                 }
@@ -151,7 +151,6 @@ impl App {
             }
             Route::Settings(section) => {
                 self.stop_player(ui);
-                let section = *section;
                 ui.set_settings_section(section);
                 ui.set_page(AppPage::Settings);
                 if ui.get_connected()
@@ -160,8 +159,8 @@ impl App {
                     self.refresh_sources(ui, false);
                 }
             }
-            Route::Clip { id, browse } => {
-                self.request_clip(ui, id, browse.clone(), history_index, None);
+            Route::Clip { ref id, browse } => {
+                self.request_clip(ui, id, browse, history_index, None);
                 return;
             }
         }
@@ -258,12 +257,10 @@ impl App {
         token: u64,
         result: Result<Clip, String>,
     ) {
-        if self
+        if let Some(request) = self
             .requested_clip
-            .as_ref()
-            .is_some_and(|request| request.token == token)
+            .take_if(|request| request.token == token)
         {
-            let request = self.requested_clip.take().unwrap();
             match result {
                 Ok(clip) => self.show_clip(
                     ui,
@@ -319,6 +316,7 @@ impl App {
         if !self.load_browse(ui, browse.clone()) {
             return;
         }
+        self.close_editor(ui);
         crate::platform::frame::leave_player_fullscreen(ui);
         self.show_browse(ui);
         let position = fullscreen.as_ref().map(|start| start.position);
@@ -336,6 +334,7 @@ impl App {
             },
             history_index,
         );
+        self.saved_clip_opened(&clip.id);
         self.selected = Some(clip);
         self.start_player(ui, position);
         if position.is_some() && self.player.is_some() {

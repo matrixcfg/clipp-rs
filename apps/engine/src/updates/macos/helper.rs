@@ -1,5 +1,6 @@
-use super::{installation, manifest};
+use super::installation;
 use crate::capture::{FREE_SPACE_RESERVE, available_space};
+use crate::updates::manifest;
 use anyhow::{Context, Result, bail, ensure};
 use semver::Version;
 use sha2::{Digest, Sha256};

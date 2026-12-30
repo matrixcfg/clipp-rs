@@ -1,40 +1,19 @@
 pub(super) mod helper;
 pub(super) mod installation;
 
-use super::manifest::{self, Artifact};
+#[cfg(test)]
 use anyhow::Result;
-use semver::Version;
-use serde::Deserialize;
 
 pub(super) use super::unix::{FEED, STAGED_FILE};
 
-// Deserialize just this build's entry so duplicate keys are an error.
-#[derive(Deserialize)]
-pub(super) struct Platforms {
-    #[cfg_attr(target_arch = "aarch64", serde(rename = "macos-aarch64-dmg"))]
-    #[cfg_attr(target_arch = "x86_64", serde(rename = "macos-x86_64-dmg"))]
-    image: Artifact,
-}
-
 #[cfg(target_arch = "aarch64")]
-const MAC_IMAGE: (&str, &str) = ("arm64", "macos-aarch64-dmg");
+pub(super) const MAC_IMAGE: (&str, &str) = ("arm64", "macos-aarch64-dmg");
 #[cfg(target_arch = "x86_64")]
-const MAC_IMAGE: (&str, &str) = ("x64", "macos-x86_64-dmg");
-
-impl Platforms {
-    pub(super) fn select(self, v: &Version) -> Result<(Artifact, String, &'static str)> {
-        let (arch, purpose) = MAC_IMAGE;
-        Ok((
-            self.image,
-            format!("clipp-rs-{v}-macos-{arch}.dmg"),
-            purpose,
-        ))
-    }
-}
+pub(super) const MAC_IMAGE: (&str, &str) = ("x64", "macos-x86_64-dmg");
 
 #[test]
 fn disk_image_matches_the_build_architecture_and_signature_purpose() -> Result<()> {
-    use super::manifest::{asset, parse, parse_key, version};
+    use crate::updates::manifest::{asset, parse, parse_key, version};
 
     let signatures: serde_json::Value = serde_json::from_str(include_str!("test-signatures.json"))?;
     let key = parse_key(signatures["key"].as_str().unwrap())?;

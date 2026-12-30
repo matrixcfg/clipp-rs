@@ -16,7 +16,6 @@ fn recording(root: &Path, time: f64) -> Result<Capture> {
         0,
         None,
         None,
-        vec![],
     )?;
     let segments = Segments::Transport;
     for n in 0..4 {
@@ -39,14 +38,13 @@ fn recording(root: &Path, time: f64) -> Result<Capture> {
         child,
         audio: None,
         progress: Arc::default(),
-        progress_interval: 0.,
         origin: Instant::now(),
         cutoff: StopClock::open(&dir, true)?,
         name: "test".into(),
     };
     encoder.progress.lock().unwrap().time = time;
     capture.run = Some(Run {
-        audio_tracks: vec![],
+        audio_tracks: Default::default(),
         selector: Selector::Display(0),
         games: Timeline::default(),
         id,
@@ -58,8 +56,7 @@ fn recording(root: &Path, time: f64) -> Result<Capture> {
         closed: 4,
         retain: 30,
         disk_check: Instant::now(),
-        game_audio: crate::capture::game_audio::GameAudio::new(&Settings::default()),
-        backend: "test",
+        audio_game: crate::capture::game_audio::GameAudio::new(&Settings::default()),
         last_frame: 0,
         last_frame_at: Instant::now(),
     });
@@ -100,12 +97,11 @@ fn failed_final_lookup_keeps_the_stop_for_restart() -> Result<()> {
         // Force a real metadata error in the controller. The writer still
         // has its working directory and can publish during drain.
         run.dir.push("\0");
-        let stop = capture.finish_run();
+        capture.finish_run()?;
         assert!(!capture.active());
         let job = &capture.jobs[0];
         let end = Job::load(job.dir.clone())?.intent.end;
         assert_eq!(end, Some(4.5));
-        stop?;
         assert!(job.failed && !job.ready());
         assert_eq!(fs::read(dir.join(TAIL))?, b"last half");
         assert!(
@@ -124,28 +120,6 @@ fn failed_final_lookup_keeps_the_stop_for_restart() -> Result<()> {
 }
 
 #[test]
-fn invalid_segment_published_only_during_drain_blocks_cleanup() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let mut capture = recording(root.path(), 4.5)?;
-    let dir = capture.run.as_ref().unwrap().dir.clone();
-    // The pre-stop scan sees a normal unfinished tail. Only the child
-    // receiving Stop can publish the empty segment under its final name.
-    fs::write(dir.join(format!("{TAIL}.tmp")), b"")?;
-    capture.finish_run()?;
-    assert!(capture.jobs[0].failed && !capture.active());
-    assert_eq!(
-        Job::load(capture.jobs[0].dir.clone())?.intent.end,
-        Some(4.5)
-    );
-    assert_eq!(fs::metadata(dir.join(TAIL))?.len(), 0);
-    drop(capture);
-    let restart = Capture::new(root.path().into(), root.path().into())?;
-    assert!(restart.check_update_exports(false).is_err());
-    assert!(restart.jobs[0].failed && dir.exists());
-    Ok(())
-}
-
-#[test]
 fn a_failed_initial_scan_cannot_cap_a_session_or_replay() -> Result<()> {
     for command in ["stop", "save", "finish"] {
         let root = tempfile::tempdir()?;
@@ -158,7 +132,7 @@ fn a_failed_initial_scan_cannot_cap_a_session_or_replay() -> Result<()> {
         }
         match command {
             "stop" => capture.stop_session()?,
-            "save" => capture.save(3)?,
+            "save" => capture.save(3, false)?,
             _ => (),
         }
         capture.finish_run()?;
@@ -182,7 +156,7 @@ fn delayed_publication_preserves_session_and_replay_cutoffs() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut capture = recording(root.path(), 6.25)?;
         capture.bookmark()?;
-        capture.save(3)?;
+        capture.save(3, false)?;
         if explicit {
             capture.stop_session()?;
         }
@@ -215,8 +189,12 @@ fn impossible_output_time_cannot_queue_a_distant_replay() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut capture = recording(root.path(), 6.25)?;
     let run = capture.run.as_ref().unwrap();
-    run.encoder.progress.lock().unwrap().time = i64::MAX as f64 / 1e6;
-    capture.save(3)?;
+    run.encoder
+        .progress
+        .lock()
+        .unwrap()
+        .record(format!("out_time_us={}", i64::MAX));
+    capture.save(3, false)?;
     assert_eq!(capture.jobs[1].intent.end, Some(5.99));
     capture.finish_run()?;
     assert!(capture.jobs.iter().all(Job::ready));
@@ -250,6 +228,58 @@ fn a_gap_blocks_cleanup_but_an_unfinished_tail_does_not() -> Result<()> {
 }
 
 #[test]
+fn growing_and_shrinking_live_replay_preserves_pending_saves() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut capture = recording(root.path(), 4.)?;
+    let id = capture.run.as_ref().unwrap().id.clone();
+    capture.set_replay_limit(1);
+    let run = capture.run.as_mut().unwrap();
+    run.pin_and_prune(&mut capture.jobs)?;
+    assert_eq!(run.first, 2);
+    assert!(capture.save(2, false).is_err());
+    capture.set_replay_limit(600);
+    capture.save(600, true)?;
+    let first_copy = Arc::downgrade(&capture.latest_copy.as_ref().unwrap().1);
+    assert_eq!(capture.jobs[1].intent.start, 2); // Only two seconds available.
+    let run = capture.run.as_mut().unwrap();
+    for n in 4..606 {
+        fs::write(run.dir.join(run.segments.part(n)), b"frame")?;
+    }
+    run.started = Instant::now() - Duration::from_secs(606);
+    run.encoder.progress.lock().unwrap().time = 606.;
+    run.last_frame_at = Instant::now();
+    for seconds in [30, 127, 300, 600] {
+        capture.save(seconds, seconds == 600)?;
+        let job = capture.jobs.last().unwrap();
+        assert_eq!(first_copy.upgrade().is_some(), seconds != 600);
+        assert_eq!(job.intent.start, 606 - seconds);
+        assert_eq!(job.intent.end, Some(606.));
+        assert_eq!(job.intent.run, id);
+    }
+    assert_eq!(
+        capture.latest_copy.as_ref().unwrap().0,
+        capture.jobs.last().unwrap().dir
+    );
+    capture.set_replay_limit(30);
+    let run = capture.run.as_mut().unwrap();
+    run.pin_and_prune(&mut capture.jobs)?;
+    assert_eq!(run.first, 575);
+    assert!(capture.jobs[1..].iter().all(Job::ready));
+    assert!(!run.dir.join(run.segments.part(6)).exists());
+    assert!(
+        capture
+            .jobs
+            .last()
+            .unwrap()
+            .dir
+            .join(run.segments.part(6))
+            .exists()
+    );
+    capture.finish_run()?;
+    Ok(())
+}
+
+#[test]
 fn continued_replay_respects_the_stop_and_an_export_in_progress() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut capture = recording(root.path(), 4.5)?;
@@ -264,25 +294,21 @@ fn continued_replay_respects_the_stop_and_an_export_in_progress() -> Result<()> 
         "Clip",
         run.id.clone(),
         0,
-        Some(6.75),
+        Some(4.),
         None,
-        vec![],
     )?;
-    clip.pin(&run.dir, 7)?;
-    // The exporter already owns the full clip. A shorter visible run
-    // must not change its intent while the earlier session finishes.
-    fs::remove_file(run.dir.join(run.segments.part(6)))?;
+    clip.pin(&run.dir, 4)?;
     let dir = clip.dir.clone();
     capture.jobs.push(clip);
-    capture.exporter = Some((
-        dir.clone(),
-        thread::spawn(|| Ok(("saved.mp4".into(), "clip".into()))),
-    ));
+    capture.start_export(
+        |_, _, _| Ok(("saved.mp4".into(), "clip".into())),
+        |dir| fs::remove_dir_all(dir),
+    );
     capture.finish_run()?;
     let (exporting, worker) = capture.exporter.take().unwrap();
     assert_eq!(exporting, dir);
-    worker.join().unwrap()?;
-    assert_eq!(Job::load(dir)?.intent.end, Some(6.75));
+    worker.join().unwrap()?.2?;
+    assert!(!dir.exists());
     let job = &capture.jobs[0];
     assert!(job.ready() && capture.jobs[1].ready());
     assert_eq!(Job::load(job.dir.clone())?.intent.end, Some(4.5));

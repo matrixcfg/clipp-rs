@@ -1,7 +1,7 @@
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(unix)]
-mod unix;
 #[cfg(windows)]
 mod windows;
 use super::{GameKey, icon_path, identify};
@@ -28,9 +28,11 @@ pub(in crate::capture) struct Detector {
     revision: u64,
     #[cfg(windows)]
     desktop: windows::Desktop,
+    #[cfg(target_os = "linux")]
+    desktop: linux::Desktop,
     #[cfg(target_os = "macos")]
     desktop: macos::Desktop,
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     reset_presence: bool,
     cache: VecDeque<(PathBuf, Instant, Option<Game>)>,
     sample: Option<(Selector, Instant, Option<PathBuf>)>,
@@ -44,9 +46,8 @@ impl Detector {
             presets: BTreeMap::new(),
             discard_lookup: false,
             revision: 0,
-            #[cfg(any(windows, target_os = "macos"))]
             desktop: Default::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             reset_presence: false,
             cache: VecDeque::new(),
             sample: None,
@@ -71,13 +72,17 @@ impl Detector {
 
     fn invalidate(&mut self) {
         self.cache.clear();
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            self.desktop = Default::default();
-        }
+        self.desktop = Default::default();
         self.sample = None;
         // A result started before the registration must never repopulate the cache.
         self.discard_lookup = self.lookup.is_some();
+    }
+
+    #[cfg(unix)]
+    pub fn status_game(&mut self, selector: Option<Selector>) -> Option<(PathBuf, Game)> {
+        let exe = self.sample(selector?)?;
+        let game = self.game(Some(&exe))?.clone();
+        Some((exe, game))
     }
 
     pub fn sample(&mut self, selector: Selector) -> Option<PathBuf> {

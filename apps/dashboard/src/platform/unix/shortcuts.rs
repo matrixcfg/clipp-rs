@@ -1,11 +1,10 @@
 use crate::{Dashboard, Store};
-#[cfg(target_os = "macos")]
-use slint::winit_030::winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use slint::{
     ComponentHandle,
     winit_030::winit::{
         event::WindowEvent,
         keyboard::{Key, ModifiersState, NamedKey},
+        platform::modifier_supplement::KeyEventExtModifierSupplement,
     },
 };
 
@@ -13,7 +12,7 @@ pub(super) fn attach(ui: &Dashboard) {
     let weak = ui.as_weak();
     ui.global::<Store>().on_record_shortcut(move |row| {
         if let Some(ui) = weak.upgrade() {
-            let active = (0..6).contains(&row) && ui.get_connected() && !ui.get_shortcuts_pending();
+            let active = (0..9).contains(&row) && ui.get_connected() && !ui.get_shortcuts_pending();
             ui.set_capture_row(if active { row } else { -1 });
         }
     });
@@ -22,10 +21,18 @@ pub(super) fn attach(ui: &Dashboard) {
 const MAC: bool = cfg!(target_os = "macos");
 const LAST_FUNCTION: u8 = if MAC { 20 } else { 24 };
 
-fn chord(key: &Key, modifiers: ModifiersState) -> Option<String> {
+fn chord(key: &Key, unmodified: &Key, modifiers: ModifiersState) -> Option<String> {
     let trigger = match key {
         Key::Character(s) if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() => {
             s.to_ascii_uppercase()
+        }
+        // Prefer the logical digit on layouts that require Shift to type it.
+        Key::Character(_)
+            if modifiers.shift_key()
+                && let Key::Character(s) = unmodified
+                && matches!(s.as_bytes(), [b'0'..=b'9']) =>
+        {
+            s.to_string()
         }
         Key::Named(key) => {
             let name = format!("{key:?}");
@@ -79,7 +86,7 @@ pub(super) fn handle(ui: &Dashboard, event: &WindowEvent, modifiers: &mut Modifi
             let key = &event.key_without_modifiers();
             #[cfg(target_os = "linux")]
             let key = &event.logical_key;
-            let Some(chord) = chord(key, *modifiers) else {
+            let Some(chord) = chord(key, &event.key_without_modifiers(), *modifiers) else {
                 crate::app::message(
                     ui,
                     format!(
@@ -89,14 +96,8 @@ pub(super) fn handle(ui: &Dashboard, event: &WindowEvent, modifiers: &mut Modifi
                 return true;
             };
             let mut draft = ui.get_shortcut_draft();
-            match ui.get_capture_row() {
-                0 => draft.replay = chord.into(),
-                1 => draft.session = chord.into(),
-                2 => draft.bookmark = chord.into(),
-                3 => draft.screenshot = chord.into(),
-                4 => draft.alternate = chord.into(),
-                5 => draft.preview = chord.into(),
-                _ => return false,
+            if !draft.set_key(ui.get_capture_row(), chord) {
+                return false;
             }
             ui.set_capture_row(-1);
             ui.set_shortcut_draft(draft);
@@ -106,4 +107,25 @@ pub(super) fn handle(ui: &Dashboard, event: &WindowEvent, modifiers: &mut Modifi
         _ => {}
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shifted_digits_keep_the_modifier_on_both_keyboard_layouts() {
+        let shift = ModifiersState::SHIFT;
+        let key = |s: &str| Key::Character(s.into());
+        assert_eq!(
+            chord(&key("!"), &key("1"), ModifiersState::CONTROL | shift).as_deref(),
+            Some("Ctrl+Shift+1")
+        );
+        assert_eq!(
+            chord(&key("1"), &key("&"), shift).as_deref(),
+            Some("Shift+1")
+        );
+        assert!(chord(&key("!"), &key("1"), ModifiersState::empty()).is_none());
+        assert!(chord(&key("?"), &key("/"), shift).is_none());
+    }
 }

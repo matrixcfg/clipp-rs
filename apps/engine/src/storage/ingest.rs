@@ -1,14 +1,15 @@
 use super::{
     Library, checked,
-    files::{copy_new, open_import_source, publish_new, recording_name, unique_suffix},
+    files::{copy_new, copy_open, open_import_source, publish_new, recording_name, unique_suffix},
+    video::VideoInput,
 };
 use clipp_protocol::Clip;
 use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
-    fs::{self, File},
-    io,
+    fs,
+    io::{self, Seek},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -16,100 +17,106 @@ use std::{
 impl Library {
     pub fn import(&self, path: &Path) -> Result<bool, String> {
         let source = checked(fs::canonicalize(path))?;
-        if !checked(fs::metadata(&source))?.is_file() {
+        let mut locked_source = checked(open_import_source(&source))?;
+        let meta = checked(locked_source.metadata())?;
+        if !meta.is_file() {
             return Err("Choose a local video file".into());
         }
-        let mut locked_source = checked(open_import_source(&source))?;
         let mut digest = Sha256::new();
-        checked(io::copy(&mut locked_source, &mut digest))?;
+        if checked(io::copy(&mut locked_source, &mut digest))? != meta.len() {
+            return Err("The video changed during import".into());
+        }
         let digest: [u8; 32] = digest.finalize().into();
-        let duplicate: Option<(bool, i64)> = checked(
+        let duplicate: Option<(bool, i64, String)> = checked(
             self.db
                 .query_row(
-                    "SELECT ready, trashed FROM clips WHERE source_sha256=?1",
+                    "SELECT ready, trashed, id FROM clips WHERE source_sha256=?1",
                     [&digest[..]],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional(),
         )?;
         match duplicate {
-            Some((true, 0)) => return Ok(false),
-            Some((_, 1)) => {
+            Some((true, 0, _)) => return Ok(false),
+            Some((_, 1, _)) => {
                 return Err("This video is already in Trash. Restore it to re-add it.".into());
             }
-            Some((_, 2)) => return Err("This video is pending permanent deletion.".into()),
+            Some((_, 2, _)) => return Err("This video is pending permanent deletion.".into()),
+            Some((false, 0, id)) => {
+                if self
+                    .recover_pending(&self.managed_dir("media")?, &id, &Default::default())
+                    .map_err(|e| format!("This import is still pending library recovery. {e}"))?
+                {
+                    return Ok(true);
+                }
+                return Err("The pending import's files are missing.".into());
+            }
             Some(_) => return Err("This import is pending library recovery.".into()),
             None => (),
         }
-        let input = self.probe(&source)?;
+        // Windows holds FILE_SHARE_READ through the journal insert. On Unix
+        // the name may already refer to an entirely different video.
+        #[cfg(windows)]
+        let video = VideoInput::Path(&source);
+        #[cfg(unix)]
+        let video = VideoInput::Open(&locked_source);
+        let input = self.probe_input(video)?;
         let id = format!("Import-{}", unique_suffix());
         let filename = format!("{id}.mp4");
+        let media = self.managed_dir("media")?;
         let target = self.root.join("media").join(&filename);
         let staging = target.with_extension("part");
+        // A failed conversion can leave partial output. Keep it separate from
+        // existing stages until the input and the output have both been checked.
+        let scratch = checked(tempfile::tempdir_in(media))?;
+        let output_path = scratch.path().join("video.mp4");
         let title = path
             .file_stem()
             .unwrap_or(OsStr::new("Imported video"))
             .to_string_lossy();
-        let result = (|| {
-            let mp4 = source
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
-            if mp4 && input.mov && input.h264 && input.aac {
-                checked(copy_new(&source, &staging))?;
-            } else {
-                self.normalize(&source, &staging, &input)?;
-                checked(
-                    File::options()
-                        .write(true)
-                        .open(&staging)
-                        .and_then(|file| file.sync_all()),
-                )?;
+        let mp4 = source
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
+        if mp4 && input.mov && input.h264 && input.aac {
+            checked(locked_source.rewind())?;
+            checked(copy_open(&mut locked_source, &output_path, None))?;
+        } else {
+            self.normalize(video, &output_path, &input)?;
+            checked(super::files::sync_staging(&output_path))?;
+        }
+        #[cfg(unix)]
+        {
+            let after = checked(locked_source.metadata())?;
+            if after.len() != meta.len() || checked(after.modified())? != checked(meta.modified())?
+            {
+                return Err("The video changed during import".into());
             }
-            let output = self.probe(&staging)?;
-            if input.duration_ms.abs_diff(output.duration_ms) > (input.duration_ms / 20).max(1000) {
-                return Err("Imported video duration does not match the source".into());
-            }
-            let clip = Clip {
-                favorite: false,
-                id,
-                title: title.into_owned(),
-                path: target,
-                thumbnail: None,
-                game: input.game,
-                game_icon: None,
-                kind: "import".into(),
-                duration_ms: output.duration_ms,
-                created_ms: epoch_millis(SystemTime::now()),
-                bytes: checked(fs::metadata(&staging))?.len(),
-                trashed: false,
-                bookmarks_ms: Vec::new(),
-            };
-            self.publish_video(&clip, &filename, &staging, Some(&digest))?;
-            Ok(true)
-        })();
+        }
+        let output = self.probe(&output_path)?;
+        if input.duration_ms.abs_diff(output.duration_ms) > (input.duration_ms / 20).max(1000) {
+            return Err("Imported video duration does not match the source".into());
+        }
+        let clip = Clip {
+            favorite: false,
+            id,
+            title: title.into_owned(),
+            path: target,
+            thumbnail: None,
+            game: input.game,
+            game_icon: None,
+            kind: "import".into(),
+            duration_ms: output.duration_ms,
+            created_ms: epoch_millis(SystemTime::now()),
+            bytes: checked(fs::metadata(&output_path))?.len(),
+            trashed: false,
+            bookmarks_ms: Vec::new(),
+        };
+        checked(publish_new(&output_path, &staging))?;
+        // Once inserted, recovery owns the staging file even on failure.
+        let verified = self.journal(&clip, &filename, &staging, Some(&digest))?;
         drop(locked_source);
-        if result.is_err() {
-            let _ = fs::remove_file(staging);
-        }
-        result
-    }
-
-    pub(super) fn publish_video(
-        &self,
-        clip: &Clip,
-        filename: &str,
-        staging: &Path,
-        digest: Option<&[u8]>,
-    ) -> Result<(), String> {
-        self.insert(clip, filename, false, digest)?;
-        if let Err(error) = publish_new(staging, &clip.path) {
-            checked(
-                self.db
-                    .execute("DELETE FROM clips WHERE id=?1 AND ready=0", [&clip.id]),
-            )?;
-            return Err(error.to_string());
-        }
-        self.finish_publish(&clip.id, &clip.path)
+        self.publish(&clip, &staging, &verified)?;
+        Ok(true)
     }
 
     pub fn ingest_recording(&self, path: &Path, kind: &str) -> Result<(), String> {
@@ -125,6 +132,8 @@ impl Library {
         if kind != genre {
             return Err("Recording filename and kind disagree".into());
         }
+        // A startup scan can find a competing MP4 before capture verifies it.
+        self.ensure_recording_released(id)?;
         let path = self.root.join("media").join(filename);
         if self.has_clip(id)? {
             self.try_thumbnail(id, &path);
@@ -161,7 +170,7 @@ impl Library {
             bookmarks_ms: Vec::new(),
         };
         self.try_thumbnail(&clip.id, &clip.path);
-        self.insert(&clip, filename, true, None)?;
+        self.insert(&clip, filename, None, None)?;
         Ok(())
     }
 
@@ -181,7 +190,7 @@ impl Library {
             return Err(format!("Choose a .{extension} destination file"));
         }
         let staging = parent.join(format!(".clipp-export-{}.part", unique_suffix()));
-        checked(copy_new(&clip.path, &staging))?;
+        checked(copy_new(&clip.path, &staging, Some(&target)))?;
         let result = checked(publish_new(&staging, &target));
         if result.is_err() {
             let _ = fs::remove_file(staging);

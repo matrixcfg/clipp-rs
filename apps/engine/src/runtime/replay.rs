@@ -95,6 +95,26 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_automatic_replay_without_a_binding() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut settings = Settings {
+            target: clipp_protocol::AUTO_GAME.into(),
+            replay_enabled: true,
+            ..Default::default()
+        };
+        pause_after_interruption(root.path(), &mut settings, None)?;
+        let policy = crate::capture::replay_policy();
+        if cfg!(target_os = "macos") || (policy.pause_on_source_loss && !policy.requires_grant) {
+            assert!(!settings.replay_enabled);
+            assert_eq!(load_settings(root.path())?, settings);
+        } else {
+            assert!(settings.replay_enabled);
+            assert!(!root.path().join("settings.json").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn automatic_game_detection_stays_armed_between_windows() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut settings = Settings {

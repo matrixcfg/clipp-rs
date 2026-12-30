@@ -5,14 +5,16 @@ use std::{
         process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::{Child, Command, Stdio},
     ptr,
 };
 use windows_sys::Win32::System::{JobObjects::*, Threading::CREATE_NO_WINDOW};
 
 pub fn media_command(program: &Path) -> Command {
     let mut command = Command::new(program);
-    command.creation_flags(CREATE_NO_WINDOW);
+    command
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
     command
 }
 

@@ -1,5 +1,4 @@
 mod backdrop;
-pub(super) mod clipboard;
 pub(crate) mod diagnostics;
 pub(crate) mod dialogs;
 pub(crate) mod frame;

@@ -43,13 +43,18 @@ async fn connect(name: &str) -> Result<NamedPipeClient> {
     .context("Engine control pipe stayed busy")?
     .context("Connecting to engine control pipe")
 }
+pub(super) fn server_pid(pipe: &NamedPipeClient) -> Result<u32> {
+    let mut pid = 0;
+    ensure!(
+        unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } != 0,
+        "Cannot identify pipe server"
+    );
+    Ok(pid)
+}
+
 pub fn verify_pipe_server(pipe: &NamedPipeClient, me: &str) -> Result<()> {
+    let pid = server_pid(pipe)?;
     unsafe {
-        let mut pid = 0;
-        ensure!(
-            GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) != 0,
-            "Cannot identify pipe server"
-        );
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         ensure!(!h.is_null(), "Cannot inspect pipe server");
         let h = OwnedHandle::from_raw_handle(h);

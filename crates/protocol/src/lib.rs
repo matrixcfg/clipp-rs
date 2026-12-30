@@ -1,6 +1,7 @@
 mod artwork;
 pub use artwork::{artwork_path, icon_path};
 pub mod media;
+pub mod mixer;
 mod model;
 #[cfg_attr(unix, path = "paths/unix.rs")]
 #[cfg_attr(windows, path = "paths/windows.rs")]
@@ -20,12 +21,13 @@ pub use model::{
 };
 #[cfg(unix)]
 pub use pipe::runtime_dir;
+pub use pipe::{cancel_render, request, scope, serve};
 #[cfg(windows)]
 pub use pipe::{current_user_sid, verify_pipe_server};
-pub use pipe::{request, scope, serve};
 pub use settings::{
     AUTO_GAME, AppTheme, ApplicationAudio, AudioTracks, DEFAULT_SCREENSHOT_HOTKEY,
-    MAX_AUDIO_TRACKS, Preferences, RecordingOptions, Settings,
+    MAX_AUDIO_APPLICATIONS, MAX_AUDIO_TRACKS, MAX_REPLAY_SECONDS, Preferences, RecordingOptions,
+    ReplayOptions, ReplayShortcut, Settings,
 };
 
 pub const MAX_FRAME: usize = 256 * 1024;

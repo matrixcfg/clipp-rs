@@ -27,7 +27,7 @@ pub struct Outcome {
 }
 
 pub fn write_json(root: &Path, name: &str, value: &impl Serialize) -> Result<()> {
-    crate::updates::write_bytes(root, name, &serde_json::to_vec(value)?)
+    super::write_bytes(root, name, &serde_json::to_vec(value)?)
 }
 
 pub fn take_outcome(root: &Path) -> Option<Outcome> {
@@ -117,7 +117,7 @@ pub async fn prepare(stage: TempDir, version: &Version, json: &[u8]) -> Result<P
         digest(image.try_clone()?)? == digest(lock(&source, false)?)?,
         "Update helper copy differs from the engine"
     );
-    File::create_new(dir.join(super::FEED))?.write_all(json)?;
+    File::create_new(dir.join("latest.json"))?.write_all(json)?;
     let (child, signals) = launcher::coordinator(&helper, &format!("--update-helper {version}"))?;
     let prepared = Prepared {
         child,
@@ -164,13 +164,13 @@ pub(super) fn verified_setup(
     prereleases: bool,
     key: &minisign_verify::PublicKey,
 ) -> Result<File> {
-    let json = limited(&stage.join(super::FEED), manifest::MANIFEST_LIMIT)?;
+    let json = limited(&stage.join("latest.json"), manifest::MANIFEST_LIMIT)?;
     let release = manifest::parse(&json, target)?;
     ensure!(
         release.eligible(current, prereleases),
         "Release is outside the configured channel"
     );
-    let mut setup = lock(&stage.join(super::STAGED_FILE), false)?;
+    let mut setup = lock(&stage.join("setup.exe"), false)?;
     release.verify_setup(&mut setup, key, || Ok(()))?;
     Ok(setup)
 }
@@ -209,8 +209,8 @@ pub fn run(tag: &str, events: &str) -> Result<()> {
     transaction
         .try_lock()
         .context("Another update is in progress")?;
-    let prefs = crate::updates::Preferences::read(&root)?;
-    let path = stage.join(super::STAGED_FILE);
+    let prefs = super::Preferences::read(&root)?;
+    let path = stage.join("setup.exe");
     let setup = verified_setup(
         stage,
         &target,
@@ -303,23 +303,28 @@ pub fn run(tag: &str, events: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn cancelled_coordinator_is_reaped_without_waiting_for_its_readiness() -> Result<()> {
-        let root = tempfile::tempdir()?;
+
+    fn pending_coordinator(root: &TempDir) -> Result<Prepared> {
         let cache = root.path().join("updates");
         fs::create_dir(&cache)?;
-        let stage = tempfile::tempdir_in(&cache)?;
+        let stage = tempfile::tempdir_in(cache)?;
         let (child, signals) = launcher::coordinator(
             &super::super::tests::staged_test_image(stage.path())?,
-            "--exact updates::windows::tests::inert_coordinator --skip",
+            super::super::tests::COORDINATOR,
         )?;
-        let witness = child.try_clone()?;
-        let pending = Prepared {
+        Ok(Prepared {
             child,
             signals,
             stage,
             committed: false,
-        };
+        })
+    }
+
+    #[test]
+    fn cancelled_coordinator_is_reaped_without_waiting_for_its_readiness() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let pending = pending_coordinator(&root)?;
+        let witness = pending.child.try_clone()?;
         drop(pending);
         assert!(launcher::signalled(&witness)?);
         Ok(())
@@ -328,20 +333,8 @@ mod tests {
     #[test]
     fn helper_exit_during_recorder_drain_rejects_commit() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let cache = root.path().join("updates");
-        fs::create_dir(&cache)?;
-        let stage = tempfile::tempdir_in(cache)?;
-        let (child, signals) = launcher::coordinator(
-            &super::super::tests::staged_test_image(stage.path())?,
-            "--exact updates::windows::tests::inert_coordinator --skip",
-        )?;
-        launcher::wait_signal(&signals.ready, &child, 10_000)?;
-        let prepared = Prepared {
-            child,
-            signals,
-            stage,
-            committed: false,
-        };
+        let prepared = pending_coordinator(&root)?;
+        launcher::wait_signal(&prepared.signals.ready, &prepared.child, 10_000)?;
         assert_ne!(
             unsafe {
                 windows_sys::Win32::System::Threading::TerminateProcess(

@@ -6,8 +6,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { checkBuildRecord, compareVersions, macBuildVersion, notesFor, packageVersion, prepare, publicationFlags, repo, resourceFor,
-  validatePublication, validateRun, verifyAssets, workspaceVersion } from '../release.mjs';
+import { checkBuildRecord, compareVersions, macBuildVersion, notesFor, packageVersion, prepare, publicationFlags, publicKey, repo, resourceFor,
+  validatePublication, validateRun, verifyAssets, verifyBuild, workspaceVersion } from '../release.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const read = file => readFileSync(file, 'utf8');
@@ -123,12 +123,21 @@ test('the validated run, build-time commit and compiled key bind the staged inst
     assert.throws(() => checkBuildRecord(built, source, 'key', { ...tested, ...patch }));
 });
 
+function withPublicKey(key, check) {
+  const prior = process.env.CLIPP_UPDATE_PUBLIC_KEY;
+  try {
+    process.env.CLIPP_UPDATE_PUBLIC_KEY = key;
+    check();
+  } finally {
+    if (prior === undefined) delete process.env.CLIPP_UPDATE_PUBLIC_KEY;
+    else process.env.CLIPP_UPDATE_PUBLIC_KEY = prior;
+  }
+}
+
 test('empty public-key overrides use the project key and invalid overrides fail closed', () => {
   const projectKey = read(join(root, 'assets/update-key.pub')).trim();
-  for (const override of ['', '  ']) {
-    assert.equal(execFileSync(process.execPath, [cli, 'public-key'], {
-      env: { ...process.env, CLIPP_UPDATE_PUBLIC_KEY: override }, encoding: 'utf8' }).trim(), projectKey);
-  }
+  for (const override of ['', '  '])
+    withPublicKey(override, () => assert.equal(publicKey(), projectKey));
   const invalid = spawnSync(process.execPath, [cli, 'public-key'], { env: { ...process.env, CLIPP_UPDATE_PUBLIC_KEY: 'invalid' } });
   assert.equal(invalid.status, 1);
 });
@@ -160,7 +169,8 @@ test('Windows signing and hosted publication round trip rejects altered artifact
       if (expected) assert.equal(result.status, 0, result.stderr);
       else assert.notEqual(result.status, 0, 'unexpected success');
     };
-    const verify = ps('verify-release.ps1', '-Offline', '-Version', version, '-Directory', signed, '-ExpectedSetupHash', hash);
+    const verifyArgs = directory => ps('verify-release.ps1', '-Offline', '-Version', version, '-Directory', directory, '-ExpectedSetupHash', hash);
+    const verify = verifyArgs(signed);
     const checksum = () => run(process.execPath, [cli, 'checksums', signed, version], true);
     // Exercise the real local signing command. The temporary checkout has its own signing helper and test key.
     const fixtureScripts = join(dir, 'scripts');
@@ -242,15 +252,18 @@ test('Windows signing and hosted publication round trip rejects altered artifact
     restore({ ...proof, validation: proof.validation.replace(hash, changedHash) }, false);
     writeFileSync(join(source, name), pristineSetup);
     writeFileSync(join(source, 'build.json'), JSON.stringify(record));
-    run(pwsh, verify, true);
+    execFileSync(pwsh, verifyArgs('signed'), { cwd: dir, env, windowsHide: true, stdio: 'pipe' });
     assert.equal(readdirSync(dir).filter(v => /^clipp-.*\.key$/.test(v)).length, 0);
     assert.deepEqual(readdirSync(signed).sort(), [name, ...packages, 'latest.json', 'latest-v2.json', 'SHA256SUMS'].sort());
     assert.equal(sha(join(signed, name)), hash);
     run(pwsh, sign, false, signingEnv);
-    for (const change of [{ sha256: 'f'.repeat(64) }, { publicKey: 'other' }, { commit: 'b'.repeat(40) }]) {
-      writeFileSync(join(source, 'build.json'), JSON.stringify({ ...record, ...change }));
-      run(process.execPath, [cli, 'verify-build', source, version, gitSha], false);
-    }
+    withPublicKey(key, () => {
+      assert.equal(verifyBuild(source, version, gitSha), hash);
+      for (const change of [{ sha256: 'f'.repeat(64) }, { publicKey: 'other' }, { commit: 'b'.repeat(40) }]) {
+        writeFileSync(join(source, 'build.json'), JSON.stringify({ ...record, ...change }));
+        assert.throws(() => verifyBuild(source, version, gitSha), /installer hash mismatch/);
+      }
+    });
 
     const tag = 'v' + version;
     const ref = { ref: 'refs/tags/' + tag, object: { type: 'commit', sha: gitSha } };
@@ -282,7 +295,6 @@ test('Windows signing and hosted publication round trip rejects altered artifact
     assert.equal(verifyAssets(signed, version, hash), setupSig);
     for (const [field, duplicate] of [['"version"', '"vers\\u0069on"'], ['"url"', '"url"']]) {
       writeFileSync(manifestFile, original.toString().replace(field, duplicate + ': "ignored", ' + field));
-      checksum();
       assert.throws(() => verifyAssets(signed, version, hash), /Duplicate/);
     }
     // A changed installer signature must fail even with matching checksums.
@@ -292,20 +304,17 @@ test('Windows signing and hosted publication round trip rejects altered artifact
     writeFileSync(manifestFile, original.toString().replace(entry.signature, forged));
     checksum();
     // The compatibility feed must agree with the signed desktop feed.
-    assert.throws(() => verifyAssets(signed, version, hash));
-    run(pwsh, verify, false);
-    writeFileSync(manifestFile, original);
-    checksum();
-
+    assert.throws(() => verifyAssets(signed, version, hash), /Desktop manifest differs/);
+    run(process.execPath, [cli, 'verify-signed', signed, version, hash, minisign], false);
     const wrongPurpose = Buffer.from(setupSig.replace('desktop:', 'manifest:')).toString('base64');
-    for (const [file, changed] of [[manifestFile, original.toString().replace('https://github.com/', 'https://other.invalid/')],
-      [manifestFile, original.toString().replace(entry.signature, wrongPurpose)]]) {
-      const saved = readFileSync(file);
-      writeFileSync(file, changed);
-      checksum();
-      assert.throws(() => verifyAssets(signed, version, hash));
-      writeFileSync(file, saved);
+    for (const [from, to, reason] of [
+      ['https://github.com/', 'https://other.invalid/', /Manifest differs/],
+      [entry.signature, wrongPurpose, /Signature purpose/],
+    ]) {
+      writeFileSync(manifestFile, original.toString().replace(from, to));
+      assert.throws(() => verifyAssets(signed, version, hash), reason);
     }
+    writeFileSync(manifestFile, original);
     const setup = join(signed, name);
     const exe = readFileSync(setup);
     exe[exe.length - 1] ^= 0x01;
@@ -388,7 +397,7 @@ test('desktop proof binds the tested packages and preserves the legacy Windows f
       assert.throws(() => run('verify-signed', restored, version, hash, 'minisign'));
       copyFileSync(join(source, name), join(restored, name));
       writeFileSync(join(source, name), 'changed');
-      assert.throws(() => run('verify-build', source, version, gitSha));
+      withPublicKey(publicKey, () => assert.throws(() => verifyBuild(source, version, gitSha), /installer hash mismatch/));
       copyFileSync(join(restored, name), join(source, name));
     }
   } finally { cleanup(dir); }

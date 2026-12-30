@@ -19,6 +19,11 @@ wasm-bindgen = "=0.2.130"
 [build-dependencies]
 slint-build = "=1.18.1"
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+i-slint-backend-testing = "=1.18.1"
+# The headless backend decodes the demo thumbnails without a browser.
+image = { version = "0.25", default-features = false, features = ["webp"] }
+
 [profile.release]
 opt-level = "s"
 strip = "debuginfo"

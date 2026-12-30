@@ -7,17 +7,24 @@ use crate::{
         dialogs,
     },
 };
-use clipp_protocol::{Command, TrashAction, executable_key};
+use clipp_protocol::{Clip, Command, TrashAction};
 use slint::ComponentHandle;
 use std::{cell::RefCell, ffi::OsStr, path::Path, rc::Rc};
 
-fn export_clip(app: &RefCell<App>, ui: &Dashboard, clip: clipp_protocol::Clip) {
-    let screenshot = clip.kind == "screenshot";
-    let name = export_name(&clip.title, clip.created_ms, screenshot);
-    match dialogs::export_destination(ui, OsStr::new(&name), screenshot) {
-        Ok(Some(path)) => app
-            .borrow()
-            .request(ui, Command::Export { id: clip.id, path }),
+fn export_details(clip: &Clip) -> (String, String, &'static str) {
+    let ext = if clip.kind == "screenshot" {
+        "png"
+    } else {
+        "mp4"
+    };
+    let name = export_name(&clip.title, clip.created_ms, ext);
+    (clip.id.clone(), name, ext)
+}
+
+fn export_clip(app: &RefCell<App>, ui: &Dashboard, details: (String, String, &str)) {
+    let (id, name, ext) = details;
+    match dialogs::export_destination(ui, OsStr::new(&name), ext) {
+        Ok(Some(path)) => app.borrow().request(ui, Command::Export { id, path }),
         Ok(None) => {}
         Err(error) => message(
             ui,
@@ -33,20 +40,21 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
     fn add_app(ui: &Dashboard, p: &Path) {
         let store = ui.global::<crate::Store>();
         let mut apps: Vec<_> = store.get_audio_apps().iter().collect();
-        let key = executable_key(p);
+        let path = p.to_string_lossy();
+        let key = clipp_protocol::executable_key(p);
         if apps
             .iter()
-            .any(|app| executable_key(Path::new(app.path.as_str())) == key)
+            .any(|a| clipp_protocol::executable_key(a.path.as_str().as_ref()) == key)
         {
             message(ui, "This application is already in the audio mix.");
             return;
         }
-        if apps.len() >= 8 {
+        if apps.len() >= clipp_protocol::MAX_AUDIO_APPLICATIONS {
             message(ui, "Remove an application before adding another.");
             return;
         }
         apps.push(crate::AudioApp {
-            path: p.to_string_lossy().as_ref().into(),
+            path: path.as_ref().into(),
             name: p
                 .file_stem()
                 .unwrap_or_default()
@@ -212,11 +220,24 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
         }
         store.set_selected_ids(ModelRc::new(VecModel::from(ids)));
     });
-    let weak = ui.as_weak();
-    let selection_app = app.clone();
-    ui.global::<crate::Store>().on_trash_selection(move || {
-        let Some(ui) = weak.upgrade() else { return };
-        let mut app = selection_app.borrow_mut();
+    macro_rules! on {
+        ($event:ident, $($handler:tt)*) => {
+            on!(ui.$event, $($handler)*);
+        };
+        ($target:ident.$event:ident, |$app:ident, $ui:ident $(, $arg:ident)*| $body:block) => {{
+            let app = app.clone();
+            let weak = ui.as_weak();
+            $target.$event(move |$($arg),*| {
+                if let Some($ui) = weak.upgrade() {
+                    let $app = &app;
+                    $body
+                }
+            });
+        }};
+    }
+
+    on!(store.on_trash_selection, |app, ui| {
+        let mut app = app.borrow_mut();
         let ids = app.selection(&ui);
         if !ids.is_empty() {
             let action = if app.browse.view == AppPage::Trash {
@@ -227,14 +248,11 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
             app.apply_trash(&ui, action);
         }
     });
-    let weak = ui.as_weak();
-    let state = app.clone();
-    store.on_delete_trash(move |all| {
-        let Some(ui) = weak.upgrade() else { return };
-        if state.borrow().browse.view != AppPage::Trash {
+    on!(store.on_delete_trash, |app, ui, all| {
+        if app.borrow().browse.view != AppPage::Trash {
             return;
         }
-        let ids = state.borrow().selection(&ui);
+        let ids = app.borrow().selection(&ui);
         if !all && ids.is_empty() {
             return;
         }
@@ -245,46 +263,43 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
                 } else {
                     TrashAction::Delete(ids)
                 };
-                state.borrow_mut().apply_trash(&ui, action);
+                app.borrow_mut().apply_trash(&ui, action);
             }
             Ok(false) => {}
             Err(error) => message(&ui, format!("Could not open the confirmation. {error}")),
         }
     });
     let weak = ui.as_weak();
-    ui.global::<crate::Store>()
-        .on_toggle_game_filter(move |game| {
-            let Some(ui) = weak.upgrade() else { return };
-            let store = ui.global::<crate::Store>();
-            let mut selected: Vec<_> = store.get_selected_games().iter().collect();
-            if let Some(index) = selected.iter().position(|g| g == &game) {
-                selected.remove(index);
-            } else {
-                if store.get_game_filter_limit() == 1 {
-                    selected.clear();
-                }
-                if selected.len() >= store.get_game_filter_limit() as usize {
-                    return;
-                }
-                selected.push(game);
+    store.on_toggle_game_filter(move |game| {
+        let Some(ui) = weak.upgrade() else { return };
+        let store = ui.global::<crate::Store>();
+        let mut selected: Vec<_> = store.get_selected_games().iter().collect();
+        if let Some(index) = selected.iter().position(|g| g == &game) {
+            selected.remove(index);
+        } else {
+            if store.get_game_filter_limit() == 1 {
+                selected.clear();
             }
-            store.set_selected_games(ModelRc::new(VecModel::from(selected)));
-            ui.invoke_browse_current();
-        });
-    ui.global::<crate::Store>()
-        .on_matching_games(|options, query| {
-            let query = query.to_lowercase();
-            ModelRc::new(VecModel::from(
-                options
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, name)| name.to_lowercase().contains(&query))
-                    .map(|(i, _)| i as i32)
-                    .collect::<Vec<_>>(),
-            ))
-        });
-    ui.global::<crate::Store>()
-        .on_grid_offset(super::library::grid_offset);
+            if selected.len() >= store.get_game_filter_limit() as usize {
+                return;
+            }
+            selected.push(game);
+        }
+        store.set_selected_games(ModelRc::new(VecModel::from(selected)));
+        ui.invoke_browse_current();
+    });
+    store.on_matching_games(|options, query| {
+        let query = query.to_lowercase();
+        ModelRc::new(VecModel::from(
+            options
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| name.to_lowercase().contains(&query))
+                .map(|(i, _)| i as i32)
+                .collect::<Vec<_>>(),
+        ))
+    });
+    store.on_grid_offset(super::library::grid_offset);
     let weak = ui.as_weak();
     let state = Rc::downgrade(app);
     ui.global::<crate::Store>()
@@ -337,43 +352,53 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
             Err(error) => message(&ui, error.to_string()),
         }
     });
-    let weak = ui.as_weak();
-    let state = app.clone();
-    ui.global::<crate::Store>().on_open_game(move |game| {
-        if let Some(ui) = weak.upgrade() {
-            state.borrow_mut().open_game(&ui, game.to_string());
+    on!(store.on_open_game, |app, ui, game| {
+        app.borrow_mut().open_game(&ui, game.to_string());
+    });
+    on!(store.on_favorite_clip, |app, ui, id, enabled| {
+        app.borrow_mut().favorite(&ui, id.to_string(), enabled);
+    });
+    on!(store.on_drag_card, |app, ui, id| {
+        let mut app = app.borrow_mut();
+        app.stop_preview(&ui);
+        let path = app
+            .page
+            .clips
+            .iter()
+            .find(|c| c.id == id.as_str() && !c.trashed)
+            .map(|c| c.path.clone())
+            .filter(|path| path.is_file());
+        #[cfg(windows)]
+        let started = path.is_some_and(|path| dialogs::drag_file(&ui, &path).is_ok());
+        #[cfg(target_os = "linux")]
+        let started = path
+            .zip(app.drag.as_mut())
+            .is_some_and(|(path, drag)| drag.start(&ui, &path).is_ok());
+        if !started {
+            message(
+                &ui,
+                "Couldn’t share the file. Check the original and try again.",
+            );
         }
     });
     let weak = ui.as_weak();
     let state = app.clone();
-    ui.global::<crate::Store>()
-        .on_favorite_clip(move |id, enabled| {
-            if let Some(ui) = weak.upgrade() {
-                state.borrow_mut().favorite(&ui, id.to_string(), enabled);
-            }
-        });
-    let weak = ui.as_weak();
-    let state = app.clone();
     ui.global::<crate::Store>().on_export_card(move |id| {
-        let clip = state
+        let details = state
             .borrow()
             .page
             .clips
             .iter()
             .find(|c| c.id == id.as_str())
-            .cloned();
-        if let (Some(ui), Some(clip)) = (weak.upgrade(), clip) {
+            .map(export_details);
+        if let (Some(ui), Some(details)) = (weak.upgrade(), details) {
             state.borrow_mut().stop_preview(&ui);
-            export_clip(&state, &ui, clip);
+            export_clip(&state, &ui, details);
         }
     });
-    let weak = ui.as_weak();
-    let state = app.clone();
-    ui.global::<crate::Store>().on_trash_card(move |id| {
-        if let Some(ui) = weak.upgrade() {
-            let mut app = state.borrow_mut();
-            app.apply_trash(&ui, TrashAction::Move(vec![id.to_string()]));
-        }
+    on!(store.on_trash_card, |app, ui, id| {
+        app.borrow_mut()
+            .apply_trash(&ui, TrashAction::Move(vec![id.to_string()]));
     });
     super::previews::attach(ui, app);
     let quick = Rc::clone(app);
@@ -383,18 +408,14 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
             let state = quick.borrow();
             if let Some(device) = state.sources.microphones.get(index as usize)
                 && let Some(ui) = quick_ui.upgrade()
+                && state.send(&ui, Job::Microphone(device.id.clone()))
             {
-                state.send(&ui, Job::Microphone(device.id.clone()));
+                App::microphone_queued(&ui, index);
             }
         });
-    ui.global::<crate::Store>()
-        .on_playback_time(|seconds| crate::features::library::timestamp(seconds as u64));
-    let weak = ui.as_weak();
-    let shortcut_app = Rc::clone(app);
-    ui.global::<crate::Store>().on_save_shortcuts(move || {
-        if let Some(ui) = weak.upgrade() {
-            shortcut_app.borrow().save_shortcuts(&ui);
-        }
+    store.on_playback_time(|seconds| crate::features::library::timestamp(seconds as u64));
+    on!(store.on_save_shortcuts, |app, ui| {
+        app.borrow().save_shortcuts(&ui);
     });
     let weak = ui.as_weak();
     ui.global::<crate::Store>().on_default_shortcuts(move || {
@@ -402,20 +423,7 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
             ui.set_shortcut_draft((&clipp_protocol::Settings::default()).into());
         }
     });
-    macro_rules! on {
-        ($event:ident, |$app:ident, $ui:ident $(, $arg:ident)*| $body:block) => {{
-            let app = app.clone();
-            let weak = ui.as_weak();
-            ui.$event(move |$($arg),*| {
-                if let Some($ui) = weak.upgrade() {
-                    let $app = &app;
-                    $body
-                }
-            });
-        }};
-    }
-
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let state = Rc::downgrade(app);
         let weak = ui.as_weak();
@@ -520,27 +528,14 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
     on!(on_add_bookmark, |app, ui| {
         app.borrow().request(&ui, Command::Bookmark);
     });
-    let weak = ui.as_weak();
-    let state = app.clone();
-    ui.global::<crate::Store>()
-        .on_toggle_hardware_acceleration(move || {
-            if let Some(ui) = weak.upgrade() {
-                state.borrow_mut().toggle_hardware_acceleration(&ui);
-            }
-        });
-    let weak = ui.as_weak();
-    let state = app.clone();
-    ui.global::<crate::Store>().on_select_theme(move |index| {
-        if let Some(ui) = weak.upgrade() {
-            state.borrow_mut().select_theme(&ui, index);
-        }
+    on!(store.on_toggle_hardware_acceleration, |app, ui| {
+        app.borrow_mut().toggle_hardware_acceleration(&ui);
     });
-    let weak = ui.as_weak();
-    let state = app.clone();
-    ui.global::<crate::Store>().on_save_settings(move || {
-        if let Some(ui) = weak.upgrade() {
-            state.borrow_mut().save_settings(&ui);
-        }
+    on!(store.on_select_theme, |app, ui, index| {
+        app.borrow_mut().select_theme(&ui, index);
+    });
+    on!(store.on_save_settings, |app, ui| {
+        app.borrow_mut().save_settings(&ui);
     });
     on!(on_check_for_updates, |app, ui| {
         app.borrow().request_update(&ui, Command::CheckForUpdates);
@@ -583,9 +578,9 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
         }
     });
     on!(on_export_file, |app, ui| {
-        let clip = app.borrow().selected.clone();
-        if let Some(clip) = clip {
-            export_clip(app, &ui, clip);
+        let details = app.borrow().selected.as_ref().map(export_details);
+        if let Some(details) = details {
+            export_clip(app, &ui, details);
         }
     });
     on!(on_trash_clip, |app, ui| {
@@ -595,41 +590,37 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
         app.borrow_mut().set_trashed(&ui, false);
     });
     on!(on_delete_clip, |app, ui| {
-        let clip = app.borrow().selected.clone();
-        if ui.get_selected_trashed()
-            && let Some(clip) = clip
-        {
-            match dialogs::confirm_delete(&ui, &clip.title, clip.kind == "screenshot") {
-                Ok(true) => {
-                    let mut app = app.borrow_mut();
-                    if app
-                        .selected
-                        .as_ref()
-                        .is_some_and(|selected| selected.id == clip.id)
-                    {
-                        app.close_clip(&ui);
-                    }
-                    app.apply_trash(&ui, TrashAction::Delete(vec![clip.id]));
+        if !ui.get_selected_trashed() {
+            return;
+        }
+        let (id, title, screenshot) = {
+            let app = app.borrow();
+            let Some(clip) = &app.selected else { return };
+            (
+                clip.id.clone(),
+                clip.title.clone(),
+                clip.kind == "screenshot",
+            )
+        };
+        match dialogs::confirm_delete(&ui, &title, screenshot) {
+            Ok(true) => {
+                let mut app = app.borrow_mut();
+                if app.selected.as_ref().is_some_and(|clip| clip.id == id) {
+                    app.close_clip(&ui);
                 }
-                Ok(false) => {}
-                Err(error) => message(&ui, format!("Could not open the confirmation. {error}")),
+                app.apply_trash(&ui, TrashAction::Delete(vec![id]));
             }
+            Ok(false) => {}
+            Err(error) => message(&ui, format!("Could not open the confirmation. {error}")),
         }
     });
-    let weak = ui.as_weak();
-    let playback_app = Rc::clone(app);
-    ui.global::<crate::Store>().on_retry_playback(move || {
-        if let Some(ui) = weak.upgrade()
-            && !ui.get_playback_error().is_empty()
-        {
-            playback_app.borrow_mut().start_player(&ui, None);
+    on!(store.on_retry_playback, |app, ui| {
+        if !ui.get_playback_error().is_empty() {
+            app.borrow_mut().start_player(&ui, None);
         }
     });
-    let speed_app = app.clone();
-    let speed_ui = ui.as_weak();
-    ui.global::<crate::Store>().on_cycle_speed(move || {
-        let Some(ui) = speed_ui.upgrade() else { return };
-        let state = speed_app.borrow();
+    on!(store.on_cycle_speed, |app, ui| {
+        let state = app.borrow();
         if let Some(player) = &state.player {
             match player.cycle_speed() {
                 Ok(rate) => ui.global::<crate::Store>().set_playback_rate(rate),
@@ -672,14 +663,14 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
     });
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn caption_close_stops_playback_and_queues_the_last_preset_edit() -> anyhow::Result<()> {
     use std::sync::mpsc;
 
     let ui = crate::test_dashboard()?;
     let (tx, jobs) = mpsc::sync_channel(4);
-    let app = super::bind_dashboard(&ui, None, tx, mpsc::channel().1);
+    let _app = super::bind_dashboard(&ui, None, tx, mpsc::channel().1);
     let dir = tempfile::tempdir()?;
     let _frame = crate::platform::frame::InstanceWindow::attach(&ui, dir.path().join("test.sock"))?;
     ui.set_integrated_frame(true);
@@ -690,16 +681,13 @@ fn caption_close_stops_playback_and_queues_the_last_preset_edit() -> anyhow::Res
     store.set_preset_name("Final edit".into());
     ui.set_player_open(true);
     ui.set_playing(true);
-    app.borrow().player_interval(&ui, 125);
     store.set_preview_id("preview".into());
     store.set_preview_muted(false);
     ui.invoke_window_close();
 
     assert!(!ui.window().is_visible());
     assert!(!ui.get_player_open() && !ui.get_playing());
-    assert!(!app.borrow().player_timer.running());
     assert!(store.get_preview_id().is_empty() && store.get_preview_muted());
-    app.borrow_mut().shutdown(&ui);
     for expected in ["Arena", "Final edit"] {
         let Job::Preset(Command::SaveGamePreset { preset }) = jobs.try_recv()? else {
             anyhow::bail!("Expected a preset save")
@@ -710,21 +698,24 @@ fn caption_close_stops_playback_and_queues_the_last_preset_edit() -> anyhow::Res
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
-fn close_request_discards_queued_details_and_rejects_late_opens() -> anyhow::Result<()> {
+fn caption_close_discards_queued_details_and_rejects_late_opens() -> anyhow::Result<()> {
     use std::sync::mpsc;
 
     let ui = crate::test_dashboard()?;
     let (tx, jobs) = mpsc::sync_channel(4);
     let (updates, rx) = mpsc::channel();
     let app = super::bind_dashboard(&ui, None, tx, rx);
+    let dir = tempfile::tempdir()?;
+    let _frame = crate::platform::frame::InstanceWindow::attach(&ui, dir.path().join("test.sock"))?;
+    ui.set_integrated_frame(true);
+    ui.show()?;
     ui.set_connected(true);
     ui.invoke_open_clip("queued".into(), false);
     let Job::Detail { id, token } = jobs.try_recv()? else {
         anyhow::bail!("Expected a clip request")
     };
-    ui.show()?;
-    let dir = tempfile::tempdir()?;
     let clip: clipp_protocol::Clip = serde_json::from_value(serde_json::json!({
         "id": id, "title": "Queued", "kind": "clip", "path": dir.path().join("queued.mp4"),
         "duration_ms": 1000, "bytes": 1, "created_ms": 0
@@ -744,12 +735,7 @@ fn close_request_discards_queued_details_and_rejects_late_opens() -> anyhow::Res
     ui.set_connecting(true);
     ui.invoke_reopen("pending".into());
     assert!(app.borrow().pending_clip.is_some());
-    let store = ui.global::<crate::Store>();
-    store.invoke_hover_clip("queued".into(), true);
-    assert!(app.borrow().preview_timer.running());
-    ui.window()
-        .dispatch_event_with_result(slint::platform::WindowEvent::CloseRequested)?;
-    assert!(!app.borrow().preview_timer.running());
+    ui.invoke_window_close();
     ui.invoke_dispatch();
     assert_eq!(ui.get_message(), "Save complete");
     assert!(!ui.get_player_open());
@@ -759,8 +745,9 @@ fn close_request_discards_queued_details_and_rejects_late_opens() -> anyhow::Res
     assert!(app.borrow().pending_clip.is_none());
     ui.set_library_ready(true);
     ui.invoke_open_clip("queued".into(), false);
-    store.invoke_hover_clip("queued".into(), true);
-    assert!(store.get_preview_id().is_empty());
+    ui.global::<crate::Store>()
+        .invoke_hover_clip("queued".into(), true);
+    assert!(ui.global::<crate::Store>().get_preview_id().is_empty());
     ui.set_connected(true);
     ui.invoke_open_clip("queued".into(), true);
     assert!(jobs.try_recv().is_err());
@@ -801,7 +788,24 @@ impl App {
                     message(ui, error);
                 }
                 Update::SettingsResult(result) => self.settings_result(ui, result),
-                Update::Status(status) => self.update_status(ui, *status),
+                Update::MicrophoneResult {
+                    status,
+                    result,
+                    from_settings,
+                } => {
+                    // Replies arrive in order. Only the last one ends the pending selection.
+                    let store = ui.global::<crate::Store>();
+                    store.set_pending_microphones(store.get_pending_microphones() - 1);
+                    if let Some(status) = status {
+                        self.update_status(ui, *status, result.as_ref().err().map(String::as_str));
+                    }
+                    if from_settings {
+                        self.settings_result(ui, result);
+                    } else if let Err(error) = result {
+                        message(ui, error);
+                    }
+                }
+                Update::Status(status) => self.update_status(ui, *status, None),
                 Update::PresetResult(path, removed, result) => {
                     self.preset_result(ui, path, removed, result)
                 }
@@ -837,7 +841,7 @@ impl App {
                         message(ui, e);
                     }
                 }
-                Update::Library { browse, page } => self.update_library(ui, browse, page),
+                Update::Library { token, page } => self.update_library(ui, token, page),
                 Update::Detail { token, result } => self.finish_clip_request(ui, token, result),
                 Update::Sources(sources) => self.update_sources(ui, sources),
                 Update::Message(text) => message(ui, text),

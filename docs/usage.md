@@ -11,7 +11,7 @@ the menu bar and supported encoders.
 
 1. Open [Settings → Capture](images/capture-shared.png). Choose a display, window or game. If the game
    isn't running yet, choose **Game → Automatically detect a game**.
-2. Set the clip length in **Video & replay** and turn on **Replay** in the title bar.
+2. Choose the first replay length in **Keyboard shortcuts** and turn on **Replay** in the title bar.
 3. Wait for **Replay buffer active**. Press <kbd>F8</kbd> or click **Clip 30s**.
    The button shows your chosen length. A new buffer saves whatever it has so far.
 
@@ -36,13 +36,38 @@ In [Keyboard shortcuts](images/shortcuts.png), select an action and press the
 new combination. Release the key to apply it or press Esc to cancel. Use a
 letter, digit or F1–F24 except F12, with optional Ctrl, Alt, Shift or Win.
 On Mac use F1–F20 except F12, with Option and Command in place of Alt and Win.
-The trash button clears a binding. **Shortcut help → Restore defaults** resets them.
+The trash button clears a binding without changing its duration.
 
-Only replay and bookmark can share a key. For two clip lengths, add a second
-duration in **Video & replay** and assign its shortcut. Both use the same buffer.
-You can change either length during a session. The recorder keeps enough
-footage for the longer shortcut. If you increase the length, the buffer
-fills as you record. Shortcuts work with the dashboard closed.
+The first replay sets the **Clip** button length even if you clear its key.
+A game preset can override this length. Only the first replay can share a key
+with bookmarks. All shortcuts work with the dashboard closed.
+
+**Clip and copy** uses the first replay length, including game overrides.
+Assign a spare shortcut such as Ctrl+F8. Wait for **Saved and copied**, then
+paste into an app that accepts files. This shares the original MP4 with all
+its audio tracks. The replay stays in your library even if copying fails.
+Only the latest **Clip and copy** request can copy, and it expires after
+10 seconds. On Windows and macOS, copying something else while the clip saves also
+cancels the copy.
+
+| Replay | Default key | Suggested length |
+| --- | --- | --- |
+| First (Clip button) | F8 | 30 seconds |
+| Second | Unassigned | 2 minutes |
+| Third | Unassigned | 5 minutes |
+| Fourth | Unassigned | 10 minutes |
+
+Choose a preset or **Custom…** and enter 1–600 whole seconds. To edit a
+custom value, choose it again. You can assign Shift+F8, Ctrl+F8 and Alt+F8
+if your desktop allows them. **Shortcut help → Restore defaults** resets
+the keys and clip lengths. Existing settings keep your keys and durations.
+
+In [Video & replay](images/recording-video.png), **Replay buffer → Automatic**
+keeps enough footage for the Clip button and the longest assigned shortcut.
+Unassigned extra shortcuts use no space. Choose a preset or **Custom…** to
+set a minimum for the same buffer. For example, with a 90-second minimum
+and a 5-minute shortcut, the recorder keeps up to 5 minutes. You can change
+lengths during a recording. A larger buffer fills as you record.
 
 ## Quick Clip Preview
 
@@ -120,7 +145,8 @@ In [Audio](images/audio-shared.png), choose what to include in **System audio**
 and an input for **Microphone**. **Refresh sources** finds newly connected devices.
 Test the mic for five seconds. Turn both sources off for silent video.
 
-- On [Windows](images/recording-audio.png), **Specific applications** records chosen apps and their child processes.
+- On [Windows](images/recording-audio.png) and [Linux](linux.md), **Specific applications**
+  records chosen apps and their child processes.
   Add an executable or pick from **Apps playing sound**. **Include game audio**
   follows the recognized game. Adjust each level separately. On Mac use
   [Selected applications](macos.md#audio) to pick from running apps.
@@ -129,14 +155,24 @@ Test the mic for five seconds. Turn both sources off for silent video.
 - **Microphone noise suppression** reduces steady noise locally. It can soften
   speech, so try turning it off for music. Game audio stays unchanged.
 - **Audio tracks** defaults to **Mixed**. **Separate** adds system and microphone
-  tracks alongside the mix. On macOS, **Selected applications** with
+  tracks alongside the mix. With **Specific applications** on supported Windows
+  and [Linux](linux.md) systems or **Selected applications** on macOS,
   **Per application** adds the game and microphone when enabled, then
   up to eight apps in selection order. The game takes priority if you also
-  selected its executable. Each app is captured once.
+  selected its executable. Each process tree is recorded once. Windows captures
+  child processes together, so muting a selected child also silences its
+  selected parent while they overlap. A child that starts and exits between
+  process scans can still be heard through a running parent. If you need to
+  exclude a child reliably, leave its parent out of the recording.
 - Choose the layout before recording. Missing apps stay silent and return to
   the same track when they restart. The recording mix plays by default. Each
   additional stereo AAC track uses more CPU and storage. The default is
   48 kHz at 256 kbps per track, with 160 and 320 kbps options.
+- On Windows and Linux, **Separate** and **Per application** keep enabled
+  sources at their original level for [later adjustments](#adjust-audio).
+  On macOS, these tracks use the recording levels you choose. Set a source to
+  zero or turn it off to leave its sound out of every
+  track. Push to talk still discards audio while the key is up.
 
 ## Recording settings
 
@@ -175,6 +211,8 @@ The choice affects only the dashboard.
   **Sessions → No bookmarks** finds unmarked sessions.
 - **Preview.** Hover over a [video card](images/library-preview.png) for muted
   playback. Use the speaker for sound or continue in fullscreen from that point.
+- **Share the original.** [Drag a video card](images/library-drag.png) into
+  a chat, folder or editor. The original stays in your library. Press Esc to cancel.
 - **Remove clips.** Open a card's menu or check several thumbnails on the same
   page and choose **Move to trash**. Trash keeps bookmarks with the video.
   In [Trash](images/trash.png), hover over a thumbnail and check the box in its
@@ -223,8 +261,8 @@ also applies to fullscreen. Restore missing files and choose **Retry playback**.
 2. Drag the [selection handles](images/clip-editor.png) or move the playhead
    and press **I** for start and **O** for end. The end frame is excluded.
 3. Choose **Preview selection**. Space pauses or resumes. Select one audio track,
-   **No audio** or **Keep all tracks**. Keeping all previews the first track
-   and includes every track in the new file, even silent or muted ones.
+   **No audio** or **Keep all tracks**. Choose **Mixer** to [adjust audio](#adjust-audio).
+   Switch back to **Clip** to edit the title, quality and file size limit.
 4. Choose **High** for original resolution, **Balanced** for up to 1080p or
    **Compact** for up to 720p. **Custom** limits size to 1–4096 MB.
    If the clip won't fit, shorten it or raise the limit.
@@ -234,12 +272,42 @@ also applies to fullscreen. Restore missing files and choose **Retry playback**.
 | Save as new clip | Adds a copy with your title, game and bookmarks inside the selection |
 | Export MP4 | Saves a new file in the folder you choose |
 | Copy file | Prepares an MP4 to paste with Ctrl+V. Keep the dashboard open until the checkmark appears. |
+| Export audio | Saves the selected range as WAV, FLAC or M4A (AAC) without video |
+
+For **Export audio**, select **Recording mix** or one track such as **Microphone**
+under **Audio**, then choose the format beside the button. Mixer levels and
+mutes apply. Video quality and the file size limit only affect MP4s.
 
 The original stays intact. Save and export can finish after the dashboard closes.
 Choose **Cancel** during rendering to stop the job.
 
+### Adjust audio
+
+Choose [**Mixer**](images/clip-mixer-after.png) below **Preview selection**.
+Play the selection and drag a slider from 0% to 200%. The speaker beside it
+mutes that row without losing its value. Use the reset arrow beside **Audio**
+to restore the recording levels.
+
+A dot beside **Mixer** shows that you've changed the audio. Switching back to
+[**Clip**](images/clip-mixer-edited.png) keeps your changes. Closing the editor
+discards unsaved changes.
+
+- **Master** changes the whole selection. A mixed recording has only this slider.
+  The player's volume and mute controls affect listening only.
+- **System audio** controls the game and individual apps together. The microphone
+  is independent. A source recorded at 70% opens at 70%. Older tracks without
+  level information open at 100% of the sound already in the file.
+- Choose **Recording mix** for one combined track or choose a source to hear and
+  export it alone. **Keep all tracks** previews the first track and retains each
+  source. With mixer changes, the new file includes the adjusted mix and adjusted
+  sources. Muted tracks in that file contain silence. Without changes, isolated
+  tracks can still play at full level in other players.
+- Boosted peaks are softened to reduce clipping. Audio that clipped before
+  capture cannot be repaired. Adjusted preview uses the default audio output.
+  At speeds other than 1× the pitch of the preview changes.
+
 > [!IMPORTANT]
-> Copying or exporting the whole video from the player includes every audio
+> Sharing the original by drag and drop, copy or export includes every audio
 > track, even when playback is muted. A mic already mixed into one track
 > cannot be separated.
 

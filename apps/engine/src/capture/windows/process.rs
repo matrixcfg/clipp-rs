@@ -55,10 +55,36 @@ pub(in crate::capture) struct Encoder {
     _guard: OwnedHandle,
     audio: Option<Audio>,
     pub progress: Arc<Mutex<Progress>>,
-    progress_interval: f64,
     origin: Instant,
     cutoff: StopClock,
     pub name: String,
+}
+
+fn startup_ready(
+    progress: &Progress,
+    input_error: Option<String>,
+    exited: bool,
+    timed_out: bool,
+) -> Result<bool> {
+    if let Some(error) = input_error {
+        bail!("{error}");
+    }
+    if exited {
+        bail!("{}", progress.message());
+    }
+    if timed_out {
+        if progress.source_ready {
+            bail!(
+                "Encoder produced no video frames within five seconds. {}",
+                progress.message()
+            );
+        }
+        bail!(
+            "No frames from selected capture target within five seconds. {}",
+            progress.message()
+        );
+    }
+    Ok(progress.encoder_ready)
 }
 
 impl Encoder {
@@ -77,7 +103,7 @@ impl Encoder {
         settings: &Settings,
         source: &Selector,
         name: &str,
-        initial_game: Option<std::path::PathBuf>,
+        initial_game: Option<&Path>,
     ) -> Result<Self> {
         let cutoff = StopClock::open(dir, true)?;
         let origin = Instant::now();
@@ -92,12 +118,11 @@ impl Encoder {
             .stdout(Stdio::null());
         let mut child = cmd.spawn().context("Launching native capture worker")?;
         let guard = supervise(&mut child)?;
-        let progress = Progress::watch(child.stderr.take().unwrap());
+        let progress = Progress::watch(child.stderr.take().unwrap(), settings.fps);
         let mut encoder = Self {
             child,
             _guard: guard,
             progress,
-            progress_interval: (1.0 / f64::from(settings.fps)).max(0.35),
             origin,
             cutoff,
             audio: None,
@@ -108,40 +133,26 @@ impl Encoder {
                 encoder.child.stdin.take().unwrap(),
                 settings,
                 origin,
-                initial_game,
+                initial_game.map(Path::to_owned),
             )?);
         }
         let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if encoder.child.try_wait()?.is_some() {
-                bail!("{}", encoder.message());
-            }
-            if encoder.progress.lock().unwrap().encoder_ready {
+        loop {
+            let timed_out = Instant::now() >= deadline;
+            let exited = !timed_out && encoder.child.try_wait()?.is_some();
+            // The mixer records its failure before closing stdin, which can end the worker.
+            if startup_ready(
+                &encoder.progress.lock().unwrap(),
+                encoder.input_error(),
+                exited,
+                timed_out,
+            )? {
                 return Ok(encoder);
             }
             thread::sleep(Duration::from_millis(25));
         }
-        if encoder.progress.lock().unwrap().source_ready {
-            bail!(
-                "Encoder produced no video frames within five seconds. {}",
-                encoder.message()
-            );
-        }
-        bail!(
-            "No frames from selected capture target within five seconds. {}",
-            encoder.message()
-        )
     }
 
-    pub fn position(&self) -> f64 {
-        self.progress
-            .lock()
-            .unwrap()
-            .position(self.progress_interval)
-    }
-    pub fn message(&self) -> String {
-        self.progress.lock().unwrap().message()
-    }
     pub fn input_error(&self) -> Option<String> {
         self.audio.as_ref()?.failure.lock().unwrap().take()
     }
@@ -184,7 +195,52 @@ mod stop_tests;
 
 #[cfg(test)]
 mod tests {
+    use super::super::source_failure;
     use super::*;
+
+    #[test]
+    fn mixer_failure_wins_over_worker_exit_readiness_and_timeout() {
+        let mut progress = Progress::default();
+        progress.record("source_ready=1".into());
+        progress.record("Audio pipe closed".into());
+        let loopback = "Application audio: Opening application loopback: synthetic failure";
+        let endpoint = "Audio endpoint stopped: synthetic failure";
+        for (failure, ready, exited, timed_out) in [
+            (loopback, false, false, false),
+            (loopback, false, true, false),
+            (loopback, false, false, true),
+            (loopback, true, false, false),
+            (endpoint, true, false, false),
+        ] {
+            progress.encoder_ready = ready;
+            let error = startup_ready(&progress, Some(failure.into()), exited, timed_out)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, failure);
+            assert!(source_failure(&error));
+        }
+    }
+
+    #[test]
+    fn startup_preserves_video_fallback_without_mixer_errors() -> Result<()> {
+        let mut progress = Progress::default();
+        assert!(!startup_ready(&progress, None, false, false)?);
+        let timeout = |progress: &Progress| {
+            startup_ready(progress, None, false, true)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(source_failure(&timeout(&progress)));
+        progress.record("source_ready=1".into());
+        assert!(!source_failure(&timeout(&progress)));
+        progress.record("encoder_ready=1".into());
+        assert!(startup_ready(&progress, None, false, false)?);
+        progress.record("Failed to open AMF encoder".into());
+        let error = startup_ready(&progress, None, true, false).unwrap_err();
+        assert_eq!(error.to_string(), "Failed to open AMF encoder");
+        assert!(!source_failure(&error.to_string()));
+        Ok(())
+    }
 
     #[test]
     fn stopping_is_visible_to_the_worker_before_the_audio_pipe_closes() -> Result<()> {

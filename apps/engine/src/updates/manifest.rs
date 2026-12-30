@@ -1,9 +1,12 @@
-use super::platform::Platforms;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use minisign_verify::{PublicKey, Signature};
 use semver::Version;
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{Error, IgnoredAny, MapAccess, Visitor},
+};
+use serde_json::value::RawValue;
 use std::io::Read;
 
 pub const RELEASES: &str = "https://github.com/ohne-b/clipp-rs/releases";
@@ -41,6 +44,11 @@ pub fn version(value: &str) -> Result<Version> {
     Ok(v)
 }
 
+#[cfg(windows)]
+pub fn setup_name(v: &Version) -> String {
+    format!("clipp-rs-{v}-windows-x64-setup.exe")
+}
+
 pub fn asset(v: &Version, name: &str) -> String {
     format!("{RELEASES}/download/v{v}/{name}")
 }
@@ -48,16 +56,47 @@ pub fn asset(v: &Version, name: &str) -> String {
 // Only consume installation fields. Notes, dates and other platforms are
 // publisher metadata and can evolve independently of this client.
 #[derive(Deserialize)]
-struct Manifest {
+struct Manifest<'a> {
     #[serde(rename = "schemaVersion")]
     schema: u32,
     version: String,
-    platforms: Platforms,
+    #[serde(borrow)]
+    platforms: &'a RawValue,
+}
+
+// A map or Value would silently keep the last of two entries for the same package.
+struct Platform(&'static str);
+
+impl Platform {
+    fn select(self, platforms: &RawValue) -> serde_json::Result<Artifact> {
+        serde_json::Deserializer::from_str(platforms.get()).deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Platform {
+    type Value = Artifact;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a release platform map")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Artifact, M::Error> {
+        let mut selected = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if key != self.0 {
+                map.next_value::<IgnoredAny>()?;
+            } else if selected.is_some() {
+                return Err(M::Error::duplicate_field(self.0));
+            } else {
+                selected = Some(map.next_value()?);
+            }
+        }
+        selected.ok_or_else(|| M::Error::missing_field(self.0))
+    }
 }
 
 #[derive(Deserialize)]
-#[cfg_attr(test, derive(Debug, PartialEq))]
-pub(super) struct Artifact {
+struct Artifact {
     url: String,
     signature: String,
 }
@@ -89,7 +128,23 @@ pub fn parse(json: &[u8], expected: &Version) -> Result<Release> {
         manifest.schema == 2 && v == *expected,
         "Metadata does not match the selected release"
     );
-    let (artifact, filename, purpose) = manifest.platforms.select(&v)?;
+    #[cfg(windows)]
+    let (platform, filename, purpose) = ("windows-x86_64-nsis", setup_name(&v), "desktop");
+    #[cfg(target_os = "linux")]
+    let (platform, filename, purpose) = {
+        let package = clipp_protocol::installation::Package::running()?;
+        (
+            package.platform(),
+            format!("clipp-rs-{v}-linux-x64.{}", package.extension()),
+            package.platform(),
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let (platform, filename, purpose) = {
+        let (arch, platform) = super::macos::MAC_IMAGE;
+        (platform, format!("clipp-rs-{v}-macos-{arch}.dmg"), platform)
+    };
+    let artifact = Platform(platform).select(manifest.platforms)?;
     ensure!(artifact.url == asset(&v, &filename), "Unexpected setup URL");
     ensure!(
         artifact.signature.len() <= SIGNATURE_LIMIT * 2,
@@ -138,4 +193,27 @@ impl Release {
             .finalize()
             .context("Setup signature verification failed")
     }
+}
+
+#[test]
+fn selects_only_the_installed_package_and_rejects_ambiguous_entries() -> Result<()> {
+    const DEB: &str = "linux-x86_64-deb";
+    const IMAGE: &str = "linux-x86_64-appimage";
+    for (selected, other) in [(DEB, IMAGE), (IMAGE, DEB)] {
+        let select = |entries: &str| {
+            let json = format!("{{{entries}}}");
+            Platform(selected).select(serde_json::from_str(&json)?)
+        };
+        let entry = format!(r#""{selected}":{{"url":"chosen","signature":"proof"}}"#);
+        let unrelated = format!(r#""future":{{}},"{other}":null"#);
+        let artifact = select(&format!("{unrelated},{entry}"))?;
+        assert_eq!(artifact.url, "chosen");
+        assert_eq!(artifact.signature, "proof");
+        assert!(select(&unrelated).is_err());
+        assert!(select(&format!("{entry},{entry}")).is_err());
+        let escaped = entry.replace("linux", r"linu\u0078");
+        assert!(select(&format!("{entry},{escaped}")).is_err());
+        assert!(select(&entry.replace(r#""url":"#, r#""url":"other","url":"#)).is_err());
+    }
+    Ok(())
 }
