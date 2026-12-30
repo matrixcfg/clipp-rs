@@ -162,11 +162,9 @@ export component CropPanel inherits VerticalLayout {
             adjusted(value) => { Editor.preview-crop = false; Editor.crop.zoom = value; }
         }
     }
-    Text {
+    if Editor.preview-crop || Editor.crop.preset == 0: Text {
         text: Editor.preview-crop ? "Choose Adjust crop to return to the frame."
-            : Editor.crop.preset == 0 ? "Choose a ratio or Free to start cropping."
-            : Editor.free-crop ? "Drag any edge or corner to resize. Drag inside the frame to move it."
-            : "Drag the frame on the video to move it.";
+            : "Choose a ratio or Free to start cropping.";
         color: Theme.muted; font-size: 12px; wrap: word-wrap;
     }
     if Editor.free-crop && !Editor.preview-crop: Caption {
