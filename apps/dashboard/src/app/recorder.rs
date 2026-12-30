@@ -648,19 +648,18 @@ mod tests {
     fn rejected_replay_edit_keeps_confirmed_microphone() -> anyhow::Result<()> {
         let ui = dashboard(SettingsSection::Audio)?;
         let store = ui.global::<Store>();
-        let (jobs, reply) = microphone_dashboard(&ui, "", &["", "default"]);
+        let (jobs, reply) = microphone_dashboard_with_capacity(&ui, "", &["", "default"], 1);
         pick_microphone(&ui, Key::End);
         assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id == "default"));
-        ui.invoke_toggle_buffer();
+        // Fill the queue with the start request. Stopping is allowed while
+        // settings are pending, so the second edit reaches the busy queue.
         ui.invoke_toggle_buffer();
         reply(quick_result(Some(microphone_status("default")), Ok(())));
         assert_eq!(store.get_active_microphone(), 1);
         ui.invoke_toggle_buffer();
         assert!(ui.get_message().contains("busy"));
-        for _ in 0..2 {
-            assert!(matches!(jobs.try_recv()?, Job::Settings(edit)
-                if edit.0.microphone == edit.1.microphone));
-        }
+        assert!(matches!(jobs.try_recv()?, Job::Settings(edit)
+            if edit.1.replay_enabled && edit.0.microphone == edit.1.microphone));
         assert_eq!(store.get_active_microphone(), 1);
         pick_microphone(&ui, Key::Home);
         assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id.is_empty()));
