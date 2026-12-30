@@ -12,6 +12,7 @@ cmp assets/logo-notice.txt "$docs/logo-notice.txt"
 cmp assets/fonts/OFL.txt "$docs/OFL.txt"
 links=$(grep -oP '\]\(\K(?!https?://)[^)]+' "$docs/NOTICE.md")
 while IFS= read -r file; do
+    file=${file%%#*}
     cmp "$file" "$docs/$file"
 done <<< "$links"
 

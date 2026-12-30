@@ -14,7 +14,7 @@ install_notices() {
     local docs=$1 file
     install -Dm644 LICENSE.md "$docs/copyright"
     for file in NOTICE.md assets/logo-notice.txt assets/fonts/OFL.txt assets/icons/LICENSE \
-        docs/media-tools.md packaging/windows/NSIS-COPYING.txt; do
+        docs/media-tools.md packaging/windows/NSIS-COPYING.txt packaging/macos/FFmpeg.txt; do
         install -Dm644 "$file" "$docs/$file"
     done
     # Keep the original installed paths alongside the links from NOTICE.md.
