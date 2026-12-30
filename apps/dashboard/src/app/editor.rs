@@ -1,4 +1,5 @@
 mod copy_tick;
+mod crop;
 mod mixer;
 mod output;
 mod preview;
@@ -8,62 +9,14 @@ pub(super) use retry::Retry;
 
 use super::{App, message};
 use crate::{
-    CropFrame, CropSettings, Dashboard, Editor, Store,
+    Dashboard, Editor, Store,
     features::library::timestamp,
     platform::filmstrip::{self, Filmstrip, Info, Sample},
 };
 use anyhow::Result;
-use clipp_protocol::{Aspect, Crop, EditAudio, MAX_EDIT_TITLE_CHARS, VideoSize};
+use clipp_protocol::{EditAudio, MAX_EDIT_TITLE_CHARS};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{cell::RefCell, rc::Rc};
-
-impl CropSettings {
-    fn request(&self) -> Option<Crop> {
-        Some(Crop {
-            aspect: match self.preset {
-                1 => Aspect::Portrait,
-                2 => Aspect::Square,
-                3 => Aspect::Free {
-                    width: self.width as u32,
-                    height: self.height as u32,
-                },
-                _ => return None,
-            },
-            x: self.x,
-            y: self.y,
-            zoom: self.zoom as u16,
-        })
-    }
-}
-
-fn setup_crop(editor: &Editor, size: VideoSize) {
-    let (w, h, sar) = size.oriented();
-    editor.set_source_width((w & !1) as i32);
-    editor.set_source_height((h & !1) as i32);
-    editor.set_source_aspect(if w >= 2 && h >= 2 {
-        w as f32 * sar / h as f32
-    } else {
-        0.
-    });
-    editor.on_crop_frame(move |settings| {
-        let Some(crop) = settings.request() else {
-            return CropFrame::default();
-        };
-        let Some([x, y, width, height]) = crop.rect(&size) else {
-            return CropFrame::default();
-        };
-        CropFrame {
-            x: x as f32 / w as f32,
-            y: y as f32 / h as f32,
-            width: width as f32 / w as f32,
-            height: height as f32 / h as f32,
-            aspect: crop
-                .aspect
-                .fixed_ratio()
-                .unwrap_or(width as f32 * sar / height as f32),
-        }
-    });
-}
 
 type Frames = Rc<VecModel<slint::Image>>;
 
@@ -356,7 +309,7 @@ impl App {
                         .chain(["No audio".into()])
                         .collect::<Vec<_>>();
                     editor.set_tracks(ModelRc::new(VecModel::from(tracks)));
-                    setup_crop(&editor, info.size.clone());
+                    crop::setup(&editor, info.size.clone());
                     mixer::reset(&editor, &info);
                     edit.range.frame = info.frame_us;
                     edit.info = Some(info);
@@ -722,6 +675,7 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clipp_protocol::VideoSize;
 
     #[test]
     fn crop_preview_and_render_follow_the_same_draft() -> Result<()> {
@@ -743,24 +697,37 @@ mod tests {
         let editor = ui.global::<Editor>();
         let size: VideoSize =
             serde_json::from_value(serde_json::json!({"width":1280, "height":720}))?;
-        setup_crop(&editor, size.clone());
+        crop::setup(&editor, size.clone());
         editor.set_ready(true);
         ui.show()?;
         ui.window().take_snapshot()?;
         assert!(editor.get_crop().request().is_none());
         ui.move_and_click(1030., 227.);
+        assert!(editor.get_framing() && editor.get_free_crop() && !editor.get_cropped());
         ui.window().take_snapshot()?;
         ui.move_and_click(986., 312.);
         assert_eq!(editor.get_frame().aspect, 9. / 16.);
+        assert_eq!(editor.get_video_frame().width, 1.);
         let played = Rc::new(std::cell::Cell::new(false));
         let toggle = played.clone();
         ui.on_play_toggle(move || toggle.set(true));
         ui.press_key(" ");
-        assert!(played.get());
+        assert!(played.replace(false));
         ui.window().take_snapshot()?;
+        // The sidebar no longer moves the frame. The main video owns crop input.
+        let centered = editor.get_frame();
         ui.move_and_click(1140., 407.);
+        assert_eq!(editor.get_frame(), centered);
+        ui.move_and_click(865., 407.);
+        assert!(!played.get());
         let frame = editor.get_frame();
         assert_eq!(frame.x + frame.width, 1.);
+        ui.move_and_click(1030., 182.);
+        assert!(!editor.get_framing());
+        assert_eq!(editor.get_video_frame(), frame);
+        ui.move_and_click(1030., 182.);
+        assert!(editor.get_framing());
+        assert_eq!(editor.get_frame(), frame);
         // Unlocking the preset keeps its source pixels, including its position.
         ui.move_and_click(1120., 312.);
         assert!(editor.get_free_crop());
@@ -771,6 +738,7 @@ mod tests {
         ui.move_and_click(986., 312.);
         ui.move_and_click(960., 227.);
         assert_eq!(editor.get_frame(), frame);
+        assert_eq!(editor.get_video_frame(), frame);
         editor.invoke_copy();
         let Job::Render(request, _) = jobs.try_recv()? else {
             panic!()
@@ -793,7 +761,7 @@ mod tests {
         let editor = ui.global::<Editor>();
         let size: VideoSize =
             serde_json::from_value(serde_json::json!({"width":1280, "height":720}))?;
-        setup_crop(&editor, size.clone());
+        crop::setup(&editor, size.clone());
         editor.set_active(true);
         editor.set_ready(true);
         editor.set_panel(1);
@@ -817,13 +785,17 @@ mod tests {
                 .dispatch_event(WindowEvent::PointerReleased { position, button });
             Ok(editor.get_crop().request().unwrap().rect(&size).unwrap())
         };
-        let [left, top, width, height] = drag(1001., 410., 1045., 426.)?;
+        // The 16:9 picture is letterboxed inside the player.
+        let [left, top, width, height] = drag(61., 410., 211., 426.)?;
         assert!(left > 0 && editor.get_cropped());
         assert_eq!((left + width, top, height), (1280, 0, 720));
-        let [x, y, w, h] = drag(1258., 359., 1208., 395.)?;
+        let [x, y, w, h] = drag(975., 127., 806., 219.)?;
         assert!(w < width && h < height);
         assert_eq!((x, y + h), (left, 720));
-        assert_eq!(drag(1100., 430., 950., 300.)?, [0, 0, w, h]);
+        assert_eq!(drag(510., 430., 95., 185.)?, [0, 0, w, h]);
+        ui.global::<Store>().set_player_fullscreen(true);
+        assert!(!editor.get_framing());
+        assert_eq!(editor.get_video_frame(), editor.get_frame());
         Ok(())
     }
 

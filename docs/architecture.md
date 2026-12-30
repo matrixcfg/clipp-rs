@@ -294,8 +294,11 @@ The dashboard sends the source ID, start and exclusive end in microseconds, audi
 optional crop, size limit and destination to the engine. The dashboard and
 engine use the [same crop calculation](../crates/protocol/src/crop.rs) to map
 position and either a preset zoom or freeform dimensions to even pixels after
-video rotation. Freeform crops preserve the source pixel aspect ratio. The worker crops before
-scaling to the selected quality. A single render can be queued
+video rotation. Freeform crops preserve the source pixel aspect ratio. While
+framing, the player shows the full source with guides aligned to the picture
+inside any letterboxing. Slint handles input on all platforms. Windows draws
+the same guides in a click-through layer over the native video surface.
+The worker crops before scaling to the selected quality. A single render can be queued
 or running. Its token and progress travel in Status independently of recorder
 notices. Closing the dashboard releases the preview and leaves the job with the
 library worker.

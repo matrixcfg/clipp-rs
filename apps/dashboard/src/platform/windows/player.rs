@@ -255,6 +255,7 @@ pub struct Player {
     cutouts: [Option<OverlayCutout>; 2],
     aspect: Option<f64>,
     crop: MFVideoNormalizedRect,
+    guides: Option<edge::Guides>,
     visible: bool,
     probe: Option<HWND>,
 }
@@ -301,6 +302,7 @@ impl Player {
             cutouts: [None, None],
             aspect: None,
             crop: MFVideoNormalizedRect::default(),
+            guides: None,
             visible: false,
             probe,
         })
@@ -309,7 +311,7 @@ impl Player {
     fn resize(&mut self, ui: &impl PlaybackView) -> Result<()> {
         let scale = ui.window().scale_factor();
         let [x, y, width, height] = ui.video_rect().map(|px| (px * scale).round() as i32);
-        let frame = ui.crop();
+        let frame = ui.editor().get_video_frame();
         let crop = MFVideoNormalizedRect {
             left: frame.x,
             top: frame.y,
@@ -398,6 +400,17 @@ impl Player {
             }
             self.surface.set_cutouts(width, height, openings)?;
             self.cutouts = cutouts;
+        }
+        if ui.editor().get_framing() {
+            self.guides = Some(edge::Guides::update(
+                self.guides.take(),
+                ui,
+                bounds,
+                cutouts,
+                moved || region_changed,
+            )?);
+        } else {
+            self.guides = None;
         }
         if self.visible && (moved || region_changed) {
             repaint_exposed(ui, previous);

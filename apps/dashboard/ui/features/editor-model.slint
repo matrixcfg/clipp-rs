@@ -1,7 +1,10 @@
+import { Store } from "../shared/models.slint";
+
 export struct Fader { name: string, level: int, muted: bool, locked: bool, grouped: bool }
 
 export struct CropSettings { preset: int, x: float, y: float, zoom: int, width: int, height: int }
 export struct CropFrame { x: float, y: float, width: float, height: float, aspect: float }
+export struct CropGuide { x: length, y: length, width: length, height: length, ink: color }
 
 export global Editor {
     in-out property <int> panel;
@@ -14,12 +17,20 @@ export global Editor {
         ? self.crop.width < self.source-width || self.crop.height < self.source-height
         : self.crop.preset != 0;
     pure callback crop-frame(CropSettings) -> CropFrame;
+    pure callback crop-guides(length, length, CropFrame, bool, color) -> [CropGuide];
     out property <CropFrame> frame: self.active && self.ready && self.cropped
         ? self.crop-frame(self.crop) : {x: 0, y: 0, width: 1, height: 1, aspect: 0};
+    in-out property <bool> preview-crop;
+    out property <bool> framing: self.active && self.ready && self.panel == 1
+        && self.crop.preset != 0 && !self.preview-crop && !Store.player-fullscreen;
+    out property <CropFrame> video-frame: self.framing
+        ? {x: 0, y: 0, width: 1, height: 1, aspect: self.source-aspect} : self.frame;
     public function reset-crop() {
+        self.preview-crop = false;
         self.crop = {preset: 0, x: 0.5, y: 0.5, zoom: 100, width: 0, height: 0};
     }
     public function select-crop(index: int) {
+        self.preview-crop = false;
         if index == 0 { self.reset-crop(); }
         else if index == 3 {
             self.crop = {preset: 3, x: self.crop.x, y: self.crop.y, zoom: 100,

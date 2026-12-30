@@ -284,17 +284,20 @@ Choose **Cancel** during rendering to stop the job.
 
 ### Crop a clip
 
-Open [**Crop**](images/clip-crop.png) and choose how to frame the selection.
+Open [**Crop**](images/clip-crop.png) to adjust the frame directly on the
+main video. The shaded area outside the frame will be left out.
 
-- **Free** lets you drag any edge or corner to resize the frame. It starts
-  with the whole video or your current preset framing. For fine adjustments,
-  click inside the frame and press **Shift + arrow keys** to resize by two pixels.
+- **Free** starts with the whole video. Drag an edge or corner to resize
+  the frame. Switching to **Free** from a preset keeps your current framing.
 - **9:16** keeps a vertical frame and **1:1** keeps a square. Use **Zoom** to
   bring the action closer.
 
-Drag inside the frame in the small preview or use the arrow keys to move it.
-The player shows how the saved clip will look. The same framing applies
-throughout the selection.
+Drag inside the frame to move it. After clicking the frame, use the arrow keys
+to move it or **Shift + arrow keys** to resize it by two pixels in **Free** mode.
+
+Choose **Preview selection** to play the result, then **Adjust crop** to bring
+back the handles. The **Clip** and **Mixer** tabs and fullscreen also show the
+finished crop. The same framing applies throughout the selection.
 
 Choose **Original** to remove the crop without changing your trim or audio.
 Saving, exporting an MP4 and copying a file all use the crop. Audio exports

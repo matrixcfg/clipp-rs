@@ -71,7 +71,9 @@ component EditorModes inherits Rectangle {
             background: Theme.high-contrast ? transparent : self.focus-visible ? Theme.focus-fill
                 : self.selected ? Theme.track : self.hovered ? Theme.raised-hover : transparent;
             clicked => {
+                Editor.preview-crop = false;
                 Editor.panel = index;
+                if index == 1 && Editor.crop.preset == 0 { Editor.select-crop(3); }
                 if !self.focus-visible { root.focus-player(); }
             }
             caption := Text {
@@ -129,9 +131,18 @@ export component EditPanel inherits Rectangle {
             TimeButton {}
         }
         Action {
-            label: "Preview selection"; symbol: @image-url("../../../../assets/icons/player-play.svg");
+            label: Editor.preview-crop ? "Adjust crop" : "Preview selection";
+            symbol: Editor.preview-crop ? @image-url("../../../../assets/icons/fullscreen.svg")
+                : @image-url("../../../../assets/icons/player-play.svg");
             icon-size: 14px; enabled: Editor.ready; horizontal-stretch: 1;
-            clicked => { root.focus-player(); Editor.preview(); }
+            clicked => {
+                root.focus-player();
+                if Editor.preview-crop { Editor.preview-crop = false; }
+                else {
+                    Editor.preview-crop = Editor.framing;
+                    Editor.preview();
+                }
+            }
         }
         EditorModes { focus-player => { root.focus-player(); } }
         if Editor.panel == 1: CropPanel { compact: root.compact; focus-player => { root.focus-player(); } }

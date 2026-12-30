@@ -10,7 +10,7 @@ pub(crate) trait PlaybackView: slint::ComponentHandle + 'static {
     #[cfg(windows)]
     fn video_rect(&self) -> [f32; 4];
     #[cfg(windows)]
-    fn crop(&self) -> crate::CropFrame;
+    fn editor(&self) -> crate::Editor<'_>;
     #[cfg(windows)]
     fn overlays(&self) -> [crate::VideoOverlay; 2];
     #[cfg(windows)]
@@ -31,8 +31,8 @@ macro_rules! playback_view {
             }
 
             #[cfg(windows)]
-            fn crop(&self) -> crate::CropFrame {
-                slint::ComponentHandle::global::<crate::Editor>(self).get_frame()
+            fn editor(&self) -> crate::Editor<'_> {
+                slint::ComponentHandle::global(self)
             }
             #[cfg(windows)]
             fn video_rect(&self) -> [f32; 4] {

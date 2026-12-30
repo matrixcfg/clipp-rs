@@ -6,6 +6,7 @@ import { Store } from "../shared/models.slint";
 import { Editor } from "editor-model.slint";
 import { EditTimeline } from "edit-timeline.slint";
 import { EditPanel } from "edit-panel.slint";
+import { CropOverlay } from "edit-crop.slint";
 import { SeekBar } from "seek-bar.slint";
 import { PlaybackVolume } from "playback-volume.slint";
 
@@ -186,16 +187,20 @@ export component Player inherits FocusScope {
         x: 0px; y: root.video-top; width: root.video-width; height: root.video-height;
         background: Theme.player;
         if Store.playback-ready && Store.playback-frame.width > 0: Image {
-            property <float> aspect: Editor.frame.aspect;
+            property <float> aspect: Editor.video-frame.aspect;
             width: self.aspect > 0 ? min(parent.width, parent.height * self.aspect) : parent.width;
             height: self.aspect > 0 ? min(parent.height, parent.width / self.aspect) : parent.height;
             source: Store.playback-frame; image-fit: self.aspect > 0 ? fill : contain;
-            source-clip-x: round(Editor.frame.x * self.source.width);
-            source-clip-y: round(Editor.frame.y * self.source.height);
-            source-clip-width: max(1, round(Editor.frame.width * self.source.width));
-            source-clip-height: max(1, round(Editor.frame.height * self.source.height));
+            source-clip-x: round(Editor.video-frame.x * self.source.width);
+            source-clip-y: round(Editor.video-frame.y * self.source.height);
+            source-clip-width: max(1, round(Editor.video-frame.width * self.source.width));
+            source-clip-height: max(1, round(Editor.video-frame.height * self.source.height));
         }
-        if Store.playback-ready: TouchArea {
+        if Store.playback-ready && Editor.framing: CropOverlay {
+            width: min(parent.width, parent.height * Editor.source-aspect);
+            height: min(parent.height, parent.width / max(0.001, Editor.source-aspect));
+        }
+        if Store.playback-ready && !Editor.framing: TouchArea {
             mouse-cursor: root.fullscreen && !floating.visible ? none : pointer;
             pointer-event(event) => { if event.kind == PointerEventKind.move { root.wake-controls(); } }
             clicked => { root.focus(); root.play-toggle(); }

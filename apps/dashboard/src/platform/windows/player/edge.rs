@@ -1,10 +1,12 @@
 use super::{OverlayCutout, PlaybackView, Surface, hwnd};
 use anyhow::{Result, ensure};
+use slint::Model;
 use windows::{
     Win32::{
         Foundation::{POINT, SIZE},
         Graphics::Gdi::{
-            AC_SRC_ALPHA, BLENDFUNCTION, CreateBitmap, CreateCompatibleDC, DeleteDC, SelectObject,
+            AC_SRC_ALPHA, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
+            CreateDIBSection, DIB_RGB_COLORS, DeleteDC, SelectObject,
         },
         UI::WindowsAndMessaging::{
             CreateWindowExW, HWND_TOP, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, ULW_ALPHA,
@@ -29,7 +31,6 @@ impl OverlayCutout {
 }
 
 // Render only a narrow rim. Leave the middle empty for the real controls.
-// The bitmap is symmetric, so the bottom-up GDI scan order is immaterial.
 fn rim(width: i32, height: i32, radius: f32, color: slint::Color) -> Vec<[u8; 4]> {
     const BAND: usize = INSET as usize + 2;
     let (width, height) = (width as usize, height as usize);
@@ -89,32 +90,142 @@ pub(super) fn create(
         panel.diameter as f32 / 2.,
         ui.theme().get_surface(),
     );
+    layer(ui, None, [x + r.left, y + r.top, width, height], |dst| {
+        dst.copy_from_slice(&pixels)
+    })
+}
+
+pub(super) struct Guides {
+    surface: Surface,
+    frame: crate::CropFrame,
+    free: bool,
+    scale: f32,
+    accent: slint::Color,
+}
+
+impl Guides {
+    pub(super) fn update(
+        previous: Option<Self>,
+        ui: &impl PlaybackView,
+        bounds: [i32; 4],
+        cutouts: [Option<OverlayCutout>; 2],
+        changed: bool,
+    ) -> Result<Self> {
+        let scale = ui.window().scale_factor();
+        let editor = ui.editor();
+        let frame = editor.get_frame();
+        let free = editor.get_free_crop();
+        let accent = ui.theme().get_accent();
+        let previous = match previous {
+            Some(old)
+                if !changed
+                    && old.frame == frame
+                    && old.free == free
+                    && old.scale == scale
+                    && old.accent == accent =>
+            {
+                return Ok(old);
+            }
+            other => other.map(|old| old.surface),
+        };
+        let [_, _, width, height] = bounds;
+        let guides = editor.invoke_crop_guides(
+            width as f32 / scale,
+            height as f32 / scale,
+            frame.clone(),
+            free,
+            accent,
+        );
+        let clip = changed || previous.is_none();
+        let surface = layer(ui, previous, bounds, |pixels| {
+            pixels.fill([0; 4]);
+            let px = |n: f32, max: i32| (n * scale).round().clamp(0., max as f32) as usize;
+            for g in guides.iter() {
+                let left = px(g.x, width);
+                let right = px(g.x + g.width, width);
+                let ink = g.ink;
+                let alpha = ink.alpha();
+                let channel = |c: u8| (u16::from(c) * u16::from(alpha) / 255) as u8;
+                let bgra = [
+                    channel(ink.blue()),
+                    channel(ink.green()),
+                    channel(ink.red()),
+                    alpha,
+                ];
+                for y in px(g.y, height)..px(g.y + g.height, height) {
+                    let row = y * width as usize;
+                    pixels[row + left..row + right].fill(bgra);
+                }
+            }
+        })?;
+        if clip {
+            surface.set_cutouts(width, height, cutouts)?;
+        }
+        Ok(Self {
+            surface,
+            frame,
+            free,
+            scale,
+            accent,
+        })
+    }
+}
+
+// Reuse the click-through window during a drag. A top-down 32-bit DIB uses
+// the same origin as the editor and accepts premultiplied BGRA pixels.
+fn layer(
+    ui: &impl PlaybackView,
+    previous: Option<Surface>,
+    [x, y, width, height]: [i32; 4],
+    paint: impl FnOnce(&mut [[u8; 4]]),
+) -> Result<Surface> {
     let parent = hwnd(ui)?;
     unsafe {
-        let window = Surface(CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
-            w!("Static"),
-            w!("Playback rim"),
-            WS_CHILD | WS_DISABLED,
-            x + r.left,
-            y + r.top,
-            width,
-            height,
-            Some(parent),
+        let window = match previous {
+            Some(window) => window,
+            None => Surface(CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                w!("Static"),
+                w!("Playback overlay"),
+                WS_CHILD | WS_DISABLED,
+                x,
+                y,
+                width,
+                height,
+                Some(parent),
+                None,
+                None,
+                None,
+            )?),
+        };
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bitmap = Owned::new(CreateDIBSection(
             None,
+            &info,
+            DIB_RGB_COLORS,
+            &mut bits,
             None,
-            None,
+            0,
         )?);
-        let bitmap = Owned::new(CreateBitmap(
-            width,
-            height,
-            1,
-            32,
-            Some(pixels.as_ptr().cast()),
+        ensure!(!bits.is_null(), "Create playback overlay");
+        // Each scanline is exactly width * 4 bytes. The bitmap owns the slice until deselected.
+        paint(std::slice::from_raw_parts_mut(
+            bits.cast(),
+            width as usize * height as usize,
         ));
-        ensure!(!bitmap.is_invalid(), "Create playback rim");
         let dc = CreateCompatibleDC(None);
-        ensure!(!dc.is_invalid(), "Create playback rim context");
+        ensure!(!dc.is_invalid(), "Create playback overlay context");
         let old = SelectObject(dc, (*bitmap).into());
         let blend = BLENDFUNCTION {
             SourceConstantAlpha: 255,
@@ -141,8 +252,8 @@ pub(super) fn create(
         SetWindowPos(
             window.0,
             Some(HWND_TOP),
-            x + r.left,
-            y + r.top,
+            x,
+            y,
             width,
             height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
