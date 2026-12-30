@@ -1,29 +1,37 @@
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+mod registration;
+mod steam;
+pub(super) mod tracking;
 #[cfg(windows)]
 mod windows;
-#[cfg(target_os = "linux")]
+
+#[cfg(unix)]
 use clipp_protocol::local_path as local_drive;
+#[cfg(not(target_os = "macos"))]
+use installed_executable as installed_title;
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos::{self as platform, installed_title};
 #[cfg(windows)]
-use windows::local_drive;
+use windows::{self as platform, local_drive};
 #[cfg(windows)]
 pub(in crate::capture) use windows::{executable, process_path};
 
+pub(crate) use clipp_protocol::icon_path;
+use clipp_protocol::{executable_key as path_key, normalized_path};
+pub(crate) use registration::register;
+use serde::Deserialize;
 use std::{
     collections::HashMap,
     fs,
     io::Read,
     path::{Path, PathBuf},
 };
-#[cfg(windows)]
-mod epic;
-#[cfg(windows)]
-mod icon;
-mod registration;
-mod steam;
-pub(super) mod tracking;
 
-pub(crate) use clipp_protocol::icon_path;
-pub(crate) use registration::register;
-use serde::Deserialize;
 fn read_small(path: &Path, limit: usize) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     fs::File::open(path)
@@ -54,7 +62,7 @@ pub(crate) struct GameKey {
 }
 
 pub(crate) fn recognize(root: &Path, exe: &Path) -> Option<String> {
-    identify(root, exe).map(|(name, _)| name)
+    identify(root, exe, None).map(|(name, _)| name)
 }
 
 // One source list shares game labels, including misses, but never window identities.
@@ -83,7 +91,14 @@ pub(super) fn automatic_candidate(
     }
 }
 
-fn identify(root: &Path, exe: &Path) -> Option<(String, Option<StoreId>)> {
+fn identify(root: &Path, exe: &Path, preset: Option<String>) -> Option<(String, Option<StoreId>)> {
+    let (name, store) = lookup(root, exe).or_else(|| preset.map(|name| (name, None)))?;
+    #[cfg(any(windows, target_os = "macos"))]
+    let _ = platform::cache_icon(root, &name, exe);
+    Some((name, store))
+}
+
+fn lookup(root: &Path, exe: &Path) -> Option<(String, Option<StoreId>)> {
     if !local_drive(exe) {
         return None;
     }
@@ -107,16 +122,12 @@ fn identify(root: &Path, exe: &Path) -> Option<(String, Option<StoreId>)> {
     if !valid_name(name) {
         return None;
     }
-    #[cfg(windows)]
-    let _ = icon::cache(root, name, exe);
     Some((name.into(), store))
 }
 
 pub(super) fn same_path(a: &Path, b: &Path) -> bool {
     path_key(a) == path_key(b)
 }
-
-use clipp_protocol::{executable_key as path_key, normalized_path};
 
 fn title_key(title: &str) -> String {
     title
@@ -126,7 +137,14 @@ fn title_key(title: &str) -> String {
         .collect()
 }
 
-fn installed_title(exe: &Path) -> Option<(String, Option<StoreId>)> {
+fn is_godot_pack(path: &Path) -> bool {
+    fs::File::open(path).is_ok_and(|mut file| {
+        let mut signature = [0; 4];
+        file.read_exact(&mut signature).is_ok() && signature == *b"GDPC"
+    })
+}
+
+fn installed_executable(exe: &Path) -> Option<(String, Option<StoreId>)> {
     let dir = exe.parent()?;
     let stem = exe.file_stem()?.to_str()?;
     let lower = stem.to_ascii_lowercase();
@@ -162,21 +180,20 @@ fn installed_title(exe: &Path) -> Option<(String, Option<StoreId>)> {
     {
         return None;
     }
-    let unity = (dir.join("UnityPlayer.dll").is_file()
-        || (cfg!(target_os = "linux") && dir.join("UnityPlayer.so").is_file()))
+    // Include Windows games running through a compatibility layer.
+    const UNITY_PLAYERS: &[&str] = &[
+        "UnityPlayer.dll",
+        #[cfg(target_os = "linux")]
+        "UnityPlayer.so",
+    ];
+    let unity = UNITY_PLAYERS.iter().any(|name| dir.join(name).is_file())
         && dir
             .join(format!("{stem}_Data/globalgamemanagers"))
             .is_file();
     let unreal = lower.ends_with("-win64-shipping")
         && dir.ends_with("Binaries/Win64")
         && dir.parent()?.parent()?.join("Content/Paks").is_dir();
-    let godot = fs::File::open(exe.with_extension("pck"))
-        .ok()
-        .is_some_and(|mut f| {
-            let mut head = [0; 4];
-            f.read_exact(&mut head).is_ok() && head == *b"GDPC"
-        });
-    let layout = unity || unreal || godot;
+    let layout = unity || unreal || is_godot_pack(&exe.with_extension("pck"));
     for folder in dir.ancestors().take(6).filter(|p| p.parent().is_some()) {
         if let Some(common) = folder.parent()
             && common
@@ -191,10 +208,8 @@ fn installed_title(exe: &Path) -> Option<(String, Option<StoreId>)> {
                 .map(|(name, id)| (name, Some(StoreId::Steam(id))));
         }
         #[cfg(windows)]
-        if folder.join(".egstore").is_dir()
-            && let Some((name, id)) = epic::game(folder, exe, &exe_name)
-        {
-            return Some((name, id.map(|id| StoreId::Epic(id.to_ascii_lowercase()))));
+        if let Some(game) = windows::epic_game(folder, exe, &exe_name) {
+            return Some(game);
         }
         if let Some(name) = gog_title(folder, exe, &exe_name) {
             return Some((name, None));
@@ -266,11 +281,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn godot_recognition_requires_a_complete_pack_signature() {
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("Pilot.exe");
+        let pack = exe.with_extension("pck");
+        for bytes in [b"GDP".as_slice(), b"XGDPC"] {
+            fs::write(&pack, bytes).unwrap();
+            assert!(installed_title(&exe).is_none());
+        }
+        fs::write(pack, b"GDPCdata").unwrap();
+        assert_eq!(installed_title(&exe), Some(("Pilot".into(), None)));
+    }
+
+    #[test]
     fn source_titles_share_hits_and_misses_only_for_exact_paths() {
         #[cfg(windows)]
         let invalid =
             <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0xd800]);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let invalid = <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(vec![0xff]);
         let paths = [
             PathBuf::from("bin/Pilot.exe"),
@@ -324,6 +352,10 @@ mod tests {
         fs::write(&exe, []).unwrap();
         let mut settings = Settings::default();
         assert!(!automatic_candidate(root, &settings, &exe));
+        assert_eq!(
+            identify(root, &exe, Some("Preset".into())),
+            Some(("Preset".into(), None))
+        );
         settings.game_presets.push(GamePreset {
             executable: exe.clone(),
             name: "Pilot".into(),
@@ -334,6 +366,10 @@ mod tests {
             assert!(automatic_candidate(root, &settings, &exe));
         }
         register(root, &exe, "Pilot").unwrap();
+        assert_eq!(
+            identify(root, &exe, Some("Preset".into())),
+            Some(("Pilot".into(), None))
+        );
         settings.game_presets[0].mode = GameMode::Off;
         assert!(!automatic_candidate(root, &settings, &exe));
         assert_eq!(recognize(root, &exe).as_deref(), Some("Pilot"));

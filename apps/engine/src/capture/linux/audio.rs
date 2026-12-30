@@ -12,10 +12,10 @@ mod applications;
 mod client;
 mod devices;
 mod stream;
+use crate::capture::unix::audio::Track;
 pub(super) use devices::Inputs;
-pub(super) use stream::Track;
 
-pub(super) type Game = Arc<Mutex<Option<PathBuf>>>;
+pub(in crate::capture) type Game = Arc<Mutex<Option<PathBuf>>>;
 
 pub(super) fn choices() -> (Vec<Choice>, Vec<Choice>, Vec<Choice>) {
     let (mut output, mics) = devices::choices();

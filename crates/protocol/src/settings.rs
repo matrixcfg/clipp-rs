@@ -14,20 +14,47 @@ pub const MAX_REPLAY_SECONDS: u32 = 600;
 const DEFAULT_EXTRA_SECONDS: [u32; 2] = [300, 600];
 pub const DEFAULT_SCREENSHOT_HOTKEY: &str = "F7";
 
+#[cfg(target_os = "macos")]
+const SESSION_HOTKEY: &str = "Option+F7";
+#[cfg(not(target_os = "macos"))]
+const SESSION_HOTKEY: &str = "Alt+F7";
+
+// Keep legacy encoder names readable when opening saved v1 settings.
+const ENCODERS: &[&str] = &[
+    "auto",
+    "nvenc",
+    "software",
+    "qsv",
+    "amf",
+    #[cfg(target_os = "linux")]
+    "vaapi",
+    #[cfg(target_os = "macos")]
+    "videotoolbox",
+];
+
 fn valid_target(target: &str) -> bool {
-    if target == AUTO_GAME || (cfg!(target_os = "linux") && target == "portal:window") {
-        return true;
+    match target {
+        AUTO_GAME => true,
+        #[cfg(target_os = "linux")]
+        "portal:window" => true,
+        #[cfg(target_os = "linux")]
+        _ if let Some(name) = target.strip_prefix("display:x11:") => {
+            (1..=1024).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }
+        #[cfg(target_os = "macos")]
+        _ if let Some(id) = target.strip_prefix("display:mac:") => {
+            id.len() == 32
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        }
+        _ => target.split_once(':').is_some_and(|(kind, id)| {
+            matches!(kind, "window" | "display") && id.parse::<u64>().is_ok()
+        }),
     }
-    if let Some(name) = target.strip_prefix("display:x11:") {
-        return cfg!(target_os = "linux")
-            && (1..=1024).contains(&name.len())
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-    }
-    target
-        .split_once(':')
-        .is_some_and(|(kind, id)| matches!(kind, "window" | "display") && id.parse::<u64>().is_ok())
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -174,6 +201,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screenshot_hotkey: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_hotkey: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub discord_presence: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discord_game: Option<bool>,
@@ -207,9 +236,10 @@ impl Default for Settings {
             encoding: None,
             replay_enabled: false,
             save_hotkey: "F8".into(),
-            session_hotkey: "Alt+F7".into(),
+            session_hotkey: SESSION_HOTKEY.into(),
             bookmark_hotkey: "F8".into(),
             screenshot_hotkey: None,
+            preview_hotkey: None,
             discord_presence: None,
             discord_game: None,
             start_clips_muted: None,
@@ -374,13 +404,7 @@ impl Settings {
                 );
             }
         }
-        ensure!(
-            matches!(
-                self.encoder.as_str(),
-                "auto" | "nvenc" | "software" | "qsv" | "amf"
-            ) || (cfg!(target_os = "linux") && self.encoder == "vaapi"),
-            "Unknown encoder"
-        );
+        ensure!(ENCODERS.contains(&self.encoder.as_str()), "Unknown encoder");
         ensure!(
             valid_target(&self.target),
             "Choose a display, game or window"
@@ -392,6 +416,7 @@ impl Settings {
             &self.session_hotkey,
             &self.bookmark_hotkey,
             self.screenshot_hotkey.as_deref().unwrap_or_default(),
+            self.preview_hotkey.as_deref().unwrap_or_default(),
         ] {
             ensure!(
                 s.len() <= 1024 && !s.contains('\0'),
@@ -405,6 +430,22 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_displays_use_canonical_ids_and_native_encoders() {
+        let mut settings = Settings {
+            target: "display:mac:00112233445566778899aabbccddeeff".into(),
+            ..Default::default()
+        };
+        assert_eq!(settings.validate().is_ok(), cfg!(target_os = "macos"));
+        for id in ["", "abc", &"G".repeat(32), &"A".repeat(32), &"0".repeat(33)] {
+            settings.target = format!("display:mac:{id}");
+            assert!(settings.validate().is_err());
+        }
+        settings.target = "display:0".into();
+        settings.encoder = "videotoolbox".into();
+        assert_eq!(settings.validate().is_ok(), cfg!(target_os = "macos"));
+    }
 
     #[test]
     fn only_enabled_actions_extend_the_shared_buffer() {
@@ -551,16 +592,20 @@ mod tests {
     fn shortcut_defaults_preserve_saved_bindings() {
         let defaults: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(defaults.save_hotkey, "F8");
-        assert_eq!(defaults.session_hotkey, "Alt+F7");
+        assert_eq!(
+            defaults.session_hotkey,
+            if cfg!(target_os = "macos") {
+                "Option+F7"
+            } else {
+                "Alt+F7"
+            }
+        );
         assert_eq!(defaults.bookmark_hotkey, "F8");
         assert!(defaults.screenshot_hotkey.is_none());
-        assert!(
-            !serde_json::to_value(&defaults)
-                .unwrap()
-                .as_object()
-                .unwrap()
-                .contains_key("screenshot_hotkey")
-        );
+        assert!(defaults.preview_hotkey.is_none());
+        let legacy = serde_json::to_value(&defaults).unwrap();
+        assert!(legacy.get("screenshot_hotkey").is_none());
+        assert!(legacy.get("preview_hotkey").is_none());
 
         let saved: Settings = serde_json::from_str(
             r#"{"save_hotkey":"Ctrl+Alt+F8","session_hotkey":"Win+S","bookmark_hotkey":""}"#,
@@ -569,8 +614,10 @@ mod tests {
         assert_eq!(saved.save_hotkey, "Ctrl+Alt+F8");
         assert_eq!(saved.session_hotkey, "Win+S");
         assert!(saved.bookmark_hotkey.is_empty());
-        let disabled: Settings = serde_json::from_str(r#"{"screenshot_hotkey":""}"#).unwrap();
+        let disabled: Settings =
+            serde_json::from_str(r#"{"screenshot_hotkey":"","preview_hotkey":""}"#).unwrap();
         assert_eq!(disabled.screenshot_hotkey.as_deref(), Some(""));
+        assert_eq!(disabled.preview_hotkey.as_deref(), Some(""));
     }
 
     #[test]

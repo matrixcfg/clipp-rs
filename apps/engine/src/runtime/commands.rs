@@ -40,6 +40,7 @@ impl Engine {
         let options = settings.recording_options.take().unwrap_or_default();
         let encoding = settings.encoding.take().unwrap_or_default();
         let screenshot_hotkey = settings.screenshot_hotkey.take();
+        let preview_hotkey = Some(settings.preview_hotkey.take().unwrap_or_default());
         let mut capture = self
             .capture
             .status_for_target(&self.settings.target, self.selected_window.as_deref());
@@ -55,11 +56,13 @@ impl Engine {
             .into();
         #[cfg(target_os = "linux")]
         {
-            if let Some(enabled) = crate::linux::autostart::enabled() {
+            capture["remembered_display"] = crate::capture::display::remembered(&self.root).into();
+            if let Some(enabled) = tray::autostart::enabled() {
                 capture["start_at_login"] = enabled.into();
             }
-            capture["remembered_display"] = crate::linux::display::remembered(&self.root).into();
         }
+        #[cfg(target_os = "macos")]
+        tray::autostart::report(&mut capture, &mut self.last);
         capture["library_folder"] = json!(self.library_root);
         capture["max_filter_games"] = json!(clipp_protocol::MAX_FILTER_GAMES);
         capture["library_bytes"] = json!(
@@ -100,6 +103,7 @@ impl Engine {
             last_event: self.last.clone(),
             update: self.updates.status(),
             screenshot_hotkey,
+            preview_hotkey,
         }
     }
     fn configure(&mut self, mut next: Settings) -> Result<()> {
@@ -150,6 +154,10 @@ impl Engine {
         next.screenshot_hotkey = next
             .screenshot_hotkey
             .or_else(|| self.settings.screenshot_hotkey.clone());
+        next.preview_hotkey = next
+            .preview_hotkey
+            .or_else(|| self.settings.preview_hotkey.clone())
+            .filter(|key| !key.is_empty());
         next.validate()?;
         // Match the picker's decimal spelling before comparing sources or saving settings.
         #[cfg(unix)]
@@ -176,10 +184,16 @@ impl Engine {
         if let Some(window) = &self.selected_window {
             window.normalize(&mut next.target);
         }
-        let switching_source = next.target != self.settings.target
-            || next.desktop_audio != self.settings.desktop_audio
-            || next.microphone != self.settings.microphone;
-        if switching_source && self.settings.replay_enabled {
+        let exe = self
+            .selected_window
+            .as_ref()
+            .and_then(|w| w.executable.as_deref());
+        if let Some(change) = super::capture_settings::source_switch(
+            &self.settings,
+            &next,
+            exe,
+            crate::capture::replay_policy().retain_input_selection,
+        ) {
             ensure!(
                 !self.capture.state().recording,
                 "Stop the current session before changing capture settings"
@@ -189,12 +203,25 @@ impl Engine {
             self.settings.replay_enabled = false;
             let stopped = self.capture.stop_input();
             self.collect();
+            if change.retain_audio && self.settings.game_presets != next.game_presets {
+                self.capture.set_presets(&next.game_presets);
+                self.game_finder = Default::default();
+            }
+            if change.retire_target {
+                self.selected_window = None;
+                self.game_finder = Default::default();
+            }
+            change.retain_selection(&mut self.settings, &next);
             store_settings(&self.root, &self.settings)
                 .context("Replay stopped, but could not save the change")?;
             stopped?;
             return self
                 .apply_capture_settings(next)
-                .context("Replay paused. Could not switch capture sources");
+                .context(if change.retain_audio {
+                    "Replay paused. Audio choices saved, but capture could not switch sources"
+                } else {
+                    "Replay paused. Could not switch capture sources"
+                });
         }
         self.apply_capture_settings(next)
     }
@@ -235,6 +262,12 @@ impl Engine {
                 if state.active {
                     self.capture.stop_input()?;
                     self.collect();
+                }
+                // Automatic selection can be armed before a window exists.
+                // Request access on this explicit action, never on a scan.
+                #[cfg(target_os = "macos")]
+                if next.replay_enabled && next.target == clipp_protocol::AUTO_GAME && !arm {
+                    crate::capture::Selector::request_access()?;
                 }
                 if arm {
                     self.capture
@@ -328,13 +361,31 @@ impl Engine {
     }
 
     pub(super) fn command(&mut self, cmd: Command) -> Result<Value> {
+        // Check and execute in one controller event. An IPC status read
+        // cannot exclude an intervening source change from another client.
+        let expected = match &cmd {
+            Command::StartSession { expected_target }
+            | Command::Screenshot { expected_target }
+            | Command::Configure {
+                expected_target, ..
+            } => expected_target.as_deref(),
+            _ => None,
+        };
+        ensure!(
+            expected.is_none_or(|target| target == self.settings.target),
+            "The capture source changed. Check the selected source and try again"
+        );
         match cmd {
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Command::Quit => unreachable!("Quit is handled by the engine loop"),
             #[cfg(target_os = "linux")]
-            Command::ForgetDisplay => crate::linux::display::forget(&self.root)?,
+            Command::ForgetDisplay => crate::capture::display::forget(&self.root)?,
             #[cfg(target_os = "linux")]
-            Command::SetStartAtLogin { enabled } => crate::linux::autostart::set(enabled)?,
+            Command::SetStartAtLogin { enabled } => tray::autostart::set(enabled)?,
+            #[cfg(target_os = "macos")]
+            Command::SetStartAtLogin { enabled } => tray::autostart::set(enabled, &mut self.last)?,
+            #[cfg(target_os = "macos")]
+            Command::RequestCaptureAccess => crate::capture::Selector::request_access()?,
             Command::Status => return Ok(serde_json::to_value(self.status())?),
             Command::CheckForUpdates => self.updates.check()?,
             Command::SetUpdateChannel { allow_prereleases } => {
@@ -353,7 +404,7 @@ impl Engine {
                     &self.settings,
                 )?)?);
             }
-            Command::Configure { mut settings } => {
+            Command::Configure { mut settings, .. } => {
                 settings
                     .game_presets
                     .clone_from(&self.settings.game_presets);
@@ -395,7 +446,7 @@ impl Engine {
                 self.capture.bookmark()?;
                 self.last = "Session bookmarked".into();
             }
-            Command::Screenshot => {
+            Command::Screenshot { .. } => {
                 self.find_game()?;
                 let selector = self
                     .capture
@@ -407,7 +458,7 @@ impl Engine {
                 )?;
                 self.last = "Taking screenshot".into();
             }
-            Command::StartSession => {
+            Command::StartSession { .. } => {
                 self.find_game()?;
                 let (settings, mode) =
                     super::effective(&self.settings, self.selected_window.as_deref());

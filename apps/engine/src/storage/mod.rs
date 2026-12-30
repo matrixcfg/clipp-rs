@@ -8,11 +8,10 @@ pub(crate) mod settings;
 #[cfg(test)]
 mod tests;
 mod video;
-pub(crate) use files::publish_new;
+pub(crate) use files::{data_root, publish_new};
 #[cfg(unix)]
 pub(crate) use files::{on_unsupported, rename_exclusive};
 
-use anyhow::Context;
 use clipp_protocol::Clip;
 use files::{VerifiedMedia, delete_managed, valid_media_name};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -22,32 +21,6 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-
-pub(crate) fn data_root() -> anyhow::Result<PathBuf> {
-    let scope = clipp_protocol::scope()?;
-    #[cfg(windows)]
-    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Missing LocalAppData")?);
-    #[cfg(target_os = "linux")]
-    let base = ["XDG_DATA_HOME", "HOME"]
-        .into_iter()
-        .find_map(|var| {
-            let path = PathBuf::from(std::env::var_os(var)?);
-            if !path.is_absolute() {
-                return None;
-            }
-            Some(if var == "HOME" {
-                path.join(".local/share")
-            } else {
-                path
-            })
-        })
-        .context("Set XDG_DATA_HOME or HOME to an absolute path")?;
-    Ok(if scope == "app" {
-        base.join("clipp-rs")
-    } else {
-        base.join("clipp-rs-tests").join(scope)
-    })
-}
 
 pub struct Library {
     root: PathBuf,

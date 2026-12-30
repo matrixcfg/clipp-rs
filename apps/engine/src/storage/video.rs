@@ -7,6 +7,25 @@ use std::{fs, path::Path, process::Command, time::Duration};
 const INPUT_FORMATS: &str = "mov,matroska,webm,avi,mpegts,mpeg,flv,ogg";
 pub(super) const QUICK_JOB: Duration = Duration::from_secs(30);
 
+// The Mac bundle pins FFmpeg's color-managed scaler. A plain 10-to-8-bit
+// conversion would retain PQ/HLG values in an SDR share or thumbnail.
+const COLOR_MANAGED_SCALING: bool = cfg!(target_os = "macos");
+const POSTER_FILTER: &str = if COLOR_MANAGED_SCALING {
+    "scale=min(640\\,iw):min(480\\,ih):force_original_aspect_ratio=decrease:out_primaries=bt709:out_transfer=srgb:intent=perceptual"
+} else {
+    "scale=min(640\\,iw):min(480\\,ih):force_original_aspect_ratio=decrease"
+};
+
+pub(super) fn share_filter(scale: &str) -> String {
+    if COLOR_MANAGED_SCALING {
+        format!(
+            "{scale}:out_primaries=bt709:out_transfer=bt709:out_color_matrix=bt709:intent=perceptual"
+        )
+    } else {
+        scale.into()
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum VideoInput<'a> {
     Path(&'a Path),
@@ -168,7 +187,7 @@ impl Library {
                 "-pix_fmt",
                 "yuv420p",
                 "-vf",
-                "scale=ceil(iw/2)*2:ceil(ih/2)*2",
+                &share_filter("scale=ceil(iw/2)*2:ceil(ih/2)*2"),
             ]);
         }
         if info.aac {
@@ -217,7 +236,7 @@ impl Library {
                     "-frames:v",
                     "1",
                     "-vf",
-                    "scale=min(640\\,iw):min(480\\,ih):force_original_aspect_ratio=decrease",
+                    POSTER_FILTER,
                     "-c:v",
                     "mjpeg",
                     "-q:v",

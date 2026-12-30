@@ -18,7 +18,8 @@
    `chore(release): prepare VERSION (#NUMBER)`.
 5. Require successful Validation on the resulting `main` commit. Start a manual
    run if automatic validation skipped it. This tests the workspace, portable
-   files, Windows setup and both [Linux packages](CONTRIBUTING.md#linux).
+   files, Windows setup, both [Linux packages](CONTRIBUTING.md#linux) and
+   the macOS disk images for Apple silicon and Intel.
    The final job combines the tested files and build record from the same
    commit, run and attempt into one immutable `desktop-` artifact. Rerun
    all jobs together when a new release candidate is needed.
@@ -47,7 +48,7 @@ Get-Content -Raw -LiteralPath $proof
 ```
 
 The script downloads the immutable Validation artifact, checks archive size
-and digest, all three package hashes and the public key, then rechecks
+and digest, all five package hashes and the public key, then rechecks
 `main` and the run attempt. It signs each package with a platform-specific
 trusted comment and signs the combined manifest. The public proof binds
 these signatures to the repository, commit, run, attempt, artifact ID,
@@ -69,9 +70,11 @@ The portable ZIP stays in `dist`.
 | `clipp-rs-<version>-windows-x64-setup.exe` | Windows installer |
 | `clipp-rs-<version>-linux-x64.AppImage` | User-owned Linux executable |
 | `clipp-rs-<version>-linux-x64.deb` | System-managed Debian package |
+| `clipp-rs-<version>-macos-arm64.dmg` | Apple silicon application bundle |
+| `clipp-rs-<version>-macos-x64.dmg` | Intel Mac application bundle |
 | `latest.json` | Windows-only schema 2 metadata for existing clients with strict manifest parsing |
-| `latest-v2.json` | Schema 2 metadata with URLs and signatures for `windows-x86_64-nsis`, `linux-x86_64-appimage` and `linux-x86_64-deb` |
-| `SHA256SUMS` | SHA-256 digests of the three packages and both manifests |
+| `latest-v2.json` | Schema 2 metadata with URLs and signatures for `windows-x86_64-nsis`, `linux-x86_64-appimage`, `linux-x86_64-deb`, `macos-aarch64-dmg` and `macos-x86_64-dmg` |
+| `SHA256SUMS` | SHA-256 digests of the five packages and both manifests |
 
 A failed publication can leave a draft and, after tag reservation, an unpublished draft with a tag. Inspect its ID, tag target, asset digests and failed workflow step before deciding how to recover. Each fresh publication requires an unused tag and release name. A newer commit or superseded validation requires a new successful validation on current `main`.
 
@@ -86,6 +89,44 @@ The public trust anchor is the single base64 Minisign public key line in [assets
 | `CLIPP_UPDATE_PUBLIC_KEY` | Optional repository Actions variable | Build-time trust override. Leave unset for the Windows signing identity, or set it to the same checked-in project public key. |
 
 Restrict `prod` to authorized releases from `main` and limit who can publish releases or modify `v*` tags. Checkout and artifact actions use pinned revisions. The production signing key stays on the Windows account. Validation uses a disposable key for its signing tests, and publication uses the public key and proof.
+
+### Mac signing
+
+The [package script](../scripts/package-macos.sh) signs each helper and then
+the application with the hardened runtime. Local and branch builds default
+to ad hoc code signing. Those images have no verified Apple publisher.
+For a local Developer ID build, set `CLIPP_MACOS_SIGN_IDENTITY` to the
+Developer ID Application identity in your keychain. Set
+`CLIPP_MACOS_NOTARY_PROFILE` to a stored `notarytool` profile to submit
+and staple the app and DMG.
+
+To enable Developer ID signing in full Validation on canonical `main`, follow these steps.
+
+1. Create a protected `macos-signing` environment limited to the main branch.
+   Use environment secrets for `CLIPP_MACOS_P12_BASE64` (the base64-encoded
+   Developer ID Application certificate with private key),
+   `CLIPP_MACOS_P12_PASSWORD` and `CLIPP_MACOS_API_KEY_BASE64` (a base64-encoded
+   App Store Connect team API private key).
+2. Set `CLIPP_MACOS_TEAM_ID`, `CLIPP_MACOS_API_KEY_ID` and
+   `CLIPP_MACOS_API_ISSUER_ID` as environment variables in GitHub Actions.
+   Set the **repository** Actions variable `CLIPP_SIGN_MACOS` to `true`
+   after configuring the environment. Keep private credentials out of
+   repository variables, artifacts and the checkout.
+3. Run full Validation. Both native builds must finish before separate
+   protected runners receive the app archives. Only the
+   [signing step](../scripts/sign-macos-ci.sh) receives credentials. It
+   imports one matching identity into a temporary keychain, signs and
+   notarizes both the application and image, then removes the keychain.
+   Signature, installation and rollback checks run on the resulting files
+   before either image can enter the combined release.
+4. Verify the signing status and test the downloaded images on real Macs.
+   If signing is enabled, a signing or notarization failure blocks release
+   assembly. With signing off, disclose ad hoc signing in the release notes.
+   Keep Developer ID signing enabled after the first signed release. The
+   installed app requires replacements to satisfy its designated code
+   requirement. An ad hoc installation can migrate to Developer ID.
+   Each update also needs its platform-specific Minisign signature over
+   the tested release payload.
 
 ### Local Windows signing
 

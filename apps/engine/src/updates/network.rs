@@ -1,8 +1,5 @@
-#[cfg(windows)]
-const FEED: &str = "latest.json";
-#[cfg(target_os = "linux")]
-const FEED: &str = "latest-v2.json";
 use super::manifest::{self, MANIFEST_LIMIT, RELEASES, asset, version};
+use super::platform::FEED;
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, StatusCode, header::LOCATION};
 use semver::Version;
@@ -205,6 +202,11 @@ pub async fn discover(prereleases: bool) -> Result<Option<(Version, Vec<u8>)>> {
     let Some(tag) = latest(&client, prereleases).await? else {
         return Ok(None);
     };
+    // Older v2 feeds predate the Mac packages. Never require an artifact
+    // we could not install even if the feed listed it.
+    if tag <= version(manifest::CURRENT)? {
+        return Ok(None);
+    }
     let json = bytes(
         get(&client, &asset(&tag, FEED)).await?,
         MANIFEST_LIMIT as u64,

@@ -1,7 +1,8 @@
-use super::{audio, frame::Frame};
+use super::{Prepared, audio};
+use crate::capture::unix::encoding::{self, EncoderCommand};
 use anyhow::{Result, ensure};
-use clipp_protocol::{Settings, VideoFormat};
-use std::{path::Path, process::Command};
+use clipp_protocol::Settings;
+use std::path::Path;
 
 pub(in crate::capture) fn candidates(settings: &Settings) -> Vec<&str> {
     if settings.encoder != "auto" {
@@ -24,58 +25,29 @@ fn render_node() -> Option<String> {
         .find(|node| Path::new(node).exists())
 }
 
-pub(super) fn command(
+pub(in crate::capture) fn command(
     ffmpeg: &Path,
-    frame: &Frame,
+    prepared: &Prepared,
     s: &Settings,
-    devices: &audio::Inputs,
     name: &str,
-) -> Result<(Command, Vec<audio::Track>)> {
+    game: Option<std::path::PathBuf>,
+) -> Result<EncoderCommand> {
+    let frame = prepared.video.snapshot();
     let encoding = s.encoding.unwrap_or_default();
     let format = encoding.format;
     ensure!(
         !format.hdr(),
         "This Linux source provides SDR video. Choose an SDR format"
     );
-    let mut cmd = clipp_protocol::media::media_command(ffmpeg);
-    cmd.args([
-        "-hide_banner",
-        "-nostdin",
-        "-loglevel",
-        "error",
-        "-nostats",
-        "-stats_period",
-        "0.1",
-        "-progress",
-        "pipe:2",
-    ]);
+    let mut cmd = encoding::command(ffmpeg, "error");
     if name == "vaapi" {
         let node =
             render_node().ok_or_else(|| anyhow::anyhow!("No VA-API render node available"))?;
         cmd.args(["-vaapi_device", &node]);
     }
-    let fps = s.fps.to_string();
-    // The engine supplies the raw layout and cadence. Waiting for several
-    // frames to probe them can exhaust the startup deadline at low FPS.
-    cmd.args([
-        "-probesize",
-        "32",
-        "-fpsprobesize",
-        "0",
-        "-use_wallclock_as_timestamps",
-        "1",
-        "-f",
-        "rawvideo",
-        "-pixel_format",
-        "bgr0",
-        "-video_size",
-        &format!("{}x{}", frame.width, frame.height),
-        "-framerate",
-        &fps,
-        "-i",
-        "pipe:0",
-    ]);
-    let tracks = audio::configure(&mut cmd, s, devices)?;
+    encoding::raw_video(&mut cmd, "bgr0", frame.width, frame.height, s);
+    *prepared.audio.game.lock().unwrap() = game;
+    let tracks = audio::configure(&mut cmd, s, &prepared.audio)?;
     let mut filter = format!(
         "scale={}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2:out_color_matrix=bt709,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1",
         s.width, s.height, s.width, s.height
@@ -99,78 +71,14 @@ pub(super) fn command(
         }
         "software" => {
             filter.push_str(",format=yuv420p");
-            if format == VideoFormat::Av1 {
-                cmd.args([
-                    "-c:v",
-                    "libaom-av1",
-                    "-usage",
-                    "realtime",
-                    "-cpu-used",
-                    if fast { "8" } else { "7" },
-                    "-lag-in-frames",
-                    "0",
-                ]);
-            } else {
-                cmd.args([
-                    "-c:v",
-                    if format == VideoFormat::H264 {
-                        "libx264"
-                    } else {
-                        "libx265"
-                    },
-                    "-preset",
-                    if fast { "ultrafast" } else { "veryfast" },
-                    "-tune",
-                    "zerolatency",
-                    "-sc_threshold",
-                    "0",
-                ]);
-            }
+            encoding::software(&mut cmd, format, fast);
         }
         _ => anyhow::bail!("Choose Automatic, NVENC, VA-API or Software on Linux"),
     }
-    cmd.args([
-        "-fps_mode",
-        "cfr",
-        "-vf",
-        &filter,
-        "-b:v",
-        &format!("{}k", s.bitrate_kbps),
-        "-g",
-        &fps,
-        "-bf",
-        "0",
-        "-force_key_frames",
-        "expr:gte(t,n_forced)",
-        "-colorspace",
-        "bt709",
-        "-color_primaries",
-        "bt709",
-        "-color_trc",
-        "bt709",
-        "-f",
-        "hls",
-        "-hls_time",
-        "1",
-        "-hls_list_size",
-        "3",
-        "-hls_flags",
-        "temp_file+independent_segments",
-    ]);
-    // The common spool watches for completed, atomically renamed segments.
-    // It owns pruning and final MP4 remuxing, including pending save recovery.
-    if format == VideoFormat::H264 {
-        cmd.args(["-hls_segment_filename", "p%09d.ts"]);
-    } else {
-        cmd.args([
-            "-hls_segment_type",
-            "fmp4",
-            "-hls_fmp4_init_filename",
-            "init.mp4",
-            "-hls_segment_filename",
-            "p%09d.m4s",
-        ]);
-    }
-    cmd.arg("live.m3u8");
-    Ok((cmd, tracks))
+    encoding::output(&mut cmd, s, &filter);
+    Ok(EncoderCommand {
+        cmd,
+        audio: tracks,
+        compressed: false,
+    })
 }

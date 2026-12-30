@@ -1,6 +1,6 @@
 use super::{App, message};
 use crate::{Dashboard, Shortcuts, features::settings, platform::client::Job};
-use clipp_protocol::{Choice, Command, Sources, Status};
+use clipp_protocol::{Choice, Command, MACOS_LOGIN_APPROVAL_NOTICE, Sources, Status};
 use slint::{ComponentHandle, SharedString};
 
 #[derive(Default)]
@@ -69,10 +69,27 @@ impl App {
 
     pub(super) fn toggle_buffer(&mut self, ui: &Dashboard) {
         if let Some(base) = self.submitted_settings.as_ref().or(self.settings.as_ref()) {
+            if !base.replay_enabled && self.capture_target(ui).is_none() {
+                return;
+            }
             let mut next = base.clone();
             next.replay_enabled = !base.replay_enabled;
             self.submit_settings(ui, next);
         }
+    }
+
+    pub(super) fn capture_target(&self, ui: &Dashboard) -> Option<&str> {
+        if self.pending_settings > 0 {
+            message(ui, "Wait for the recorder to save the capture settings");
+        } else if ui.get_connected()
+            && let Some(current) = &self.settings
+            && settings::confirmed_target(ui, &self.sources, &current.target)
+        {
+            return Some(&current.target);
+        } else {
+            message(ui, "Choose a capture source in Settings first");
+        }
+        None
     }
 
     pub(super) fn save_clip(&self, ui: &Dashboard) {
@@ -87,12 +104,27 @@ impl App {
     }
 
     pub(super) fn toggle_session(&self, ui: &Dashboard) {
-        let command = if ui.get_session_active() {
-            Command::StopSession
-        } else {
-            Command::StartSession
-        };
-        self.request(ui, command);
+        if ui.get_session_active() {
+            self.request(ui, Command::StopSession);
+        } else if let Some(target) = self.capture_target(ui) {
+            self.request(
+                ui,
+                Command::StartSession {
+                    expected_target: Some(target.into()),
+                },
+            );
+        }
+    }
+
+    pub(super) fn take_screenshot(&self, ui: &Dashboard) {
+        if let Some(target) = self.capture_target(ui) {
+            self.request(
+                ui,
+                Command::Screenshot {
+                    expected_target: Some(target.into()),
+                },
+            );
+        }
     }
 
     pub(super) fn update_status(
@@ -106,7 +138,7 @@ impl App {
         let game = status.capture["game"].as_str().unwrap_or_default();
         let store = ui.global::<crate::Store>();
         store.set_remembered_display(status.capture["remembered_display"] == true);
-        let autostart = status.capture["start_at_login"].as_bool();
+        let autostart = login_item_checked(&status.capture);
         store.set_has_autostart(autostart.is_some());
         store.set_start_at_login(autostart.unwrap_or(false));
         let new_storage_warning = update_storage(&store, &status);
@@ -187,17 +219,25 @@ impl App {
                 self.open(ui, &id);
             }
         }
-        if status.last_event != self.last_event
-            && command_error != Some(status.last_event.as_str())
-            && needs_notice(&status.last_event)
+        // The prompt can arrive through a command reply or a retained recorder event.
+        let mut event = status.last_event;
+        if status.capture["start_at_login_pending"] == false {
+            if event == MACOS_LOGIN_APPROVAL_NOTICE {
+                event.clear();
+            }
+            if ui.get_message().as_str() == MACOS_LOGIN_APPROVAL_NOTICE {
+                message(ui, "");
+            }
+        }
+        if event != self.last_event && command_error != Some(event.as_str()) && needs_notice(&event)
         {
-            message(ui, status.last_event.as_str());
+            message(ui, event.as_str());
         }
         if let Some(warning) = new_storage_warning {
             message(ui, warning);
         }
         self.render_status(ui, status.pid, status.render);
-        self.last_event = status.last_event;
+        self.last_event = event;
         self.show_update(ui, status.update, fresh);
 
         let shortcuts = Shortcuts::from(&status.settings);
@@ -348,6 +388,12 @@ impl App {
     }
 }
 
+fn login_item_checked(capture: &serde_json::Value) -> Option<bool> {
+    // The switch removes a registration even while macOS still requires approval.
+    let enabled = capture["start_at_login"].as_bool()?;
+    Some(enabled || capture["start_at_login_pending"] == true)
+}
+
 fn storage_size(bytes: Option<u64>, suffix: &str) -> String {
     match bytes {
         None => String::new(),
@@ -416,7 +462,7 @@ fn needs_notice(event: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Dashboard, Job, settings, storage_fraction, storage_size};
+    use super::{Dashboard, Job, login_item_checked, settings, storage_fraction, storage_size};
     use crate::{AppPage, SettingsSection, Store, Theme, app, platform::client::Update};
     use clipp_protocol::{AppTheme, Choice, Settings, Sources, Status};
     use slint::{ComponentHandle, platform::Key};
@@ -602,19 +648,18 @@ mod tests {
     fn rejected_replay_edit_keeps_confirmed_microphone() -> anyhow::Result<()> {
         let ui = dashboard(SettingsSection::Audio)?;
         let store = ui.global::<Store>();
-        let (jobs, reply) = microphone_dashboard(&ui, "", &["", "default"]);
+        let (jobs, reply) = microphone_dashboard_with_capacity(&ui, "", &["", "default"], 1);
         pick_microphone(&ui, Key::End);
         assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id == "default"));
-        ui.invoke_toggle_buffer();
+        // Fill the queue with the start request. Stopping is allowed while
+        // settings are pending, so the second edit reaches the busy queue.
         ui.invoke_toggle_buffer();
         reply(quick_result(Some(microphone_status("default")), Ok(())));
         assert_eq!(store.get_active_microphone(), 1);
         ui.invoke_toggle_buffer();
         assert!(ui.get_message().contains("busy"));
-        for _ in 0..2 {
-            assert!(matches!(jobs.try_recv()?, Job::Settings(edit)
-                if edit.0.microphone == edit.1.microphone));
-        }
+        assert!(matches!(jobs.try_recv()?, Job::Settings(edit)
+            if edit.1.replay_enabled && edit.0.microphone == edit.1.microphone));
         assert_eq!(store.get_active_microphone(), 1);
         pick_microphone(&ui, Key::Home);
         assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id.is_empty()));
@@ -638,7 +683,7 @@ mod tests {
         };
 
         // Opening the menu refreshes devices. USB disappears before its selection settles.
-        ui.invoke_refresh_sources();
+        ui.global::<Store>().invoke_refresh_sources();
         pick_microphone(&ui, Key::End);
         assert!(matches!(jobs.try_recv()?, Job::Sources));
         reply(microphone_sources(&["", "default"]));
@@ -650,7 +695,7 @@ mod tests {
 
         pick_microphone(&ui, Key::End);
         ui.set_recorder_menu_open(false);
-        ui.invoke_refresh_sources();
+        ui.global::<Store>().invoke_refresh_sources();
         pick_microphone(&ui, Key::Home);
         ui.set_recorder_menu_open(false);
         choose(&ui, 800., 250., Key::Home);
@@ -669,7 +714,7 @@ mod tests {
             };
             let (before, after) = *edit;
             let microphone = after.microphone.clone();
-            settings::apply_edit(&mut current.settings, &before, after);
+            settings::apply_edit(&mut current.settings, &before, after)?;
             assert_eq!(current.settings.fps, fps);
             assert_eq!(
                 (
@@ -708,7 +753,7 @@ mod tests {
         let ui = dashboard(SettingsSection::Audio)?;
         let store = ui.global::<Store>();
         let (jobs, reply) = microphone_dashboard(&ui, "", &["", "default", "usb"]);
-        ui.invoke_refresh_sources();
+        ui.global::<Store>().invoke_refresh_sources();
         pick_microphone(&ui, Key::End);
         assert!(matches!(jobs.try_recv()?, Job::Sources));
         assert!(matches!(jobs.try_recv()?, Job::Microphone(id) if id == "usb"));
@@ -723,8 +768,8 @@ mod tests {
             reply(Update::SettingsResult(Err("Microphone unavailable".into())));
         }
         if rejections == 0 {
-            ui.invoke_refresh_sources();
-            ui.invoke_refresh_sources();
+            ui.global::<Store>().invoke_refresh_sources();
+            ui.global::<Store>().invoke_refresh_sources();
             ui.invoke_toggle_buffer();
             assert!(ui.get_message().contains("busy"));
             assert!(matches!(jobs.try_recv()?, Job::Sources));
@@ -834,9 +879,7 @@ mod tests {
         assert!(store.get_portal_capture());
         let weak = ui.as_weak();
         let choices = sources.clone();
-        store.on_select_mode(move |mode| {
-            settings::source_mode(&weak.unwrap(), &choices, mode, None)
-        });
+        store.on_select_mode(move |mode| settings::source_mode(&weak.unwrap(), &choices, mode));
         let weak = ui.as_weak();
         let (tx, requests) = mpsc::channel();
         store.on_save_settings(move || tx.send(weak.unwrap().get_target_index()).unwrap());
@@ -868,6 +911,182 @@ mod tests {
         ui.set_connected(true);
         ui.press_key(Key::Return);
         assert_eq!(requests.try_recv()?, ("game.exe".into(), "Sample".into()));
+        Ok(())
+    }
+
+    #[test]
+    fn pending_login_item_keeps_the_sign_in_switch_cancellable() {
+        use serde_json::json;
+        let mut capture = json!({});
+        assert_eq!(login_item_checked(&capture), None);
+        capture["start_at_login"] = false.into();
+        assert_eq!(login_item_checked(&capture), Some(false));
+        capture["start_at_login_pending"] = true.into();
+        assert_eq!(login_item_checked(&capture), Some(true));
+        capture["start_at_login_pending"] = false.into();
+        assert_eq!(login_item_checked(&capture), Some(false));
+        capture["start_at_login"] = true.into();
+        assert_eq!(login_item_checked(&capture), Some(true));
+    }
+
+    #[test]
+    fn resolved_login_item_dismisses_only_its_approval_notice() -> anyhow::Result<()> {
+        use clipp_protocol::MACOS_LOGIN_APPROVAL_NOTICE;
+        use serde_json::json;
+
+        let ui = crate::test_dashboard()?;
+        let app = crate::app::bind_dashboard(&ui, None, mpsc::sync_channel(4).0, mpsc::channel().1);
+        let mut status: Status = serde_json::from_value(json!({
+            "pid": 1, "settings": Settings::default(), "jobs": 0, "library_revision": 0,
+            "capture": {"start_at_login": false, "start_at_login_pending": false},
+            "last_event": MACOS_LOGIN_APPROVAL_NOTICE,
+        }))?;
+        let refresh = |status: &Status| app.borrow_mut().update_status(&ui, status.clone(), None);
+        // A fresh dashboard can reconnect to a recorder retaining the pre-cancel event.
+        refresh(&status);
+        assert_eq!(ui.get_message(), "");
+        ui.set_message("Capture failed".into());
+        refresh(&status);
+        assert_eq!(ui.get_message(), "Capture failed");
+
+        status.capture["start_at_login_pending"] = true.into();
+        refresh(&status);
+        assert_eq!(ui.get_message(), MACOS_LOGIN_APPROVAL_NOTICE);
+
+        status.last_event.clear();
+        status.capture["start_at_login_pending"] = false.into();
+        refresh(&status);
+        assert_eq!(ui.get_message(), "");
+        ui.set_message(MACOS_LOGIN_APPROVAL_NOTICE.into());
+        status.capture["start_at_login"] = true.into();
+        refresh(&status);
+        assert_eq!(ui.get_message(), "");
+
+        status.last_event = "Capture failed".into();
+        refresh(&status);
+        assert_eq!(ui.get_message(), "Capture failed");
+        Ok(())
+    }
+
+    #[test]
+    fn only_explicit_capture_refresh_can_request_screen_access() -> anyhow::Result<()> {
+        let ui = crate::test_dashboard()?;
+        let (tx, jobs) = mpsc::sync_channel(8);
+        let state = app::bind_dashboard(&ui, None, tx, mpsc::channel().1);
+        let store = ui.global::<Store>();
+        ui.set_connected(true);
+        store.invoke_refresh_capture_sources();
+        assert!(jobs.try_recv().is_err());
+        store.set_page(AppPage::Settings);
+        store.set_settings_section(SettingsSection::Audio);
+        store.invoke_refresh_capture_sources();
+        assert!(jobs.try_recv().is_err());
+        store.invoke_refresh_sources();
+        assert!(matches!(jobs.try_recv()?, Job::Sources));
+        store.set_settings_section(SettingsSection::Capture);
+        state.borrow_mut().sources_checked = None;
+        state.borrow_mut().refresh_sources(&ui, false);
+        assert!(matches!(jobs.try_recv()?, Job::Sources));
+        // The titlebar quick menu is silent even on the Capture page.
+        store.invoke_refresh_sources();
+        assert!(matches!(jobs.try_recv()?, Job::Sources));
+        store.invoke_refresh_capture_sources();
+        assert!(matches!(jobs.try_recv()?, Job::RefreshCaptureSources));
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_window_picker_disarms_replay_until_a_window_is_confirmed() -> anyhow::Result<()> {
+        use clipp_protocol::Command;
+        use slint::Model;
+
+        let ui = crate::test_dashboard()?;
+        let (tx, jobs) = mpsc::sync_channel(8);
+        let state = app::bind_dashboard(&ui, None, tx, mpsc::channel().1);
+        let store = ui.global::<Store>();
+        ui.set_connected(true);
+        store.set_supports_games(true);
+        let desktop = Settings {
+            target: "display:0".into(),
+            replay_enabled: true,
+            ..Default::default()
+        };
+        {
+            let mut app = state.borrow_mut();
+            app.settings = Some(desktop.clone());
+            app.settings_choices = settings::populate(&ui, &desktop, &mut app.sources);
+        }
+        store.invoke_select_mode(1);
+        assert!(settings::confirmed_target(
+            &ui,
+            &state.borrow().sources,
+            clipp_protocol::AUTO_GAME
+        ));
+        store.invoke_select_mode(2);
+        assert!(ui.get_target_index() >= 0);
+        store.invoke_save_settings();
+        let Job::Settings(unbind) = jobs.try_recv()? else {
+            anyhow::bail!("Expected a disarmed window selection")
+        };
+        assert_eq!(unbind.1.target, "window:0");
+        assert!(!unbind.1.replay_enabled);
+        let blocked = || {
+            ui.invoke_toggle_buffer();
+            ui.invoke_toggle_session();
+            ui.invoke_take_screenshot();
+            assert!(jobs.try_recv().is_err());
+        };
+        blocked();
+        let available = Sources {
+            targets: vec![Choice {
+                id: "window:27".into(),
+                label: "Example".into(),
+            }],
+            ..Default::default()
+        };
+        // A permission response may arrive before the save result.
+        state.borrow_mut().update_sources(&ui, available);
+        assert_eq!(
+            store
+                .get_mode_targets()
+                .row_data(store.get_mode_index() as usize)
+                .unwrap(),
+            "Choose a window"
+        );
+        {
+            let mut app = state.borrow_mut();
+            app.settings = Some(unbind.1);
+            app.settings_result(&ui, Ok(()));
+        }
+        blocked();
+        store.set_mode_index(0);
+        ui.set_target_index(0);
+        store.invoke_save_settings();
+        let Job::Settings(bind) = jobs.try_recv()? else {
+            anyhow::bail!("Expected an explicit window selection")
+        };
+        assert_eq!(bind.1.target, "window:27");
+        blocked();
+        {
+            let mut app = state.borrow_mut();
+            app.settings = Some(bind.1);
+            app.settings_result(&ui, Ok(()));
+        }
+        ui.invoke_take_screenshot();
+        assert!(
+            matches!(jobs.try_recv()?, Job::Request(Command::Screenshot { expected_target: Some(target) }) if target == "window:27")
+        );
+        ui.invoke_toggle_session();
+        assert!(
+            matches!(jobs.try_recv()?, Job::Request(Command::StartSession { expected_target: Some(target) }) if target == "window:27")
+        );
+        ui.set_session_active(true);
+        store.invoke_select_mode(0);
+        ui.invoke_toggle_session();
+        assert!(matches!(
+            jobs.try_recv()?,
+            Job::Request(Command::StopSession)
+        ));
         Ok(())
     }
 
@@ -933,7 +1152,7 @@ mod tests {
         assert_eq!(edit.0, base);
         let mut current = base.clone();
         current.replay_enabled = !base.replay_enabled;
-        settings::apply_edit(&mut current, &edit.0, edit.1);
+        settings::apply_edit(&mut current, &edit.0, edit.1)?;
         assert_ne!(current.replay_enabled, base.replay_enabled);
         assert_eq!(current.dashboard_hardware_acceleration, Some(true));
         app.borrow_mut()
@@ -984,7 +1203,7 @@ mod tests {
             };
             let mut current = base.clone();
             current.playback_volume = Some(75);
-            settings::apply_edit(&mut current, &edit.0, edit.1);
+            settings::apply_edit(&mut current, &edit.0, edit.1)?;
             assert_eq!(current.theme, Some(expected));
             assert_eq!(current.playback_volume, Some(75));
         }
@@ -1032,7 +1251,7 @@ mod tests {
             };
             let mut current = base.clone();
             current.replay_enabled = true;
-            settings::apply_edit(&mut current, &edit.0, edit.1);
+            settings::apply_edit(&mut current, &edit.0, edit.1)?;
             assert!(current.replay_enabled);
             assert_eq!(current.trash_retention_days, Some(days));
         }

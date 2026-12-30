@@ -1,4 +1,30 @@
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let mut bridge = cc::Build::new();
+        println!("cargo:rerun-if-changed=src/platform/macos/player.h");
+        println!("cargo:rerun-if-changed=../clipboard.m");
+        bridge.file("../clipboard.m");
+        for file in ["desktop", "microphone", "player"] {
+            let path = format!("src/platform/macos/{file}.m");
+            println!("cargo:rerun-if-changed={path}");
+            bridge.file(path);
+        }
+        bridge
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("dashboard_macos");
+        for framework in [
+            "AppKit",
+            "AVFoundation",
+            "CoreFoundation",
+            "CoreMedia",
+            "CoreVideo",
+            "CoreImage",
+            "CoreGraphics",
+        ] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+    }
     if std::env::var("TARGET").unwrap().ends_with("windows-msvc") {
         // Enable composited child windows on supported Windows versions.
         let manifest =

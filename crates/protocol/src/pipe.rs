@@ -1,16 +1,17 @@
 mod frame;
-#[cfg(windows)]
-mod security;
+#[cfg(unix)]
+mod unix;
 #[cfg(windows)]
 mod windows;
+
+#[cfg(unix)]
+use unix as transport;
+#[cfg(unix)]
+pub use unix::runtime_dir;
 #[cfg(windows)]
 use windows as transport;
 #[cfg(windows)]
 pub use windows::{current_user_sid, verify_pipe_server};
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-use linux as transport;
 
 use crate::Command;
 use anyhow::{Context, Result, bail};
@@ -44,7 +45,9 @@ fn parse_scope(value: Option<OsString>) -> Result<String> {
 
 fn deadline(cmd: &Command) -> Duration {
     match cmd {
-        Command::Configure { .. } | Command::StartSession | Command::StopSession => {
+        #[cfg(target_os = "macos")]
+        Command::RequestCaptureAccess => Duration::from_secs(60),
+        Command::Configure { .. } | Command::StartSession { .. } | Command::StopSession => {
             Duration::from_secs(60)
         }
         _ => Duration::from_secs(8),
@@ -138,9 +141,6 @@ pub fn serve(
         Ok(())
     })
 }
-
-#[cfg(target_os = "linux")]
-pub use linux::runtime_dir;
 
 #[test]
 fn scope_defaults_only_when_absent() {

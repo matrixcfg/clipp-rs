@@ -1,4 +1,6 @@
 mod startup;
+#[cfg(target_os = "macos")]
+pub(super) use startup::start_recorder;
 
 use crate::{AppPage, Dashboard, Shortcuts};
 use anyhow::{Context, Result};
@@ -26,6 +28,7 @@ pub enum Job {
     CheckRenderCancel,
     Updater(Command),
     Sources,
+    RefreshCaptureSources,
     Browse(PageRequest),
     Detail { id: String, token: u64 },
     Stop,
@@ -288,7 +291,7 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                 let (before, after) = *edit;
                 let microphone_changed = before.microphone != after.microphone;
                 let result = configure(|settings| {
-                    crate::features::settings::apply_edit(settings, &before, after);
+                    crate::features::settings::apply_edit(settings, &before, after)
                 });
                 if microphone_changed {
                     microphone = Some((result, true));
@@ -297,11 +300,17 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                 }
             }
             Some(Job::Microphone(id)) => {
-                let result = configure(|settings| settings.microphone = id);
+                let result = configure(|settings| {
+                    settings.microphone = id;
+                    Ok(())
+                });
                 microphone = Some((result, false));
             }
             Some(Job::SaveShortcuts(shortcuts)) => {
-                let result = configure(|settings| shortcuts.apply(settings));
+                let result = configure(|settings| {
+                    shortcuts.apply(settings);
+                    Ok(())
+                });
                 after_status = Some(Update::ShortcutsResult(result));
             }
             Some(Job::Render(edit, handle)) => {
@@ -344,10 +353,20 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
                 let result = request(&command).map(|_| ()).map_err(|e| e.to_string());
                 after_status = Some(Update::UpdaterResult(result));
             }
-            Some(Job::Sources) => match sources() {
-                Ok(value) => send(Update::Sources(value)),
-                Err(error) => send(Update::Message(error.to_string())),
-            },
+            Some(Job::Sources | Job::RefreshCaptureSources) => {
+                // Only an explicit refresh in Capture may request access.
+                // Initial connection, navigation, quick menu and Audio stay silent.
+                #[cfg(target_os = "macos")]
+                if matches!(job, Some(Job::RefreshCaptureSources))
+                    && let Err(error) = request(&Command::RequestCaptureAccess)
+                {
+                    send(Update::Message(error.to_string()));
+                }
+                match sources() {
+                    Ok(value) => send(Update::Sources(value)),
+                    Err(error) => send(Update::Message(error.to_string())),
+                }
+            }
             Some(Job::Browse(next)) => {
                 browse = latest_browse(next, &jobs, &mut pending);
                 revision = None;
@@ -421,10 +440,12 @@ fn run(jobs: Receiver<Job>, initial: Result<Status>, closing: Receiver<()>, send
     }
 }
 
-fn configure(edit: impl FnOnce(&mut Settings)) -> Result<(), String> {
+fn configure(edit: impl FnOnce(&mut Settings) -> Result<()>) -> Result<(), String> {
     let mut settings = status().map_err(|e| e.to_string())?.settings;
-    edit(&mut settings);
+    let expected_target = Some(settings.target.clone());
+    edit(&mut settings).map_err(|e| e.to_string())?;
     request(&Command::Configure {
+        expected_target,
         settings: Box::new(settings),
     })
     .map(|_| ())
@@ -438,6 +459,7 @@ fn status() -> Result<Status> {
 fn decode_status(reply: serde_json::Value) -> Result<Status> {
     let mut status: Status = serde_json::from_value(reply)?;
     status.settings.screenshot_hotkey = status.screenshot_hotkey.take();
+    status.settings.preview_hotkey = status.preview_hotkey.take();
     status.settings.discord_game = status.discord_game;
     status.settings.discord_presence = status.discord_presence;
     status.settings.start_clips_muted = status.start_clips_muted;

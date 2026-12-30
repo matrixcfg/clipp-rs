@@ -212,13 +212,20 @@ pub(crate) struct GameFinder {
 }
 
 impl GameFinder {
+    pub(crate) fn available() -> bool {
+        !wayland()
+    }
+
     pub fn find(
         &mut self,
         _offers: &WindowOffers,
         root: &Path,
         settings: &Settings,
     ) -> Result<Option<Arc<Binding>>> {
-        ensure!(!wayland(), "Select a window in the Wayland sharing dialog");
+        ensure!(
+            Self::available(),
+            "Select a window in the Wayland sharing dialog"
+        );
         let now = Instant::now();
         if self.next.is_some_and(|t| now < t) {
             return Ok(None);

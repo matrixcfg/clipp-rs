@@ -9,7 +9,7 @@ use crate::{
 };
 use clipp_protocol::{Clip, Command, TrashAction};
 use slint::ComponentHandle;
-use std::{cell::RefCell, ffi::OsStr, rc::Rc};
+use std::{cell::RefCell, ffi::OsStr, path::Path, rc::Rc};
 
 fn export_details(clip: &Clip) -> (String, String, &'static str) {
     let ext = if clip.kind == "screenshot" {
@@ -37,7 +37,7 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
     use slint::{Model, ModelRc, VecModel};
     super::presets::attach(ui, app);
     super::editor::attach(ui, app);
-    fn add_app(ui: &Dashboard, p: &std::path::Path) {
+    fn add_app(ui: &Dashboard, p: &Path) {
         let store = ui.global::<crate::Store>();
         let mut apps: Vec<_> = store.get_audio_apps().iter().collect();
         let path = p.to_string_lossy();
@@ -89,6 +89,18 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
         }
     });
     let weak = ui.as_weak();
+    let state = Rc::downgrade(app);
+    ui.global::<crate::Store>()
+        .on_refresh_capture_sources(move || {
+            if let (Some(ui), Some(app)) = (weak.upgrade(), state.upgrade())
+                && ui.get_connected()
+                && ui.get_page() == AppPage::Settings
+                && ui.get_settings_section() == crate::SettingsSection::Capture
+            {
+                app.borrow().send(&ui, Job::RefreshCaptureSources);
+            }
+        });
+    let weak = ui.as_weak();
     ui.global::<crate::Store>().on_choose_folder(move || {
         if let Some(ui) = weak.upgrade() {
             match dialogs::pick_path(&ui, true) {
@@ -134,11 +146,8 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
         };
         let store = ui.global::<crate::Store>();
         let mut app = app.borrow_mut();
-        app.meter.take();
-        app.mic_timer.stop();
-        store.set_meter_level(0);
         if store.get_testing_mic() {
-            store.set_testing_mic(false);
+            app.stop_mic_test(&ui);
             return;
         }
         let index = ui.get_mic_index();
@@ -169,26 +178,21 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
                     return;
                 };
                 let mut app = app.borrow_mut();
-                let error = app.meter.as_ref().and_then(|m| m.error());
-                let level = app.meter.as_ref().and_then(|m| m.level());
-                if ui.get_page() != AppPage::Settings
-                    || ui.get_settings_section() != crate::SettingsSection::Audio
-                    || index != ui.get_mic_index()
-                    || start.elapsed().as_secs() >= 5
-                    || error.is_some()
-                    || level.is_none()
+                let reading = app.meter.as_ref().map_or(Ok(None), |m| m.poll());
+                if let Ok(Some(level)) = reading
+                    && ui.get_page() == AppPage::Settings
+                    && ui.get_settings_section() == crate::SettingsSection::Audio
+                    && index == ui.get_mic_index()
+                    && start.elapsed().as_secs() < 5
                 {
-                    app.meter.take();
-                    store.set_testing_mic(false);
-                    store.set_meter_level(0);
-                    if let Some(error) = error {
-                        message(&ui, format!("Microphone test: {error}"));
-                    } else if level.is_none() {
-                        message(&ui, "The microphone disconnected");
-                    }
-                    app.mic_timer.stop();
-                } else {
-                    store.set_meter_level(level.unwrap_or_default() as i32);
+                    store.set_meter_level(level as i32);
+                    return;
+                }
+                app.stop_mic_test(&ui);
+                match reading {
+                    Err(error) => message(&ui, format!("Microphone test: {error}")),
+                    Ok(None) => message(&ui, "The microphone disconnected"),
+                    Ok(Some(_)) => {}
                 }
             },
         );
@@ -197,7 +201,7 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
     let state = Rc::downgrade(app);
     ui.global::<crate::Store>().on_select_mode(move |mode| {
         if let (Some(ui), Some(app)) = (weak.upgrade(), state.upgrade()) {
-            crate::features::settings::source_mode(&ui, &app.borrow().sources, mode, None);
+            crate::features::settings::source_mode(&ui, &app.borrow().sources, mode);
         }
     });
     let store = ui.global::<crate::Store>();
@@ -366,6 +370,11 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
             .filter(|path| path.is_file());
         #[cfg(windows)]
         let started = path.is_some_and(|path| dialogs::drag_file(&ui, &path).is_ok());
+        #[cfg(target_os = "macos")]
+        let started = {
+            drop(app);
+            path.is_some_and(|path| dialogs::drag_file(&path))
+        };
         #[cfg(target_os = "linux")]
         let started = path
             .zip(app.drag.as_mut())
@@ -432,16 +441,19 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
             });
         let state = Rc::downgrade(app);
         let weak = ui.as_weak();
-        ui.global::<crate::Store>().on_forget_display(move || {
-            if let (Some(app), Some(ui)) = (state.upgrade(), weak.upgrade()) {
-                app.borrow().request(&ui, Command::ForgetDisplay);
-            }
-        });
-        let state = Rc::downgrade(app);
-        let weak = ui.as_weak();
         ui.global::<crate::Store>().on_quit_recorder(move || {
             if let (Some(app), Some(ui)) = (state.upgrade(), weak.upgrade()) {
                 app.borrow().request(&ui, Command::Quit);
+            }
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let state = Rc::downgrade(app);
+        let weak = ui.as_weak();
+        ui.global::<crate::Store>().on_forget_display(move || {
+            if let (Some(app), Some(ui)) = (state.upgrade(), weak.upgrade()) {
+                app.borrow().request(&ui, Command::ForgetDisplay);
             }
         });
     }
@@ -506,9 +518,6 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
             }
         }
     });
-    on!(on_refresh_sources, |app, ui| {
-        app.borrow_mut().refresh_sources(&ui, true);
-    });
     on!(on_toggle_buffer, |app, ui| {
         app.borrow_mut().toggle_buffer(&ui);
     });
@@ -516,7 +525,7 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
         app.borrow().save_clip(&ui);
     });
     on!(on_take_screenshot, |app, ui| {
-        app.borrow().request(&ui, Command::Screenshot);
+        app.borrow().take_screenshot(&ui);
     });
     on!(on_toggle_session, |app, ui| {
         app.borrow().toggle_session(&ui);
@@ -561,7 +570,10 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
     on!(on_uninstall, |app, ui| {
         let result = dialogs::confirm_uninstall(&ui).and_then(|confirmed| {
             if confirmed {
-                app.borrow().uninstall(&ui)?;
+                crate::platform::installation::uninstall(
+                    &app.borrow().update,
+                    ui.get_update_pending() || ui.get_update().busy,
+                )?;
                 ui.set_update_error("".into());
             }
             Ok(())
@@ -752,6 +764,14 @@ fn caption_close_discards_queued_details_and_rejects_late_opens() -> anyhow::Res
 }
 
 impl App {
+    pub(super) fn stop_mic_test(&mut self, ui: &Dashboard) {
+        self.mic_timer.stop();
+        self.meter.take();
+        let store = ui.global::<crate::Store>();
+        store.set_testing_mic(false);
+        store.set_meter_level(0);
+    }
+
     fn dispatch(&mut self, ui: &Dashboard) {
         while let Ok(update) = self.updates.try_recv() {
             match update {
@@ -834,4 +854,57 @@ impl App {
         }
         self.tick_player(ui);
     }
+}
+
+#[test]
+fn audio_mixer_uses_platform_identity_and_limits_the_mix_to_eight_apps() -> anyhow::Result<()> {
+    use slint::Model;
+    use std::{cell::Cell, sync::mpsc};
+
+    #[cfg(unix)]
+    let (picked, running, alias) = ("/Games/A", "/Games/a", "/Games/./A");
+    #[cfg(windows)]
+    let (picked, running, alias) = (r"C:\Games\Å.exe", r"C:\Games\B.exe", r"\\?\c:\games\å.EXE");
+
+    let ui = crate::test_dashboard()?;
+    let app = super::bind_dashboard(&ui, None, mpsc::sync_channel(1).0, mpsc::channel().1);
+    let store = ui.global::<crate::Store>();
+    let add = |path: &str| {
+        app.borrow_mut().sources.audio_applications = vec![clipp_protocol::Choice {
+            id: path.into(),
+            label: "Game".into(),
+        }];
+        store.invoke_add_playing_app(0);
+    };
+    let saves = Rc::new(Cell::new(0));
+    let count = saves.clone();
+    store.on_save_settings(move || count.set(count.get() + 1));
+
+    add(picked);
+    add(running);
+    assert!(
+        store
+            .get_audio_apps()
+            .iter()
+            .map(|app| app.path.to_string())
+            .eq([picked, running])
+    );
+
+    add(alias);
+    add(running);
+    assert_eq!(
+        ui.get_message(),
+        "This application is already in the audio mix."
+    );
+    assert_eq!(saves.get(), 2);
+    for i in 2..=8 {
+        add(&format!("{picked}{i}.exe"));
+    }
+    assert_eq!(
+        ui.get_message(),
+        "Remove an application before adding another."
+    );
+    assert_eq!(store.get_audio_apps().row_count(), 8);
+    assert_eq!(saves.get(), 8);
+    Ok(())
 }

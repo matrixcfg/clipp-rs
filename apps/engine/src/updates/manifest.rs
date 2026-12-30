@@ -139,6 +139,11 @@ pub fn parse(json: &[u8], expected: &Version) -> Result<Release> {
             package.platform(),
         )
     };
+    #[cfg(target_os = "macos")]
+    let (platform, filename, purpose) = {
+        let (arch, platform) = super::macos::MAC_IMAGE;
+        (platform, format!("clipp-rs-{v}-macos-{arch}.dmg"), platform)
+    };
     let artifact = Platform(platform).select(manifest.platforms)?;
     ensure!(artifact.url == asset(&v, &filename), "Unexpected setup URL");
     ensure!(

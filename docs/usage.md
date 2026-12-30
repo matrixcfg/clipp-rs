@@ -4,10 +4,12 @@
 
 See [Linux recording options](linux.md#make-your-first-clip) for desktop permissions,
 shortcuts and differences between Wayland and X11.
+See the [Mac guide](macos.md) for screen and audio access, Option+F7,
+the menu bar and supported encoders.
 
 ## Save the last few seconds
 
-1. Open **Settings → Capture**. Choose a display, window or game. If the game
+1. Open [Settings → Capture](images/capture-shared.png). Choose a display, window or game. If the game
    isn't running yet, choose **Game → Automatically detect a game**.
 2. Choose the first replay length in **Keyboard shortcuts** and turn on **Replay** in the title bar.
 3. Wait for **Replay buffer active**. Press <kbd>F8</kbd> or click **Clip 30s**.
@@ -28,10 +30,12 @@ You can switch microphones there or open **Recorder settings**.
 | <kbd>F8</kbd> | Save recent footage. During a session, also add a bookmark. |
 | <kbd>Alt</kbd> + <kbd>F7</kbd> | Start or stop a session |
 | <kbd>F7</kbd> | Take a screenshot |
+| Unassigned | Open [Quick Clip Preview](#quick-clip-preview) |
 
 In [Keyboard shortcuts](images/shortcuts.png), select an action and press the
 new combination. Release the key to apply it or press Esc to cancel. Use a
 letter, digit or F1–F24 except F12, with optional Ctrl, Alt, Shift or Win.
+On Mac use F1–F20 except F12, with Option and Command in place of Alt and Win.
 The trash button clears a binding without changing its duration.
 
 The first replay sets the **Clip** button length even if you clear its key.
@@ -43,7 +47,7 @@ Assign a spare shortcut such as Ctrl+F8. Wait for **Saved and copied**, then
 paste into an app that accepts files. This shares the original MP4 with all
 its audio tracks. The replay stays in your library even if copying fails.
 Only the latest **Clip and copy** request can copy, and it expires after
-10 seconds. On Windows, copying something else while the clip saves also
+10 seconds. On Windows and macOS, copying something else while the clip saves also
 cancels the copy.
 
 | Replay | Default key | Suggested length |
@@ -64,6 +68,28 @@ Unassigned extra shortcuts use no space. Choose a preset or **Custom…** to
 set a minimum for the same buffer. For example, with a 90-second minimum
 and a 5-minute shortcut, the recorder keeps up to 5 minutes. You can change
 lengths during a recording. A larger buffer fills as you record.
+
+## Quick Clip Preview
+
+Open **Keyboard shortcuts**, select **Quick Clip Preview** and press an unused
+combination. With the recorder running, press it to play the latest saved replay
+or edited clip in a [resizable preview window](images/quick-clip-preview.png).
+The dashboard can stay closed.
+Press the shortcut again to restart playback with the newest saved clip.
+Sessions, imports, screenshots, unfinished saves and items in Trash are skipped.
+
+Press **Space** to pause or resume, **←** or **→** to jump five seconds, and
+**Esc** to close. Move the pointer to bring back the playback controls.
+The preview uses your theme, volume and **Start clips muted** preference.
+Changing volume in this window only affects the preview.
+
+Recording continues while you watch. If you're recording a whole display,
+the preview can appear in the recording like any other window on that display.
+
+The preview screenshot shows a frame from *Riviera drive*, a demo edited from
+footage by [Klen](https://www.youtube.com/watch?v=hNTi9YfHhn0) and
+[Mateus PC](https://www.youtube.com/watch?v=NfYc92hasLY)
+([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
 
 ## Record a session
 
@@ -107,28 +133,31 @@ your bitrate. If recording stutters, try **Performance**.
 | Sharing across devices | H.264 |
 | Fast motion or higher resolution | Raise the bitrate up to 100 Mbps |
 | More detail at the same size | HEVC or AV1. Check playback support first. |
-| HDR | HEVC or AV1 with 10-bit HDR. Enable Windows HDR and test a short clip on an HDR display. |
+| HDR | Use 10-bit HEVC or AV1 on Windows with HDR enabled or on [Apple silicon](macos.md#video-and-playback). Check a short recording on an HDR display. |
 
 **Automatic** tries hardware first, then software for the same codec.
 Software AV1 can use a lot of CPU. Windows may need the HEVC or AV1 extension.
-HDR conversion requires AVX and F16C. **Record mouse cursor** includes the pointer.
+On Windows, HDR conversion requires AVX and F16C. **Record mouse cursor** includes the pointer.
 
 ### Audio
 
-In [Audio](images/recording-audio.png), pick a playback device for **System audio**
+In [Audio](images/audio-shared.png), choose what to include in **System audio**
 and an input for **Microphone**. **Refresh sources** finds newly connected devices.
 Test the mic for five seconds. Turn both sources off for silent video.
 
-- **Specific applications** records chosen apps and their child processes.
+- On [Windows](images/recording-audio.png) and [Linux](linux.md), **Specific applications**
+  records chosen apps and their child processes.
   Add an executable or pick from **Apps playing sound**. **Include game audio**
-  follows the recognized game. Adjust each level separately.
+  follows the recognized game. Adjust each level separately. On Mac use
+  [Selected applications](macos.md#audio) to pick from running apps.
 - **Audio mix** keeps the original level at 100%. **Mono microphone** averages
   both channels. **Push to talk** records the mic only while you hold its key.
 - **Microphone noise suppression** reduces steady noise locally. It can soften
   speech, so try turning it off for music. Game audio stays unchanged.
 - **Audio tracks** defaults to **Mixed**. **Separate** adds system and microphone
   tracks alongside the mix. With **Specific applications** on supported Windows
-  and [Linux](linux.md) systems, **Per application** adds the game and microphone when enabled, then
+  and [Linux](linux.md) systems or **Selected applications** on macOS,
+  **Per application** adds the game and microphone when enabled, then
   up to eight apps in selection order. The game takes priority if you also
   selected its executable. Each process tree is recorded once. Windows captures
   child processes together, so muting a selected child also silences its
@@ -139,9 +168,10 @@ Test the mic for five seconds. Turn both sources off for silent video.
   the same track when they restart. The recording mix plays by default. Each
   additional stereo AAC track uses more CPU and storage. The default is
   48 kHz at 256 kbps per track, with 160 and 320 kbps options.
-- **Separate** and **Per application** keep enabled sources at their original
-  level for [later adjustments](#adjust-audio). A low volume can still be
-  raised. Set a source to zero or turn it off to leave its sound out of every
+- On Windows and Linux, **Separate** and **Per application** keep enabled
+  sources at their original level for [later adjustments](#adjust-audio).
+  On macOS, these tracks use the recording levels you choose. Set a source to
+  zero or turn it off to leave its sound out of every
   track. Push to talk still discards audio while the key is up.
 
 ## Recording settings

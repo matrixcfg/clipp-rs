@@ -92,7 +92,7 @@ fn replay_edits_share_the_confirmed_buffer_and_restore_defaults() -> anyhow::Res
     let (before, after) = next_edit(&jobs);
     draft.fourth = "".into();
     draft.apply(&mut current.settings);
-    crate::features::settings::apply_edit(&mut current.settings, &before, after);
+    crate::features::settings::apply_edit(&mut current.settings, &before, after)?;
     send(Update::Status(current.clone()));
     send(Update::SettingsResult(Ok(())));
     assert_eq!(store.get_buffer_seconds(), 93);

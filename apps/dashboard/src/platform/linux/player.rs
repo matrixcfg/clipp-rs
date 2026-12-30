@@ -1,9 +1,9 @@
-use crate::{Dashboard, Store, features::library::timestamp, platform::filmstrip::Info};
+use crate::platform::{PlaybackView, filmstrip::Info};
 use anyhow::{Context, Result, bail, ensure};
 use gst::{ClockTime, State, prelude::*};
 use gst_app::AppSink;
 use gst_video::{VideoFrameRef, VideoInfo, prelude::*};
-use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer};
+use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use std::{
     cell::Cell,
     path::Path,
@@ -28,15 +28,17 @@ impl PlaybackRuntime {
 
 // One outstanding repaint per player. A slow compositor must never queue the
 // decoded video in the UI event loop. Hover previews pull on their own timer.
-fn callbacks(ui: &Dashboard) -> gst_app::AppSinkCallbacks {
+fn callbacks(ui: &impl PlaybackView) -> gst_app::AppSinkCallbacks {
     let weak = ui.as_weak();
     let pending = Arc::new(AtomicBool::new(false));
     let repaint = move |_: &AppSink| {
         if !pending.swap(true, Ordering::Relaxed) {
             let pending = pending.clone();
             let _ = weak.upgrade_in_event_loop(move |ui| {
+                // Keep the repaint pending while copying the frame. Otherwise a fast
+                // producer can keep the event loop draining callbacks ahead of input.
+                ui.refresh();
                 pending.store(false, Ordering::Relaxed);
-                ui.invoke_refresh_player();
             });
         }
         Ok(gst::FlowSuccess::Ok)
@@ -61,20 +63,20 @@ pub struct Player {
 
 impl Player {
     pub fn open(
-        ui: &Dashboard,
+        ui: &impl PlaybackView,
         path: &Path,
         media: &mut Option<PlaybackRuntime>,
         start_progress: Option<f32>,
         muted: bool,
         volume: u8,
     ) -> Result<Self> {
-        let mut player = Self::load(Some(ui), path, media, muted, volume)?;
+        let mut player = Self::load(Some(callbacks(ui)), path, media, muted, volume)?;
         player.start_progress = start_progress.filter(|v| *v > 0.);
         Ok(player)
     }
 
-    pub(super) fn load(
-        ui: Option<&Dashboard>,
+    pub(in crate::platform) fn load(
+        callbacks: Option<gst_app::AppSinkCallbacks>,
         path: &Path,
         media: &mut Option<PlaybackRuntime>,
         muted: bool,
@@ -87,7 +89,7 @@ impl Player {
         let mut caps = gst::Caps::builder("video/x-raw")
             .field("format", "RGBA")
             .field("pixel-aspect-ratio", gst::Fraction::new(1, 1));
-        if ui.is_none() {
+        if callbacks.is_none() {
             caps = caps
                 .field("width", gst::IntRange::new(1i32, 720))
                 .field("height", gst::IntRange::new(1i32, 480));
@@ -99,8 +101,8 @@ impl Player {
             .sync(true)
             .wait_on_eos(false)
             .build();
-        if let Some(ui) = ui {
-            sink.set_callbacks(callbacks(ui));
+        if let Some(callbacks) = callbacks {
+            sink.set_callbacks(callbacks);
         }
         let pipeline = runtime
             .factory
@@ -126,12 +128,13 @@ impl Player {
         Ok(player)
     }
 
-    pub(super) fn frame(&mut self) -> Result<Option<Image>> {
+    pub(in crate::platform) fn frame(&mut self) -> Result<Option<Image>> {
         while let Some(message) = self.bus.pop() {
             match message.view() {
                 gst::MessageView::Error(e) => bail!("Playback failed. {}", e.error()),
                 gst::MessageView::Eos(_) => {
-                    self.playing.set(false);
+                    // A flushing seek after EOS resumes the pipeline unless it is paused.
+                    self.pause()?;
                     self.ended.set(true);
                 }
                 gst::MessageView::AsyncDone(_) => {
@@ -181,36 +184,7 @@ impl Player {
         Ok(Some(Image::from_rgba8(pixels)))
     }
 
-    pub fn tick(&mut self, ui: &Dashboard) -> Result<()> {
-        if let Some(image) = self.frame()? {
-            let store = ui.global::<Store>();
-            store.set_playback_frame(image);
-            store.set_playback_has_audio(self.has_audio());
-            ui.set_playback_ready(true);
-        }
-        let duration = self.duration();
-        if duration > 0. {
-            let position = self.position();
-            ui.set_clip_duration(duration as f32);
-            ui.set_play_position((position / duration).clamp(0., 1.) as f32);
-            ui.set_time_label(
-                format!(
-                    "{} / {}",
-                    timestamp(position as u64),
-                    timestamp(duration as u64)
-                )
-                .into(),
-            );
-        }
-        ui.set_playing(self.playing());
-        Ok(())
-    }
-
-    pub fn hide(&self, ui: &Dashboard) {
-        ui.global::<Store>().set_playback_frame(Image::default());
-    }
-
-    pub(super) fn duration(&self) -> f64 {
+    pub(in crate::platform) fn duration(&self) -> f64 {
         self.pipeline
             .query_duration::<ClockTime>()
             .map_or(0., |t| t.seconds_f64())
@@ -293,7 +267,7 @@ impl Player {
         Ok(rate as f32)
     }
 
-    pub(super) fn has_audio(&self) -> bool {
+    pub(in crate::platform) fn has_audio(&self) -> bool {
         self.pipeline.property::<i32>("n-audio") > 0
     }
 
@@ -383,6 +357,23 @@ mod tests {
         assert!((player.position() - 2.).abs() < 0.1);
         assert!(!player.playing());
         player.play_from(1.)?;
+        next_image(&mut player)?;
+        assert!(player.playing());
+        player.seek(0.95)?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while player.playing() {
+            player.frame()?;
+            ensure!(
+                Instant::now() < deadline,
+                "Timed out waiting for end of clip"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        player.seek(0.25)?;
+        next_image(&mut player)?;
+        assert!(!player.playing());
+        assert_eq!(player.pipeline.current_state(), State::Paused);
+        player.toggle()?;
         next_image(&mut player)?;
         assert!(player.playing());
         assert_eq!(player.cycle_speed()?, 0.75);

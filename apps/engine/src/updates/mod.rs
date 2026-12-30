@@ -1,16 +1,23 @@
-#[cfg_attr(windows, path = "windows/helper.rs")]
-#[cfg_attr(target_os = "linux", path = "linux/helper.rs")]
-mod helper;
-#[cfg_attr(windows, path = "windows/installation.rs")]
-#[cfg_attr(target_os = "linux", path = "linux/installation.rs")]
-mod installation;
-#[cfg(windows)]
-#[path = "windows/launcher.rs"]
-mod launcher;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 mod manifest;
 mod network;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
+use platform::{helper, installation};
+#[cfg(windows)]
+use windows as platform;
 
 use crate::runtime::Event;
 use anyhow::{Context, Result, bail, ensure};
@@ -110,6 +117,28 @@ pub enum Completion {
     Prepared(Prepared),
 }
 
+// Only a bundle exchange can invalidate the media tools used by the
+// running recorder. Other installers leave those tools in place on error.
+#[cfg(not(target_os = "macos"))]
+impl Prepared {
+    pub fn resume_guard(&self) -> Result<impl FnOnce() -> Result<()> + use<>> {
+        Ok(|| Ok(()))
+    }
+}
+
+// Recovery may itself fail. Keep the original error first, especially when
+// it contains the only instructions for restoring a saved application.
+pub(crate) fn resume_after_failure(
+    commit: Result<()>,
+    resume: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let Err(error) = commit else { return Ok(()) };
+    if let Err(restart) = resume() {
+        return Err(restart.context(format!("{error:#}. Could not resume capture")));
+    }
+    Err(error)
+}
+
 #[derive(Default)]
 struct Progress {
     received: AtomicU64,
@@ -150,10 +179,7 @@ async fn stage(
         .prefix("job-")
         .rand_bytes(6)
         .tempdir_in(cache)?;
-    #[cfg(windows)]
-    let path = dir.path().join("setup.exe");
-    #[cfg(target_os = "linux")]
-    let path = dir.path().join("package");
+    let path = dir.path().join(platform::STAGED_FILE);
     let mut file = File::create_new(&path)?;
     network::write_setup(
         response,
@@ -387,7 +413,7 @@ impl Updates {
         let ((tag, json), _) = self.offer_for_action()?;
         let staged = self.staged.take().context("Verified setup is missing")?;
         self.start(Phase::Installing, 120, move |_, _| async move {
-            #[cfg(windows)]
+            #[cfg(not(target_os = "linux"))]
             let stage = staged.dir;
             #[cfg(target_os = "linux")]
             let stage = &staged;

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { checkBuildRecord, compareVersions, notesFor, packageVersion, prepare, publicationFlags, publicKey, repo, resourceFor,
+import { checkBuildRecord, compareVersions, macBuildVersion, notesFor, packageVersion, prepare, publicationFlags, publicKey, repo, resourceFor,
   validatePublication, validateRun, verifyAssets, verifyBuild, workspaceVersion } from '../release.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -22,9 +22,30 @@ const pwsh = join(process.env.SystemRoot ?? '', 'System32/WindowsPowerShell/v1.0
 delete process.env.PSModulePath;
 const ps = (script, ...args) => ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', join(root, 'scripts', script), ...args];
 
-test('Windows revisions increase in the same order as supported release tags', () => {
+test('Developer ID signing fails closed outside hosted main validation and with missing credentials', () => {
+  const bash = process.platform === 'win32'
+    ? resolve(execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim(), '../../../bin/bash.exe')
+    : '/bin/bash';
+  const env = {
+    PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted',
+    GITHUB_REPOSITORY: repo, GITHUB_REF: 'refs/heads/main', GITHUB_EVENT_NAME: 'push',
+    GITHUB_WORKFLOW_REF: `${repo}/.github/workflows/validation.yml@refs/heads/main`
+  };
+  for (const change of [{ GITHUB_ACTIONS: 'false' }, { GITHUB_REF: 'refs/heads/feature' }, { RUNNER_ENVIRONMENT: 'self-hosted' },
+    { GITHUB_EVENT_NAME: 'pull_request' }, { GITHUB_EVENT_NAME: 'pull_request_target' }, { GITHUB_REPOSITORY: 'fork/clipp-rs' },
+    { GITHUB_WORKFLOW_REF: 'other' }, {}, { GITHUB_EVENT_NAME: 'workflow_dispatch' }]) {
+    const result = spawnSync(bash, ['scripts/sign-macos-ci.sh'], { cwd: root, env: { ...env, ...change }, encoding: 'utf8' });
+    if (result.error) throw result.error;
+    assert.notEqual(result.status, 0);
+    const trusted = !Object.keys(change).length || change.GITHUB_EVENT_NAME === 'workflow_dispatch';
+    assert.match(result.stderr, trusted ? /CLIPP_MACOS_P12_BASE64/ : /requires hosted validation/);
+  }
+});
+
+test('Windows revisions and Mac bundle builds increase in the same order as supported release tags', () => {
   const versions = ['0.1.0-alpha.0', '0.1.0-alpha.19999', '0.1.0-beta.0', '0.1.0-beta.19999', '0.1.0-rc.0', '0.1.0-rc.19999', '0.1.0', '0.1.1-alpha.0'];
   assert.deepEqual(versions.slice(0, -1).map(v => packageVersion(v).split('.').pop()), ['0', '19999', '20000', '39999', '40000', '59999', '65535']);
+  assert.deepEqual(versions.map(macBuildVersion), ['0.1.0', '0.1.19999', '0.1.20000', '0.1.39999', '0.1.40000', '0.1.59999', '0.1.65535', '0.1.65536']);
   for (const [i, version] of versions.entries()) {
     if (i) assert.ok(compareVersions(version, versions[i - 1]) > 0);
     const preview = version.includes('-');
@@ -88,6 +109,7 @@ test('the validated run, build-time commit and compiled key bind the staged inst
     path: '.github/workflows/validation.yml', event: 'push', status: 'completed', conclusion: 'success', id: 44, run_number: 1, run_attempt: 2 };
   const expected = validateRun(run, gitSha);
   for (const change of [{ conclusion: 'failure' }, { status: 'in_progress' }, { head_sha: 'b'.repeat(40) }, { head_repository: { full_name: 'fork/clipp-rs' } },
+    { event: 'workflow_dispatch', head_branch: 'feat/example' },
     { event: 'pull_request' }, { path: '.github/workflows/publish-release.yml' }, { id: 45 }, { run_attempt: 3 }])
     assert.throws(() => validateRun({ ...run, ...change }, gitSha, expected));
   const source = { version: '0.1.0', commit: gitSha, setup: 'setup.exe', sha256: '1'.repeat(64), publicKey: 'key' };
@@ -135,10 +157,10 @@ test('Windows signing and hosted publication round trip rejects altered artifact
     mkdirSync(source);
     copyFileSync(join(process.env.SystemRoot, 'System32/where.exe'), join(source, name));
     const hash = sha(join(source, name));
-    const linux = JSON.parse(execFileSync(process.execPath, [cli, 'linux-packages', version])).map(p => p.name);
-    for (const file of linux) writeFileSync(join(source, file), 'test package ' + file);
+    const packages = JSON.parse(execFileSync(process.execPath, [cli, 'desktop-packages', version])).map(p => p.name);
+    for (const file of packages) writeFileSync(join(source, file), 'test package ' + file);
     const record = { version, commit: gitSha, packageVersion: packageVersion(version), sha256: hash, setup: name, publicKey: key,
-      linux: Object.fromEntries(linux.map(file => [file, sha(join(source, file))])) };
+      packages: Object.fromEntries(packages.map(file => [file, sha(join(source, file))])) };
     writeFileSync(join(source, 'build.json'), JSON.stringify(record));
     const env = { ...process.env, CLIPP_UPDATE_PUBLIC_KEY: key };
     const run = (binary, args, expected, override = env) => {
@@ -169,7 +191,7 @@ test('Windows signing and hosted publication round trip rejects altered artifact
     writeFileSync(join(dir, 'assets/clipp.rc'), resourceFor(read(join(root, 'assets/clipp.rc')), version));
     writeFileSync(join(dir, 'CHANGELOG.md'), heading(version));
     const zip = join(dir, 'validation.zip');
-    execFileSync('tar.exe', ['-acf', zip, '-C', source, name, ...linux, 'build.json']);
+    execFileSync('tar.exe', ['-acf', zip, '-C', source, name, ...packages, 'build.json']);
     const validationRun = { repository: { full_name: repo }, head_repository: { full_name: repo }, head_sha: gitSha, head_branch: 'main',
       path: '.github/workflows/validation.yml', event: 'push', status: 'completed', conclusion: 'success', id: 33, run_number: 14, run_attempt: 2 };
     const artifact = validateRun(validationRun, gitSha);
@@ -197,7 +219,7 @@ test('Windows signing and hosted publication round trip rejects altered artifact
     run(pwsh, sign, false, { ...signingEnv, CLIPP_UPDATE_PUBLIC_KEY: differentKey.toString('base64') });
     assert.equal(existsSync(keyUses), false);
     run(pwsh, sign, true, signingEnv);
-    assert.equal(read(keyUses).trim().split(/\r?\n/).length, 4);
+    assert.equal(read(keyUses).trim().split(/\r?\n/).length, 6);
     const proof = JSON.parse(read(proofFile));
     const restore = (proof, expected, commit = gitSha, validation = identity, out = join(dir, 'rejected')) => {
       run(process.execPath, [cli, 'restore-proof', source, out, version, commit, validation, minisign], expected,
@@ -206,6 +228,17 @@ test('Windows signing and hosted publication round trip rejects altered artifact
     };
     restore(proof, true, gitSha, identity, signed);
     const manifestBytes = Buffer.from(proof.manifest, 'base64');
+    // A rehashed build record cannot authorize swapping the two disk images.
+    const arm = `clipp-rs-${version}-macos-arm64.dmg`;
+    const intel = `clipp-rs-${version}-macos-x64.dmg`;
+    const swapped = { ...record.packages, [arm]: record.packages[intel], [intel]: record.packages[arm] };
+    copyFileSync(join(signed, intel), join(source, arm));
+    copyFileSync(join(signed, arm), join(source, intel));
+    writeFileSync(join(source, 'build.json'), JSON.stringify({ ...record, packages: swapped }));
+    run(process.execPath, [cli, 'verify-build', source, version, gitSha], true);
+    restore(proof, false);
+    for (const file of [arm, intel]) copyFileSync(join(signed, file), join(source, file));
+    writeFileSync(join(source, 'build.json'), JSON.stringify(record));
     restore({ ...proof, manifest: Buffer.concat([manifestBytes, Buffer.from('\n')]).toString('base64') }, false);
     restore({ ...proof, signature: proof.validation }, false);
     restore(proof, false, gitSha, identity.replace('/997/', '/998/'));
@@ -221,7 +254,7 @@ test('Windows signing and hosted publication round trip rejects altered artifact
     writeFileSync(join(source, 'build.json'), JSON.stringify(record));
     execFileSync(pwsh, verifyArgs('signed'), { cwd: dir, env, windowsHide: true, stdio: 'pipe' });
     assert.equal(readdirSync(dir).filter(v => /^clipp-.*\.key$/.test(v)).length, 0);
-    assert.deepEqual(readdirSync(signed).sort(), [name, ...linux, 'latest.json', 'latest-v2.json', 'SHA256SUMS'].sort());
+    assert.deepEqual(readdirSync(signed).sort(), [name, ...packages, 'latest.json', 'latest-v2.json', 'SHA256SUMS'].sort());
     assert.equal(sha(join(signed, name)), hash);
     run(pwsh, sign, false, signingEnv);
     withPublicKey(key, () => {
@@ -314,18 +347,23 @@ test('desktop proof binds the tested packages and preserves the legacy Windows f
     const sign = (message, file, comment) => execFileSync('minisign', ['-S', '-W', '-s', key, '-m', message, '-x', file, '-t', comment]);
     const version = workspaceVersion();
     const source = join(dir, 'windows');
-    const linux = join(dir, 'linux');
+    const inputs = { linux: join(dir, 'linux'), macos: join(dir, 'macos') };
     const assets = join(dir, 'assets');
-    for (const folder of [source, linux, assets]) mkdirSync(folder);
+    for (const folder of [source, ...Object.values(inputs), assets]) mkdirSync(folder);
     const setup = 'clipp-rs-' + version + '-windows-x64-setup.exe';
     writeFileSync(join(source, setup), 'fixture installer');
     const hash = sha(join(source, setup));
     writeFileSync(join(source, 'build.json'), JSON.stringify({
       version, packageVersion: packageVersion(version), commit: gitSha, publicKey, setup, sha256: hash
     }));
-    const packages = JSON.parse(run('linux-packages', version));
-    for (const { name } of packages) writeFileSync(join(linux, name), 'fixture ' + name);
-    run('combine', source, linux, gitSha);
+    const packages = JSON.parse(run('desktop-packages', version));
+    const combine = () => run('combine', source, inputs.linux, gitSha, inputs.macos);
+    assert.deepEqual(packages.filter(p => p.system === 'macos').map(p => p.platform), ['macos-aarch64-dmg', 'macos-x86_64-dmg']);
+    for (const { system, name } of packages) {
+      assert.throws(combine, /Unexpected/);
+      writeFileSync(join(inputs[system], name), 'fixture ' + name);
+    }
+    combine();
     assert.equal(run('verify-build', source, version, gitSha), hash);
     copyFileSync(join(source, setup), join(assets, setup));
     const setupSig = join(dir, 'setup.minisig');
@@ -347,6 +385,12 @@ test('desktop proof binds the tested packages and preserves the legacy Windows f
     run('restore-proof', source, restored, version, gitSha, identity, 'minisign');
     assert.deepEqual(Object.keys(JSON.parse(read(join(restored, 'latest.json'))).platforms), ['windows-x86_64-nsis']);
     assert.equal(read(join(assets, 'SHA256SUMS')), read(join(restored, 'SHA256SUMS')));
+    const { platforms } = JSON.parse(read(join(restored, 'latest-v2.json')));
+    for (const { platform, name } of packages) {
+      assert.equal(platforms[platform].url, `https://github.com/${repo}/releases/download/v${version}/${name}`);
+      const signature = Buffer.from(platforms[platform].signature, 'base64').toString();
+      assert.ok(signature.includes(`trusted comment: ${platform}:${version}`));
+    }
     for (const { name } of packages) {
       writeFileSync(join(restored, name), 'changed');
       run('checksums', restored, version);

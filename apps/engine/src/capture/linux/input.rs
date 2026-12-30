@@ -45,7 +45,16 @@ impl Input {
         self.current.lock().unwrap().clone()
     }
 
-    pub(super) fn next(&self) -> Result<Arc<Frame>> {
+    pub(in crate::capture) fn write_frame(
+        &self,
+        pipe: &mut std::process::ChildStdin,
+        first: bool,
+    ) -> Result<()> {
+        let frame = if first { self.snapshot() } else { self.next()? };
+        frame.write(pipe)
+    }
+
+    fn next(&self) -> Result<Arc<Frame>> {
         // Wayland can send only damage. Keep the last frame for still
         // images and screenshots without building a queue of old frames.
         let frame = self.stream.lock().unwrap().next(false)?;

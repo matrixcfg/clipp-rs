@@ -76,7 +76,7 @@ impl Capture {
             {
                 let run = entry.path();
                 // Unsaved replay can expire on a later launch. Never wait for it.
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 if spool::wait_for_writer(&run, Instant::now()).is_err() {
                     continue;
                 }
@@ -101,7 +101,7 @@ mod tests {
         Ok((jobs, id, run))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn saves_share_one_writer_wait_and_retry_the_original_ranges() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -142,7 +142,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn replay_cleanup_skips_a_live_writer_without_waiting() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -165,7 +165,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn uncertain_writer_leases_preserve_saves_and_replay() -> Result<()> {
         let root = tempfile::tempdir()?;

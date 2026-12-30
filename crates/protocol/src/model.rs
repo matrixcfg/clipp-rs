@@ -79,6 +79,8 @@ pub struct Status {
     #[serde(default)]
     pub screenshot_hotkey: Option<String>,
     #[serde(default)]
+    pub preview_hotkey: Option<String>,
+    #[serde(default)]
     pub discord_presence: Option<bool>,
     #[serde(default)]
     pub discord_game: Option<bool>,
@@ -134,11 +136,14 @@ pub enum TrashAction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     Quit,
     #[cfg(target_os = "linux")]
     ForgetDisplay,
-    #[cfg(target_os = "linux")]
+    /// Only sent from the source picker. Connecting and listing never prompt.
+    #[cfg(target_os = "macos")]
+    RequestCaptureAccess,
+    #[cfg(unix)]
     SetStartAtLogin {
         enabled: bool,
     },
@@ -203,15 +208,23 @@ pub enum Command {
         limit: u32,
     },
     Configure {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_target: Option<String>,
         settings: Box<Settings>,
     },
     Save {
         seconds: u32,
     },
-    StartSession,
+    StartSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_target: Option<String>,
+    },
     StopSession,
     Bookmark,
-    Screenshot,
+    Screenshot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_target: Option<String>,
+    },
     Purge {
         id: String,
     },

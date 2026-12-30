@@ -1,4 +1,4 @@
-use crate::platform::{ENCODERS, FORMATS};
+use crate::platform::{ENCODERS, FORMATS, REQUIRE_WINDOW_SELECTION};
 use crate::{Dashboard, Shortcuts, Store};
 use clipp_protocol::{
     AUTO_GAME, AudioBitrate, AudioTracks, Choice, DEFAULT_SCREENSHOT_HOTKEY, Settings, Sources,
@@ -25,6 +25,8 @@ const AUDIO_RATES: [AudioBitrate; 3] = [
 const RETENTION: [u32; 4] = [0, 7, 14, 30];
 const BUDGET: [u32; 8] = [0, 5, 10, 25, 50, 100, 250, 500];
 const TALK: [u16; 4] = [0, 0xA3, 0xA5, 4];
+const UNBOUND_WINDOW: &str = "window:0";
+
 pub(crate) fn encoder_label(value: &str) -> String {
     match value {
         "auto" => "Automatic",
@@ -33,6 +35,7 @@ pub(crate) fn encoder_label(value: &str) -> String {
         "qsv" => "Intel Quick Sync",
         "amf" => "AMD AMF",
         "vaapi" => "VA-API",
+        "videotoolbox" => "Apple VideoToolbox",
         other => other,
     }
     .into()
@@ -61,6 +64,11 @@ impl From<&Settings> for Shortcuts {
             replay: settings.save_hotkey.as_str().into(),
             session: settings.session_hotkey.as_str().into(),
             bookmark: settings.bookmark_hotkey.as_str().into(),
+            preview: settings
+                .preview_hotkey
+                .as_deref()
+                .unwrap_or_default()
+                .into(),
             screenshot: settings
                 .screenshot_hotkey
                 .as_deref()
@@ -81,6 +89,7 @@ impl Shortcuts {
             5 => &mut self.third,
             6 => &mut self.fourth,
             7 => &mut self.copy_key,
+            8 => &mut self.preview,
             _ => return false,
         };
         *key = chord.into();
@@ -109,12 +118,17 @@ impl Shortcuts {
         if let Some(key) = &mut settings.screenshot_hotkey {
             *key = self.screenshot.to_string();
         }
+        if let Some(key) = &mut settings.preview_hotkey {
+            *key = self.preview.to_string();
+        }
     }
 }
 
 pub(crate) fn populate_shortcuts(ui: &Dashboard, settings: &Settings, shortcuts: Shortcuts) {
     ui.global::<Store>()
         .set_has_screenshot_support(settings.screenshot_hotkey.is_some());
+    ui.global::<Store>()
+        .set_has_quick_preview(settings.preview_hotkey.is_some());
     ui.set_saved_shortcuts(shortcuts);
     ui.set_save_keycaps(keycaps(&settings.save_hotkey));
     ui.set_session_keycaps(keycaps(&settings.session_hotkey));
@@ -313,7 +327,7 @@ pub(crate) fn update_sources(
     ui.set_capture_source(capture_source(&settings.target, &current.targets).into());
     populate_sources(ui, current, &target, &desktop, &mic);
     if let Some(mode) = pending_mode {
-        source_mode(ui, current, mode, None);
+        source_mode(ui, current, mode);
     }
     active_sources(ui, settings, current);
 }
@@ -415,6 +429,9 @@ pub(crate) fn read(
     )
     .into();
     settings.target = picked(&sources.targets, ui.get_target_index(), &settings.target);
+    if settings.target == UNBOUND_WINDOW {
+        settings.replay_enabled = false;
+    }
     settings.microphone = picked(
         &sources.microphones,
         ui.get_mic_index(),
@@ -425,7 +442,17 @@ pub(crate) fn read(
 
 // Apply just this edit to the current recorder settings. A queued shortcut or replay
 // toggle may already have changed another field since the form was displayed.
-pub(crate) fn apply_edit(current: &mut Settings, before: &Settings, after: Settings) {
+pub(crate) fn apply_edit(
+    current: &mut Settings,
+    before: &Settings,
+    after: Settings,
+) -> anyhow::Result<()> {
+    // Never rebase an edit onto the previous display if selecting a window
+    // failed. An explicit new source selection can still correct that failure.
+    anyhow::ensure!(
+        current.target == before.target || before.target != after.target,
+        "The capture source changed. Check the selected source and try again"
+    );
     macro_rules! copy_changes {
         ($current:ident, $before:ident, $after:ident; $($field:ident),+) => {
             $(if $before.$field != $after.$field { $current.$field = $after.$field; })+
@@ -458,6 +485,10 @@ pub(crate) fn apply_edit(current: &mut Settings, before: &Settings, after: Setti
     ) {
         copy_changes!(c, b, a; capture_cursor, system_volume, mic_volume, mono_mic, recording_sounds);
     }
+    if current.target == UNBOUND_WINDOW {
+        current.replay_enabled = false;
+    }
+    Ok(())
 }
 
 fn mode(c: &Choice) -> i32 {
@@ -470,7 +501,17 @@ fn mode(c: &Choice) -> i32 {
     }
 }
 
-pub(crate) fn source_mode(ui: &Dashboard, sources: &Sources, selected: i32, current: Option<i32>) {
+pub(crate) fn confirmed_target(ui: &Dashboard, sources: &Sources, target: &str) -> bool {
+    target != UNBOUND_WINDOW
+        && sources
+            .targets
+            .get(ui.get_target_index() as usize)
+            .is_some_and(|choice| {
+                choice.id == target && mode(choice) == ui.global::<Store>().get_source_mode()
+            })
+}
+
+pub(crate) fn source_mode(ui: &Dashboard, sources: &Sources, selected: i32) {
     let store = ui.global::<Store>();
     let (indices, labels): (Vec<i32>, Vec<SharedString>) = sources
         .targets
@@ -484,8 +525,17 @@ pub(crate) fn source_mode(ui: &Dashboard, sources: &Sources, selected: i32, curr
             )
         })
         .unzip();
-    let index = current
-        .and_then(|v| indices.iter().position(|&i| i == v))
+    // Reselecting a mode keeps its current target. Entering Window must
+    // prefer the disarmed choice over whichever window happens to be first.
+    let current = ui.get_target_index();
+    let index = indices
+        .iter()
+        .position(|&i| i == current)
+        .or_else(|| {
+            indices
+                .iter()
+                .position(|&i| sources.targets[i as usize].id == UNBOUND_WINDOW)
+        })
         .unwrap_or_default();
     ui.set_target_index(indices.get(index).copied().unwrap_or(-1));
     store.set_source_mode(selected);
@@ -495,17 +545,34 @@ pub(crate) fn source_mode(ui: &Dashboard, sources: &Sources, selected: i32, curr
 }
 
 fn populate_sources(ui: &Dashboard, sources: &mut Sources, target: &str, desktop: &str, mic: &str) {
-    ui.global::<Store>()
-        .set_portal_capture(sources.targets.iter().any(|c| c.id == "portal:window"));
+    let portal = sources.targets.iter().any(|c| c.id == "portal:window");
+    ui.global::<Store>().set_portal_capture(portal);
+    // The recorder can advertise game detection before the initial list arrives.
+    if !portal
+        && ui.global::<Store>().get_supports_games()
+        && !sources.targets.iter().any(|c| c.id == AUTO_GAME)
+    {
+        sources.targets.push(Choice {
+            id: AUTO_GAME.into(),
+            label: "Automatically detect a game".into(),
+        });
+    }
+    // When mode changes save immediately, don't arm the first window in the list.
+    if !portal
+        && (REQUIRE_WINDOW_SELECTION
+            || target == UNBOUND_WINDOW
+            || !sources.targets.iter().any(|c| mode(c) == 2))
+        && !sources.targets.iter().any(|c| c.id == UNBOUND_WINDOW)
+    {
+        sources.targets.push(Choice {
+            id: UNBOUND_WINDOW.into(),
+            label: "Choose a window".into(),
+        });
+    }
     let (index, options) = source_options(&mut sources.targets, target, "Current target");
     ui.set_target_options(options);
     ui.set_target_index(index);
-    source_mode(
-        ui,
-        sources,
-        mode(&sources.targets[index as usize]),
-        Some(index),
-    );
+    source_mode(ui, sources, mode(&sources.targets[index as usize]));
     ui.global::<Store>().set_app_audio_index(
         sources
             .desktop_audio
@@ -563,7 +630,7 @@ fn capture_source(target: &str, sources: &[Choice]) -> String {
     if target == AUTO_GAME {
         return "Waiting for a game".into();
     }
-    if target == "window:0" {
+    if target == UNBOUND_WINDOW {
         return "Choose a window".into();
     }
     sources
@@ -639,6 +706,58 @@ fn source_options(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn entering_window_mode_never_arms_the_first_available_window() -> anyhow::Result<()> {
+        let ui = crate::test_dashboard()?;
+        let desktop = Settings {
+            target: "display:0".into(),
+            replay_enabled: true,
+            ..Default::default()
+        };
+        let mut sources = Sources {
+            targets: [("window:10", "First"), ("window:20", "Second")]
+                .map(|(id, label)| Choice {
+                    id: id.into(),
+                    label: label.into(),
+                })
+                .into(),
+            ..Default::default()
+        };
+        let choices = populate(&ui, &desktop, &mut sources);
+        source_mode(&ui, &sources, 2);
+        let pending = read(&ui, desktop, &sources, &choices);
+        assert_eq!(pending.target, UNBOUND_WINDOW);
+        assert!(!pending.replay_enabled);
+        assert!(!confirmed_target(&ui, &sources, UNBOUND_WINDOW));
+
+        ui.set_target_index(1);
+        source_mode(&ui, &sources, 2);
+        assert!(confirmed_target(&ui, &sources, "window:20"));
+        let selected = read(&ui, pending, &sources, &choices);
+        assert_eq!(selected.target, "window:20");
+        assert!(!selected.replay_enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn a_queued_replay_toggle_cannot_enable_the_previous_display() {
+        let before = Settings {
+            target: "window:27".into(),
+            replay_enabled: false,
+            ..Default::default()
+        };
+        let mut current = Settings {
+            target: "display:0".into(),
+            ..before.clone()
+        };
+        let mut edit = before.clone();
+        edit.replay_enabled = true;
+        assert!(apply_edit(&mut current, &before, edit).is_err());
+        assert_eq!(current.target, "display:0");
+        assert!(!current.replay_enabled);
+    }
+
     #[test]
     fn queued_format_change_preserves_new_audio_preferences() {
         let before = Settings {
@@ -650,7 +769,7 @@ mod tests {
         let mut current = before.clone();
         current.encoding.as_mut().unwrap().audio = AudioBitrate::Kbps320;
         current.encoding.as_mut().unwrap().suppress_mic_noise = true;
-        apply_edit(&mut current, &before, edit);
+        apply_edit(&mut current, &before, edit).unwrap();
         let encoding = current.encoding.unwrap();
         assert_eq!(encoding.format, VideoFormat::HevcHdr);
         assert_eq!(encoding.audio, AudioBitrate::Kbps320);
@@ -668,7 +787,7 @@ mod tests {
         current.discord_presence = Some(false);
         let mut edit = before.clone();
         edit.discord_game = Some(true);
-        apply_edit(&mut current, &before, edit);
+        apply_edit(&mut current, &before, edit).unwrap();
         assert_eq!(current.discord_presence, Some(false));
         assert_eq!(current.discord_game, Some(true));
     }
@@ -683,7 +802,7 @@ mod tests {
         current.replay_enabled = true;
         let mut edit = before.clone();
         edit.discord_presence = Some(false);
-        apply_edit(&mut current, &before, edit);
+        apply_edit(&mut current, &before, edit).unwrap();
         assert!(current.replay_enabled);
         assert_eq!(current.discord_presence, Some(false));
     }
@@ -700,7 +819,7 @@ mod tests {
         current.replay_enabled = !before.replay_enabled;
         current.session_hotkey = "F23".into();
         current.recording_options.as_mut().unwrap().mic_volume = 15;
-        apply_edit(&mut current, &before, edit);
+        apply_edit(&mut current, &before, edit).unwrap();
         let options = current.recording_options.unwrap();
         assert_eq!((options.system_volume, options.mic_volume), (35, 15));
         assert_eq!(current.session_hotkey, "F23");
@@ -764,6 +883,7 @@ mod tests {
     fn editing_one_shortcut_preserves_other_saved_values_verbatim() {
         let original = Settings {
             save_hotkey: "control + alt + F0008".into(),
+            preview_hotkey: Some("Ctrl+Alt+P".into()),
             bookmark_hotkey: String::new(),
             fps: 25,
             ..Settings::default()
@@ -779,6 +899,20 @@ mod tests {
                 ..original
             }
         );
+    }
+
+    #[test]
+    fn preview_shortcut_can_be_set_and_cleared_on_supported_recorders() {
+        let mut settings = Settings::default();
+        let mut shortcuts = Shortcuts::from(&settings);
+        shortcuts.preview = "Ctrl+Alt+P".into();
+        shortcuts.apply(&mut settings);
+        assert_eq!(settings.preview_hotkey, None);
+        settings.preview_hotkey = Some(String::new());
+        shortcuts.apply(&mut settings);
+        assert_eq!(Shortcuts::from(&settings).preview, "Ctrl+Alt+P");
+        Shortcuts::from(&Settings::default()).apply(&mut settings);
+        assert_eq!(settings.preview_hotkey.as_deref(), Some(""));
     }
 
     #[test]

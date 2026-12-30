@@ -1,5 +1,6 @@
 mod capture_settings;
 mod commands;
+mod preview;
 mod replay;
 
 use crate::{
@@ -21,6 +22,7 @@ pub(crate) enum Event {
     PendingHotkey(Box<Event>, std::sync::Arc<std::sync::OnceLock<bool>>),
     Save,
     SaveAndBookmark,
+    QuickPreview(Option<String>),
     SaveAndCopy,
     AlternateReplay(usize),
     Toggle,
@@ -57,19 +59,6 @@ fn shared_capture_key(
         None => replay,
         Some(Ok(_)) => format!("Session bookmarked. {replay}"),
         Some(Err(error)) => format!("Bookmark error: {error:#}. {replay}"),
-    }
-}
-
-fn resume_after_update_failure(
-    commit: Result<()>,
-    resume: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let Err(update) = commit else {
-        return Ok(());
-    };
-    match resume() {
-        Ok(()) => Err(update),
-        Err(restart) => Err(update.context(format!("Could not resume recording ({restart:#})"))),
     }
 }
 
@@ -142,6 +131,7 @@ impl Engine {
     }
     fn commit_update(&mut self, handoff: updates::Prepared) -> Result<()> {
         self.capture.check_update_exports(false)?;
+        let check_installation = handoff.resume_guard()?;
         let prior = self.capture.state();
         let stopped = self.capture.stop();
         let saved = self.collect();
@@ -152,10 +142,14 @@ impl Engine {
             self.media.flush()?;
             handoff.commit()
         })();
-        if !prior.active {
-            return commit;
-        }
-        resume_after_update_failure(commit, || {
+        updates::resume_after_failure(commit, || {
+            // Even idle automatic replay could start a new encoder on the
+            // next game detection tick. Pause it if the old bundle is gone.
+            check_installation()
+                .map_err(|error| replay::restart_failed(&self.root, &mut self.settings, error))?;
+            if !prior.active {
+                return Ok(());
+            }
             let (settings, _) = effective(&self.settings, self.selected_window.as_deref());
             self.capture
                 .start(&settings, self.selected_window.as_deref())
@@ -284,7 +278,7 @@ pub(crate) fn run() -> Result<()> {
         settings.replay_enabled = false;
         last = "Select the window again to resume capture".into();
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if let Some(notice) = crate::capture::Selector::restore_display(&mut settings) {
         settings.replay_enabled = false;
         last = notice.into();
@@ -295,15 +289,7 @@ pub(crate) fn run() -> Result<()> {
     settings
         .screenshot_hotkey
         .get_or_insert_with(|| DEFAULT_SCREENSHOT_HOTKEY.to_owned());
-    if let Err(e) = tray.bind(&settings) {
-        // Retry only for a conflicting saved chord. Windows already kept every
-        // available binding when a different application owned a shortcut.
-        if tray::bindings(&settings).is_err() {
-            let screenshot = settings.screenshot_hotkey.replace(String::new());
-            if tray.bind(&settings).is_err() {
-                settings.screenshot_hotkey = screenshot;
-            }
-        }
+    if let Err(e) = tray::bind_initial(&mut settings, |candidate| tray.bind_saved(candidate)) {
         last = format!("Shortcut error: {e}");
         tray.notify(&last);
     }
@@ -330,10 +316,15 @@ pub(crate) fn run() -> Result<()> {
         last: storage_notice.unwrap_or(last),
     };
     let presence = crate::discord::Presence::start(&engine.root);
-    let server = ipc::serve(reader, engine.media.revision.clone(), events)?;
+    let server = ipc::serve(reader, engine.media.revision.clone(), events.clone())?;
+    let preview = preview::Launcher::default();
     loop {
         engine.collect();
-        if let Err(e) = engine.find_game() {
+        if engine.settings.replay_enabled
+            && let Err(e) = engine.find_game()
+        {
+            #[cfg(target_os = "macos")]
+            let e = replay::restart_failed(&engine.root, &mut engine.settings, e);
             engine.note(format!("Game capture error: {e:#}"));
         }
         let state = engine.capture.state();
@@ -370,6 +361,16 @@ pub(crate) fn run() -> Result<()> {
         };
         match event {
             Event::Quit => break,
+            Event::QuickPreview(activation_token) => {
+                if let Err(error) = preview.open(
+                    &engine.library_root,
+                    &engine.settings,
+                    activation_token,
+                    events.clone(),
+                ) {
+                    engine.note(format!("Preview error: {error:#}"));
+                }
+            }
             Event::Updated(result) => {
                 if let Some(ready) = engine.updates.finish(*result) {
                     match engine.commit_update(ready) {
@@ -384,7 +385,7 @@ pub(crate) fn run() -> Result<()> {
             Event::Notice(s) => engine.note(s),
             Event::Request(cmd, reply) => {
                 if !reply.is_closed() {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(unix)]
                     if matches!(*cmd, Command::Quit) {
                         let _ = reply.send(Ok(serde_json::json!({"accepted":true})));
                         break;
@@ -420,9 +421,13 @@ pub(crate) fn run() -> Result<()> {
                         engine.command(Command::Save { seconds })
                     }
                     Event::Bookmark => engine.command(Command::Bookmark),
-                    Event::Screenshot => engine.command(Command::Screenshot),
+                    Event::Screenshot => engine.command(Command::Screenshot {
+                        expected_target: None,
+                    }),
                     Event::Toggle if state.recording => engine.command(Command::StopSession),
-                    Event::Toggle => engine.command(Command::StartSession),
+                    Event::Toggle => engine.command(Command::StartSession {
+                        expected_target: None,
+                    }),
                     _ => unreachable!(),
                 };
                 if let Err(e) = result {
@@ -432,6 +437,7 @@ pub(crate) fn run() -> Result<()> {
         }
     }
     // Release queued requests and senders before joining the command server.
+    drop(preview);
     drop(rx);
     if let Some(presence) = presence {
         presence.shutdown();
@@ -450,9 +456,9 @@ mod tests {
 
     #[test]
     fn update_recovery_details_survive_recording_restart_failure() -> Result<()> {
-        resume_after_update_failure(Ok(()), || panic!("restart after successful update"))?;
+        updates::resume_after_failure(Ok(()), || panic!("restart after successful update"))?;
         let update = anyhow::anyhow!("Previous AppImage at backup").context("Rollback failed");
-        let error = resume_after_update_failure(Err(update), || {
+        let error = updates::resume_after_failure(Err(update), || {
             Err(anyhow::anyhow!("source lost").context("Replay paused"))
         })
         .unwrap_err();

@@ -5,6 +5,7 @@ mod navigation;
 mod playback;
 mod presets;
 mod previews;
+mod quick_preview;
 mod recorder;
 mod resize;
 #[cfg(test)]
@@ -16,6 +17,7 @@ use crate::{
     platform::{
         client::{self, Browse, Job, Page, Update},
         frame,
+        installation::Installation,
         player::{PlaybackRuntime, Player},
     },
 };
@@ -24,7 +26,6 @@ use clipp_protocol::{Clip, Command, Settings, Sources, UpdateStatus};
 use navigation::{DetailRequest, History};
 use slint::{ComponentHandle, SharedString, Timer};
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 
@@ -37,8 +38,7 @@ struct App {
     settings_choices: crate::features::settings::SavedChoices,
     submitted_settings: Option<Settings>,
     pending_settings: usize,
-    executable: Option<PathBuf>,
-    registered_directory: Option<PathBuf>,
+    installation: Installation,
     update: UpdateStatus,
     checked_on_launch: bool,
     last_event: String,
@@ -82,9 +82,35 @@ struct App {
 
 pub(crate) fn run() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
-    #[cfg(target_os = "linux")]
+    if args.next_if(|arg| arg == "--quick-preview").is_some() {
+        ensure!(args.next().is_none(), "Unexpected preview arguments");
+        if clipp_protocol::installation_in_progress() {
+            return Ok(());
+        }
+        return quick_preview::run();
+    }
+    #[cfg(target_os = "macos")]
+    if args.next_if(|arg| arg == "--check-application").is_some() {
+        ensure!(args.next().is_none(), "Unexpected startup check arguments");
+        // The previous dashboard and recorder still own their instance locks.
+        // Exercise the software fallback without showing a window or connecting.
+        let _ui = create_dashboard(false)?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    if args.next_if(|arg| arg == "--login").is_some() {
+        ensure!(args.next().is_none(), "Unexpected login arguments");
+        return crate::platform::start_at_login();
+    }
+    #[cfg(unix)]
     if args.next_if(|arg| arg == "--after-update").is_some() {
-        frame::wait_for_exit()?;
+        // Existing launchers pass only the flag. A recorder that starts
+        // the replacement directly can also identify itself as the parent.
+        let recorder = args
+            .next_if(|arg| !arg.starts_with("--"))
+            .map(|pid| pid.parse())
+            .transpose()?;
+        frame::wait_for_exit(recorder)?;
     }
     let software = args.next_if(|arg| arg == "--software-rendering").is_some();
     let clip = match args.next().as_deref() {
@@ -117,16 +143,24 @@ pub(crate) fn run() -> Result<()> {
     launch_dashboard(
         accelerated,
         &ready,
-        || run_window(marker, clip, client, accelerated, ready.clone()),
+        || run_window(marker, clip.clone(), client, accelerated, ready.clone()),
         || {
             drop(instance);
-            std::process::Command::new(std::env::current_exe()?)
-                .arg("--software-rendering")
-                .args(std::env::args_os().skip(1))
-                .spawn()?;
+            software_retry(clip.as_deref())?.spawn()?;
             Ok(())
         },
     )
+}
+
+// The updater handoff already finished. Forward only the clip request,
+// never a second --after-update behind the renderer flag.
+fn software_retry(clip: Option<&str>) -> Result<std::process::Command> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.arg("--software-rendering");
+    if let Some(id) = clip {
+        command.arg("--play").arg(id);
+    }
+    Ok(command)
 }
 
 fn launch_dashboard(
@@ -148,6 +182,19 @@ fn launch_dashboard(
     retry_software()
 }
 
+fn backend(accelerated: bool) -> slint::BackendSelector {
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name(if accelerated { "femtovg" } else { "software" }.into())
+}
+
+fn create_dashboard(accelerated: bool) -> Result<Dashboard> {
+    backend(accelerated).select()?;
+    let ui = Dashboard::new()?;
+    crate::platform::configure(&ui);
+    Ok(ui)
+}
+
 fn run_window(
     marker: frame::InstanceMarker,
     clip: Option<String>,
@@ -155,12 +202,7 @@ fn run_window(
     accelerated: bool,
     ready: Rc<std::cell::Cell<bool>>,
 ) -> Result<()> {
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name(if accelerated { "femtovg" } else { "software" }.into())
-        .select()?;
-    let ui = Dashboard::new()?;
-    crate::platform::configure(&ui);
+    let ui = create_dashboard(accelerated)?;
     ui.global::<crate::Store>()
         .set_software_fallback(!accelerated && client.acceleration != Some(false));
     crate::diagnostics::attach(&ui);
@@ -203,7 +245,7 @@ fn run_window(
         {
             return EventResult::PreventDefault;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if let Some(frame) = instance.as_mut()
             && frame.handle(&ui, event)
         {
@@ -216,12 +258,7 @@ fn run_window(
         EventResult::Propagate
     });
     let result = ui.run();
-    let mut app = closing.borrow_mut();
-    // Closing immediately after an edit must still let the recorder acknowledge it.
-    app.updates = std::sync::mpsc::channel().1;
-    if let Some(worker) = app.client_thread.take() {
-        worker.stop(&app.jobs);
-    }
+    closing.borrow_mut().shutdown(&ui);
     result?;
     Ok(())
 }
@@ -247,15 +284,8 @@ fn bind_dashboard(
     jobs: SyncSender<Job>,
     updates: Receiver<Update>,
 ) -> Rc<RefCell<App>> {
-    let executable = std::env::current_exe()
-        .and_then(|path| path.canonicalize())
-        .ok();
-    let registered_directory = clipp_protocol::installed_directory().ok();
-    let update = updates::for_dashboard(
-        UpdateStatus::default(),
-        executable.as_deref(),
-        registered_directory.as_deref(),
-    );
+    let installation = Installation::new(clipp_protocol::installed_directory().ok());
+    let update = installation.update_status(UpdateStatus::default());
     ui.set_update(updates::update_view(&update));
     let app = Rc::new(RefCell::new(App {
         jobs,
@@ -266,8 +296,7 @@ fn bind_dashboard(
         settings_choices: Default::default(),
         submitted_settings: None,
         pending_settings: 0,
-        executable,
-        registered_directory,
+        installation,
         update,
         checked_on_launch: false,
         last_event: String::new(),
@@ -315,6 +344,17 @@ fn bind_dashboard(
 }
 
 impl App {
+    fn shutdown(&mut self, ui: &Dashboard) {
+        // The event loop no longer advances the microphone timeout. Drop the
+        // meter before waiting on IPC so a late permission grant cannot start it.
+        self.stop_mic_test(ui);
+        // Closing immediately after an edit must still let the recorder acknowledge it.
+        self.updates = std::sync::mpsc::channel().1;
+        if let Some(worker) = self.client_thread.take() {
+            worker.stop(&self.jobs);
+        }
+    }
+
     fn connect(&self, ui: &Dashboard) {
         if self.send(ui, Job::Connect) {
             ui.set_connecting(true);
@@ -341,6 +381,40 @@ pub(crate) fn message(ui: &Dashboard, text: impl Into<SharedString>) {
     // text before Slint delivers a property change notification.
     ui.set_message_revision(ui.get_message_revision().wrapping_add(1));
     ui.set_message(text.into());
+}
+
+#[test]
+fn dashboard_exit_cancels_the_microphone_test_without_another_timer_tick() -> Result<()> {
+    use std::{sync::mpsc, time::Duration};
+    let ui = crate::test_dashboard()?;
+    let app = bind_dashboard(&ui, None, mpsc::sync_channel(1).0, mpsc::channel().1);
+    let store = ui.global::<crate::Store>();
+    store.set_testing_mic(true);
+    store.set_meter_level(50);
+    let mut app = app.borrow_mut();
+    app.mic_timer
+        .start(slint::TimerMode::Repeated, Duration::from_secs(5), || {});
+    assert!(app.mic_timer.running());
+    app.shutdown(&ui);
+    assert!(!app.mic_timer.running());
+    assert!(!store.get_testing_mic());
+    assert_eq!(store.get_meter_level(), 0);
+    Ok(())
+}
+
+#[test]
+fn renderer_retry_forwards_only_the_validated_clip() -> Result<()> {
+    assert!(
+        software_retry(None)?
+            .get_args()
+            .eq(["--software-rendering"])
+    );
+    assert!(software_retry(Some("game #2"))?.get_args().eq([
+        "--software-rendering",
+        "--play",
+        "game #2"
+    ]));
+    Ok(())
 }
 
 #[test]

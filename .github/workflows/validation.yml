@@ -26,17 +26,23 @@ on:
       - 'packaging/**'
       - 'assets/licenses/**'
   workflow_dispatch:
+    inputs:
+      macos_only:
+        description: Run only the two native macOS jobs (no release proof)
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
-  group: validation-${{ github.workflow }}-${{ github.ref }}
+  # A focused Mac run should never cancel an active full desktop validation.
+  group: validation-${{ github.workflow }}-${{ github.ref }}-${{ inputs.macos_only && 'macos' || 'desktop' }}
   cancel-in-progress: true
 env:
   CLIPP_UPDATE_PUBLIC_KEY: ${{ vars.CLIPP_UPDATE_PUBLIC_KEY }}
 
 jobs:
   windows:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: "!inputs.macos_only && (github.event_name != 'pull_request' || !github.event.pull_request.draft)"
     runs-on: windows-2025
     timeout-minutes: 90
     env: &cargo-env
@@ -107,12 +113,13 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           ./scripts/test-deployment.ps1 -ArtifactDirectory dist
       - name: Stage the tested installer
-        if: github.repository == 'ohne-b/clipp-rs' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: github.repository == 'ohne-b/clipp-rs' && github.event_name != 'pull_request'
         run: node scripts/release.mjs stage target/validated ${{ github.sha }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: github.repository == 'ohne-b/clipp-rs' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: github.repository == 'ohne-b/clipp-rs' && github.event_name != 'pull_request'
         with:
           name: windows-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: ${{ github.ref != 'refs/heads/main' && 1 || 0 }}
           path: target/validated/
           if-no-files-found: error
           compression-level: 0
@@ -138,7 +145,7 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   linux:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: "!inputs.macos_only && (github.event_name != 'pull_request' || !github.event.pull_request.draft)"
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env: *cargo-env
@@ -190,16 +197,202 @@ jobs:
           scripts/test-linux.sh target/deb/usr/lib/clipp-rs
           APPIMAGE_EXTRACT_AND_RUN=1 scripts/test-linux.sh target/release target/validated-linux/*.AppImage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: github.repository == 'ohne-b/clipp-rs' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: github.repository == 'ohne-b/clipp-rs' && github.event_name != 'pull_request'
         with:
           name: linux-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: ${{ github.ref != 'refs/heads/main' && 1 || 0 }}
           path: target/validated-linux/
           if-no-files-found: error
           compression-level: 0
 
+  macos:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    strategy: &mac-matrix
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    env:
+      SIGN_MACOS: ${{ github.repository == 'ohne-b/clipp-rs' && github.ref == 'refs/heads/main' && !inputs.macos_only && vars.CLIPP_SIGN_MACOS == 'true' }}
+      CLIPP_UPDATE_PUBLIC_KEY: ${{ vars.CLIPP_UPDATE_PUBLIC_KEY }}
+      CLIPP_SCOPE: validation-${{ github.run_id }}
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Confirm native architecture and toolchain
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          xcrun --show-sdk-version
+          rustc -vV
+      # Only branch dispatches reuse build products. Build each release
+      # from a clean checkout of the exact main revision.
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        id: rust-cache
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        with:
+          path: |
+            ~/.cargo/registry
+            target/debug
+          key: mac-${{ matrix.runner }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-tests
+      - name: Check native recorder interfaces against the installed SDK
+        run: |
+          xcrun clang -fobjc-arc -fblocks -fsyntax-only -Werror=unguarded-availability-new \
+            apps/engine/src/capture/{macos,games}/*.m apps/engine/src/tray/macos/*.m \
+            apps/engine/src/updates/macos/*.m apps/dashboard/src/platform/macos/*.m
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        id: media-cache
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        with:
+          path: target/media
+          key: media-${{ matrix.runner }}-${{ hashFiles('scripts/fetch-media-macos.sh') }}
+      - name: Build native FFmpeg and verify the required codecs
+        id: media
+        run: bash scripts/fetch-media-macos.sh
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: steps.media-cache.outcome == 'success' && steps.media-cache.outputs.cache-hit != 'true'
+        with:
+          path: target/media
+          key: ${{ steps.media-cache.outputs.cache-primary-key }}
+      - name: Test AVFoundation playback with synthetic media
+        run: bash scripts/test-macos-playback.sh
+      - name: Test recorder menu actions and AppKit shutdown
+        if: "!cancelled() && steps.media.outcome == 'success'"
+        run: bash scripts/test-macos-menu.sh
+      - name: Test ScreenCaptureKit video and screenshot isolation
+        if: "!cancelled() && steps.media.outcome == 'success'"
+        run: bash scripts/test-macos-window.sh
+      - name: Check native capture, private IPC, game detection and updates
+        if: "!cancelled() && steps.media.outcome == 'success'"
+        run: cargo test --locked -p clipp-protocol -p clipp-engine -- --show-output
+      - name: Check the dashboard and workspace lints
+        if: "!cancelled() && steps.media.outcome == 'success'"
+        run: |
+          cargo test --locked -p clipp-dashboard
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+      # Retain compiled dependencies even when a native assertion fails.
+      # Never restore branch builds on main or in a pull request.
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: >-
+          (!cancelled()) && steps.rust-cache.outcome == 'success' &&
+          steps.rust-cache.outputs.cache-hit != 'true' && steps.media.outcome == 'success'
+        with:
+          path: |
+            ~/.cargo/registry
+            target/debug
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        id: release-cache
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        with:
+          path: target/release
+          key: mac-${{ matrix.runner }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-release
+      - name: Build the native application
+        if: github.event_name != 'pull_request'
+        run: bash scripts/package-macos.sh --prepare
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: steps.release-cache.outcome == 'success' && steps.release-cache.outputs.cache-hit != 'true'
+        with:
+          path: target/release
+          key: ${{ steps.release-cache.outputs.cache-primary-key }}
+      - name: Preserve bundle modes for the isolated signing job
+        if: env.SIGN_MACOS == 'true'
+        run: ditto -c -k --keepParent target/macos/prepared.app target/macos/prepared.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: env.SIGN_MACOS == 'true'
+        with:
+          name: prepared-${{ matrix.arch }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/macos/prepared.zip
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+      - name: Ad hoc sign and create a disk image
+        id: package
+        if: github.event_name != 'pull_request' && env.SIGN_MACOS != 'true'
+        run: bash scripts/package-macos.sh --sign
+      - &mac-verify
+        name: Verify the application and disk image
+        id: verified
+        if: steps.package.outcome == 'success'
+        run: bash scripts/package-macos.sh --verify
+      - &mac-record
+        name: Record, recover and edit across dashboard exits
+        if: steps.verified.outcome == 'success'
+        run: python3 -u scripts/qa/macos.py
+      - &mac-update
+        name: Install the disk image and exercise update rollback
+        if: "!cancelled() && steps.verified.outcome == 'success'"
+        run: |
+          images=(dist/macos/*.dmg)
+          test "${#images[@]}" = 1
+          CLIPP_TEST_MACOS_DMG="$PWD/${images[0]}" cargo test --locked -p clipp-engine install_packaged_disk_image -- --ignored
+      - &mac-upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.repository == 'ohne-b/clipp-rs' && steps.package.outcome == 'success'
+        with:
+          name: macos-${{ matrix.arch }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/macos/*.dmg
+          if-no-files-found: error
+          compression-level: 0
+
+  sign-macos:
+    needs: macos
+    if: >-
+      github.repository == 'ohne-b/clipp-rs' && github.ref == 'refs/heads/main' &&
+      github.event_name != 'pull_request' && !inputs.macos_only && vars.CLIPP_SIGN_MACOS == 'true'
+    environment:
+      name: macos-signing
+      deployment: false
+    strategy: *mac-matrix
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      CLIPP_UPDATE_PUBLIC_KEY: ${{ vars.CLIPP_UPDATE_PUBLIC_KEY }}
+      CLIPP_SCOPE: validation-${{ github.run_id }}
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: prepared-${{ matrix.arch }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/macos
+      - name: Restore the tested application
+        run: ditto -x -k target/macos/prepared.zip target/macos
+      - name: Sign and notarize the application and disk image
+        id: package
+        env:
+          BASH_ENV: ''
+          CLIPP_MACOS_P12_BASE64: ${{ secrets.CLIPP_MACOS_P12_BASE64 }}
+          CLIPP_MACOS_P12_PASSWORD: ${{ secrets.CLIPP_MACOS_P12_PASSWORD }}
+          CLIPP_MACOS_API_KEY_BASE64: ${{ secrets.CLIPP_MACOS_API_KEY_BASE64 }}
+          CLIPP_MACOS_API_KEY_ID: ${{ vars.CLIPP_MACOS_API_KEY_ID }}
+          CLIPP_MACOS_API_ISSUER_ID: ${{ vars.CLIPP_MACOS_API_ISSUER_ID }}
+          CLIPP_MACOS_TEAM_ID: ${{ vars.CLIPP_MACOS_TEAM_ID }}
+        run: /bin/bash scripts/sign-macos-ci.sh
+      - *mac-verify
+      - *mac-record
+      - *mac-update
+      - *mac-upload
+
   desktop:
-    needs: [windows, linux]
-    if: github.repository == 'ohne-b/clipp-rs' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [windows, linux, macos, sign-macos]
+    if: >-
+      !cancelled() && github.repository == 'ohne-b/clipp-rs' &&
+      github.event_name != 'pull_request' && !inputs.macos_only &&
+      needs.windows.result == 'success' && needs.linux.result == 'success' && needs.macos.result == 'success' &&
+      (github.ref != 'refs/heads/main' || vars.CLIPP_SIGN_MACOS != 'true' || needs.sign-macos.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -212,9 +405,18 @@ jobs:
         with:
           name: linux-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/linux
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: macos-arm64-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/macos
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: macos-x86_64-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/macos
       - name: Bind all packages to the same validation attempt
-        run: node scripts/release.mjs combine target/validated target/linux "${{ github.sha }}"
+        run: node scripts/release.mjs combine target/validated target/linux "${{ github.sha }}" target/macos
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.ref == 'refs/heads/main'
         with:
           name: desktop-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/validated/

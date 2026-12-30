@@ -1,12 +1,8 @@
-use anyhow::{Context, Result, ensure};
+pub use crate::updates::unix::{clean_staging, lock};
+use anyhow::{Result, ensure};
 use clipp_protocol::installation::Package;
 use rustix::fs::{Mode, OFlags, open};
-use std::{
-    fs::{self, File},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
-    sync::OnceLock,
-};
+use std::{fs::File, os::unix::fs::MetadataExt, path::PathBuf, sync::OnceLock};
 
 pub struct Installation {
     pub dir: PathBuf,
@@ -54,41 +50,4 @@ pub fn running() -> Result<Installation> {
         package,
         original: original.try_clone()?,
     })
-}
-
-pub fn lock(path: &Path, directory: bool) -> Result<File> {
-    let file = File::options()
-        .read(true)
-        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-        .open(path)?;
-    let meta = file.metadata()?;
-    ensure!(
-        meta.is_dir() && directory || meta.is_file() && !directory,
-        "Unexpected update cache entry"
-    );
-    file.try_lock().context("Update already in progress")?;
-    Ok(file)
-}
-
-pub fn clean_staging(root: &Path) {
-    let cache = root.join("updates");
-    let Ok(_lock) = lock(&cache, true) else {
-        return;
-    };
-    let Ok(entries) = fs::read_dir(cache) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix("job-")) else {
-            continue;
-        };
-        if suffix.len() == 6
-            && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
-            && entry.file_type().is_ok_and(|t| t.is_dir())
-            && let Ok(_guard) = lock(&entry.path().join("package"), false)
-        {
-            let _ = fs::remove_dir_all(entry.path());
-        }
-    }
 }

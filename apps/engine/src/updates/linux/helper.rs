@@ -360,7 +360,7 @@ mod tests {
             .arg(std::env::current_exe()?)
             .args([
                 "--exact",
-                "updates::helper::tests::published_debian_package_is_private",
+                "updates::linux::helper::tests::published_debian_package_is_private",
             ])
             .env(CHILD_DIR, dir.path())
             .status()?;

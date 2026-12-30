@@ -1,0 +1,28 @@
+clipp-rs runs FFmpeg and ffprobe as separate programs. Both tools are
+built from the unmodified sources in Contents/Resources/MediaSources.
+They are distributed under the GNU General Public License, version 3 or
+later, without any warranty. See FFmpeg-COPYING.GPLv3 for the full terms.
+
+FFmpeg 9.1 is copyright the FFmpeg developers. This software is based in
+part on the work of the Independent JPEG Group. The bundled build makes
+no changes to the IJG files. See FFmpeg-LICENSE.md for details.
+
+These tools statically link the following libraries.
+- x264 r3222 by the x264 developers, GPL version 2 or later.
+- x265 4.4 by MulticoreWare and contributors, GPL version 2 or later.
+- libaom 3.15.3 by the Alliance for Open Media and contributors, BSD
+  2-Clause. See libaom-LICENSE, libaom-PATENTS and the accompanying
+  third-party notices.
+
+Intel builds use NASM 2.16.03 as a build tool. The sources include the
+original copyright and license notices for each component.
+
+To rebuild the tools offline on the same Mac architecture, install the
+Xcode command line tools, CMake 3.16 or newer and pkg-config. From the
+MediaSources directory, run the following command with a writable output
+directory outside the application bundle.
+
+    bash fetch-media-macos.sh --rebuild "$HOME/clipp-media"
+
+The script lists the original download URLs and SHA-256 checksums. The
+output programs are independent of clipp-rs signing and notarization.

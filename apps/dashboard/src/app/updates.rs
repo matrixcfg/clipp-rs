@@ -1,22 +1,13 @@
 use super::App;
 use crate::{Dashboard, UpdateAction, UpdateView, platform::client::Job};
-#[cfg(windows)]
-use anyhow::{Context, Result, bail, ensure};
 use clipp_protocol::{Command, UpdatePhase, UpdateStatus};
-use std::path::Path;
-#[cfg(windows)]
-use std::path::{Component, PathBuf, Prefix};
 
 impl App {
     pub(super) fn show_update(&mut self, ui: &Dashboard, status: UpdateStatus, fresh: bool) {
         if fresh {
             ui.set_update_error("".into());
         }
-        self.update = for_dashboard(
-            status,
-            self.executable.as_deref(),
-            self.registered_directory.as_deref(),
-        );
+        self.update = self.installation.update_status(status);
         ui.set_update(update_view(&self.update));
         self.show_update_preferences(ui);
         if !std::mem::replace(&mut self.checked_on_launch, true) && check_on_launch(&self.update) {
@@ -60,101 +51,6 @@ impl App {
         };
         self.request_update(ui, command);
     }
-
-    #[cfg(windows)]
-    pub(super) fn uninstall(&self, ui: &Dashboard) -> Result<()> {
-        ensure!(self.update.installed, "This copy of clipp-rs is portable");
-        ensure!(
-            !ui.get_update_pending()
-                && !ui.get_update().busy
-                && !clipp_protocol::installation_in_progress(),
-            "Wait for the current update to finish"
-        );
-        let registered = clipp_protocol::installed_directory()
-            .context("Could not verify the registered clipp-rs installation")?;
-        let dashboard = std::env::current_exe()?.canonicalize()?;
-        ensure!(
-            matches_executable(Some(&dashboard), &registered),
-            "Open Settings from the installed copy to uninstall clipp-rs"
-        );
-        let uninstaller = registered.join("Uninstall.exe");
-        let launch_path = setup_path(&uninstaller)?;
-        ensure!(
-            launch_path
-                .symlink_metadata()
-                .is_ok_and(|entry| entry.is_file())
-                && launch_path
-                    .canonicalize()
-                    .is_ok_and(|path| path == uninstaller),
-            "Uninstall.exe is missing from this installation"
-        );
-        std::process::Command::new(launch_path)
-            .spawn()
-            .context("Could not open the clipp-rs uninstaller")?;
-        Ok(())
-    }
-}
-
-#[cfg(windows)]
-fn matches_executable(executable: Option<&Path>, directory: &Path) -> bool {
-    executable.is_some_and(|path| path == directory.join("clipp-dashboard.exe"))
-}
-
-#[cfg(windows)]
-pub(super) fn for_dashboard(
-    mut status: UpdateStatus,
-    executable: Option<&Path>,
-    registered_directory: Option<&Path>,
-) -> UpdateStatus {
-    let engine_directory = status
-        .install_dir
-        .take()
-        .filter(|dir| status.installed && matches_executable(executable, dir));
-    status.can_install &= engine_directory.is_some();
-    status.install_dir = engine_directory.or_else(|| {
-        registered_directory
-            .filter(|dir| matches_executable(executable, dir))
-            .map(Path::to_path_buf)
-    });
-    status.installed = status.install_dir.is_some();
-    if status.installed {
-        status
-    } else {
-        UpdateStatus::default()
-    }
-}
-
-#[cfg(windows)]
-fn setup_path(canonical: &Path) -> Result<PathBuf> {
-    let mut components = canonical.components();
-    let Some(Component::Prefix(prefix)) = components.next() else {
-        bail!("The installed location could not be verified");
-    };
-    let Prefix::VerbatimDisk(drive) = prefix.kind() else {
-        bail!("The installed location must be on a local drive");
-    };
-    // The NSIS uninstaller compares its directory with the registered DOS path.
-    Ok(PathBuf::from(format!("{}:", char::from(drive))).join(components.as_path()))
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn for_dashboard(
-    mut status: UpdateStatus,
-    _executable: Option<&Path>,
-    registered: Option<&Path>,
-) -> UpdateStatus {
-    let Some(location) = registered else {
-        return UpdateStatus::default();
-    };
-    if status.install_dir.as_deref() != Some(location) {
-        return UpdateStatus {
-            installed: true,
-            install_dir: Some(location.to_owned()),
-            ..UpdateStatus::default()
-        };
-    }
-    status.installed = true;
-    status
 }
 
 fn check_on_launch(status: &UpdateStatus) -> bool {
@@ -173,10 +69,7 @@ pub(super) fn update_view(status: &UpdateStatus) -> UpdateView {
         Phase::Checking | Phase::Downloading | Phase::Installing
     );
     let version = status.version.as_deref();
-    #[cfg(windows)]
-    let package_installer = false;
-    #[cfg(target_os = "linux")]
-    let package_installer = status.install_dir.as_deref() == Some(Path::new("/usr/lib/clipp-rs"));
+    let package_installer = crate::platform::uses_package_installer(status);
     let label = match status.phase {
         Phase::Idle if !status.installed => "Portable build · update manually".into(),
         Phase::Idle if !status.can_install => "Update checking is unavailable".into(),
@@ -310,16 +203,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
-    fn setup_receives_a_local_drive_path() {
-        assert_eq!(
-            setup_path(Path::new(r"\\?\D:\My apps\clipp-rs\Uninstall.exe")).unwrap(),
-            Path::new(r"D:\My apps\clipp-rs\Uninstall.exe")
-        );
-        assert!(setup_path(Path::new(r"\\?\UNC\server\share\Uninstall.exe")).is_err());
-    }
-
-    #[test]
     fn launch_check_skips_active_updates_and_preserves_offers() {
         let mut status = UpdateStatus::default();
         assert!(!check_on_launch(&status));
@@ -337,21 +220,49 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
-    fn verified_local_installation_still_exposes_uninstall_without_engine_status() {
-        let directory = Path::new(r"\\?\D:\My apps\clipp-rs");
-        let executable = directory.join("clipp-dashboard.exe");
-        assert!(matches_executable(Some(executable.as_path()), directory));
-        assert!(!matches_executable(
-            Some(directory.join("clipp-portable.exe").as_path()),
-            directory
+    #[cfg(unix)]
+    fn read_only_install_shows_guidance_without_enabling_update_actions() {
+        let installation = crate::platform::installation::Installation::new(Some(
+            "/Volumes/Clips/clipp-rs.app".into(),
         ));
-        let status = for_dashboard(UpdateStatus::default(), Some(&executable), Some(directory));
-        assert!(status.installed && !status.can_install);
-        assert_eq!(status.install_dir.as_deref(), Some(directory));
-        let copied = Path::new(r"\\?\D:\Portable\clipp-dashboard.exe");
-        let status = for_dashboard(UpdateStatus::default(), Some(copied), Some(directory));
-        assert!(!status.installed && !status.can_install);
+        let reason = "Copy clipp-rs to your Applications folder before updating";
+        let unavailable = UpdateStatus {
+            message: reason.into(),
+            ..Default::default()
+        };
+        let status = installation.update_status(unavailable);
+        let view = update_view(&status);
+        assert_eq!(view.details, reason);
+        assert!(view.installed && !view.enabled);
+        assert!(view.action == UpdateAction::None);
+        assert!(!check_on_launch(&status));
+
+        let other = UpdateStatus {
+            installed: true,
+            install_dir: Some("/Applications/clipp-rs.app".into()),
+            can_install: true,
+            phase: UpdatePhase::Ready,
+            version: Some("0.2.0".into()),
+            message: "Ready to install".into(),
+            ..Default::default()
+        };
+        let view = update_view(&installation.update_status(other));
+        assert!(view.details.is_empty() && view.version.is_empty());
+        assert!(!view.enabled && view.action == UpdateAction::None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_debian_opens_the_system_package_installer() {
+        use clipp_protocol::installation::Package;
+        let mut status = UpdateStatus {
+            phase: UpdatePhase::Ready,
+            install_dir: Some(Package::Debian.location()),
+            ..Default::default()
+        };
+        assert_eq!(update_view(&status).action_label, "Open package installer");
+        status.install_dir = Some("/tmp/clipp-rs.AppImage".into());
+        assert_eq!(update_view(&status).action_label, "Install and restart");
     }
 
     #[test]

@@ -78,6 +78,7 @@ pub(super) fn recorded(settings: &Settings) -> Option<RecordedMix> {
 
 /// Feed unity gain only for independently editable sources. Keep hard
 /// zeroes, exclusion, PTT and all gains inside an aggregate track intact.
+#[cfg(any(windows, target_os = "linux"))]
 pub(super) fn isolated_inputs(settings: &Settings) -> (Settings, Vec<f32>) {
     let mut inputs = settings.clone();
     let Some(mix) = recorded(settings) else {
@@ -146,6 +147,7 @@ pub(super) fn audio(settings: &Settings) -> Audio {
     }
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn isolated_capture_preserves_privacy_and_aggregate_levels() {
     use clipp_protocol::{ApplicationAudio, Preferences, RecordingOptions};

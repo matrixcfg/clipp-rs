@@ -1,11 +1,36 @@
 use super::App;
-use crate::{Dashboard, features::library::timestamp, platform::player::Player};
+use crate::{Dashboard, Store, features::library::timestamp, platform::player::Player};
 use anyhow::Result;
 use slint::{ComponentHandle, TimerMode};
 use std::time::Duration;
 
 #[cfg(test)]
 mod tests;
+
+// Both player windows update their own audio state. Only the dashboard persists it.
+impl Player {
+    pub(super) fn change_volume(&self, store: &Store, volume: u8) -> Result<()> {
+        if store.get_playback_volume() != i32::from(volume) {
+            self.set_volume(volume)?;
+        }
+        if volume > 0 && store.get_muted() {
+            self.set_muted(false)?;
+            store.set_muted(false);
+        }
+        store.set_playback_volume(i32::from(volume));
+        Ok(())
+    }
+
+    pub(super) fn toggle_mute(&self, store: &Store, last_audible: u8) -> Result<()> {
+        if store.get_playback_volume() == 0 {
+            return self.change_volume(store, last_audible);
+        }
+        let muted = !store.get_muted();
+        self.set_muted(muted)?;
+        store.set_muted(muted);
+        Ok(())
+    }
+}
 
 impl App {
     pub(super) fn start_player(
@@ -119,17 +144,7 @@ impl App {
     pub(super) fn change_playback_volume(&mut self, ui: &Dashboard, volume: i32) {
         let volume = volume.clamp(0, 100) as u8;
         let store = ui.global::<crate::Store>();
-        self.with_player(ui, |player| {
-            if store.get_playback_volume() != i32::from(volume) {
-                player.set_volume(volume)?;
-            }
-            if volume > 0 && ui.get_muted() {
-                player.set_muted(false)?;
-                ui.set_muted(false);
-            }
-            store.set_playback_volume(i32::from(volume));
-            Ok(())
-        });
+        self.with_player(ui, |player| player.change_volume(&store, volume));
         if volume > 0 && store.get_playback_volume() == i32::from(volume) {
             self.last_audible_volume = volume;
         }
@@ -147,17 +162,13 @@ impl App {
     }
 
     pub(super) fn toggle_playback_mute(&mut self, ui: &Dashboard) {
-        if ui.global::<crate::Store>().get_playback_volume() == 0 {
-            self.change_playback_volume(ui, i32::from(self.last_audible_volume));
+        let store = ui.global::<Store>();
+        let silent = store.get_playback_volume() == 0;
+        let restore = self.last_audible_volume;
+        self.with_player(ui, |player| player.toggle_mute(&store, restore));
+        if silent {
             self.save_playback_volume(ui);
-            return;
         }
-        self.with_player(ui, |player| {
-            let muted = !ui.get_muted();
-            player.set_muted(muted)?;
-            ui.set_muted(muted);
-            Ok(())
-        });
     }
 
     pub(super) fn jump_mark(&mut self, ui: &Dashboard) {

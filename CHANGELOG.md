@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- feat: Record a display, window or game on macOS 15 and later. The Mac preview includes separate downloads for Apple silicon and Intel, menu bar controls, application audio and hardware encoding where available. ([#103](https://github.com/ohne-b/clipp-rs/pull/103))
+- feat: Open the most recent saved clip in a standalone player with an optional global shortcut. ([#208](https://github.com/ohne-b/clipp-rs/pull/208))
+
 ## [v0.1.0-beta.1](https://github.com/ohne-b/clipp-rs/releases/tag/v0.1.0-beta.1) 2026-12-29
 
 - feat: Record and play back clips on Linux with the AppImage or Debian package. ([#83](https://github.com/ohne-b/clipp-rs/pull/83))

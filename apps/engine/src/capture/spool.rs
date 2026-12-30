@@ -34,14 +34,14 @@ pub(super) fn valid_id(s: &str) -> bool {
 }
 const INIT: &str = "init.mp4";
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(super) fn writer_lease(run: &Path) -> Result<fs::File> {
     let file = fs::File::create_new(run.join("writer.lock"))?;
     file.try_lock()?;
     Ok(file)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(super) fn wait_for_writer(run: &Path, deadline: Instant) -> Result<()> {
     use rustix::fs::OFlags;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -480,7 +480,7 @@ impl Job {
         let run_meta = optional_metadata(run)?;
         if let Some(meta) = &run_meta {
             ensure!(meta.is_dir(), "Invalid recording run directory");
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             wait_for_writer(run, _writer_deadline)?;
             if Segments::on_disk(run)? == Segments::Fragmented {
                 segments = Segments::Fragmented;
@@ -1904,7 +1904,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn encoder_holds_the_run_lease_until_it_drains() -> Result<()> {
         let root = tempfile::tempdir()?;
         let run = root.path();

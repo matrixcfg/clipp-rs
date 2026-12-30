@@ -145,6 +145,10 @@ pub(crate) struct GameFinder {
 }
 
 impl GameFinder {
+    pub(crate) fn available() -> bool {
+        true
+    }
+
     pub fn find(
         &mut self,
         offers: &WindowOffers,

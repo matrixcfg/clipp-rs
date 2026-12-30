@@ -1,67 +1,7 @@
-use crate::Settings;
+use crate::{Settings, executable_path};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-#[cfg(windows)]
-use std::path::Prefix;
-use std::path::{Component, Path, PathBuf};
-
-pub fn local_path(path: &Path) -> bool {
-    #[cfg(windows)]
-    if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-    {
-        return false;
-    }
-    path.is_absolute()
-}
-
-pub fn executable_path(path: &Path) -> bool {
-    local_path(path)
-        && !path.components().any(|c| c == Component::ParentDir)
-        && (!cfg!(windows)
-            || path
-                .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("exe")))
-}
-
-#[cfg(windows)]
-pub fn executable_key(path: &Path) -> String {
-    normalized_path(path).to_string_lossy().to_lowercase()
-}
-
-#[cfg(not(windows))]
-pub fn executable_key(path: &Path) -> String {
-    normalized_path(path).to_string_lossy().into_owned()
-}
-
-#[cfg(not(windows))]
-pub fn normalized_path(path: &Path) -> PathBuf {
-    path.components().collect()
-}
-
-#[cfg(windows)]
-pub fn normalized_path(path: &Path) -> PathBuf {
-    let mut key = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => match prefix.kind() {
-                Prefix::VerbatimDisk(letter) | Prefix::Disk(letter) => {
-                    key.push(format!("{}:", letter as char))
-                }
-                _ => key.push(prefix.as_os_str()),
-            },
-            Component::ParentDir
-                if matches!(key.components().next_back(), Some(Component::Normal(_))) =>
-            {
-                key.pop();
-            }
-            Component::ParentDir if !key.has_root() => key.push(".."),
-            Component::ParentDir | Component::CurDir => {}
-            Component::RootDir => key.push(r"\"),
-            Component::Normal(part) => key.push(part),
-        }
-    }
-    key
-}
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -140,16 +80,7 @@ impl GamePreset {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_presets_keep_case_and_reject_relative_paths() {
-        assert_ne!(
-            executable_key(Path::new("/Games/A")),
-            executable_key(Path::new("/games/a"))
-        );
-        assert!(!executable_path(Path::new("games/A")));
-        assert!(!executable_path(Path::new("/games/../A")));
-    }
+
     #[test]
     fn overrides_only_selected_fields() {
         let defaults = Settings {

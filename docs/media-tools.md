@@ -4,6 +4,40 @@
 same absolute directory on `PATH`. Playback and PipeWire capture use GStreamer.
 See the [Linux guide](linux.md) for runtime packages.
 
+## Mac media tools
+
+Run [fetch-media-macos.sh](../scripts/fetch-media-macos.sh) on a native
+Mac to populate `target/media`. It selects the architecture with `uname -m`,
+checks each SHA-256 digest, inspects Mach-O slices and linked libraries, and
+requires the encoders, bitstream and audio/video filters used by the recorder.
+The app launches only its packaged tools under `Contents/MacOS`.
+
+Both architectures build FFmpeg 9.1 with static x264, x265 and libaom
+libraries from verified source archives. The Intel build also builds NASM
+for SIMD assembly. The script disables automatic discovery of optional
+libraries and checks 10-bit HEVC and AV1 by encoding and decoding test
+frames. On subsequent runs it checks the recipe, architecture, toolchain
+and binary hashes before reusing local builds.
+
+The app includes [notices](../packaging/macos/FFmpeg.txt) and configuration
+output in `Contents/Resources/FFmpeg.txt`. The unmodified sources, licenses
+and build recipe are in `Contents/Resources/MediaSources`. To rebuild without
+downloading dependencies, open Terminal in that directory on the same
+architecture. Use the [Mac developer prerequisites](CONTRIBUTING.md#macos)
+and a writable output directory outside the application.
+
+```sh
+bash fetch-media-macos.sh --rebuild "$HOME/clipp-media"
+```
+
+[ScreenCaptureKit](architecture.md#macos) provides video, system audio and
+microphone samples. VideoToolbox can encode H.264 and HEVC. The software
+path sends NV12 or P010 planes to libx264, libx265 or libaom-av1. The
+recorder marks SDR as BT.709 and HDR as BT.2020 with PQ transfer. AV1
+capture uses software on both architectures. FFmpeg muxes the replay
+segments, filters and mixes 48 kHz audio, and produces edited exports.
+The [Mac guide](macos.md) covers controls, permissions and device limits.
+
 ## Windows media tools
 
 clipp-rs runs its frame clock in a private worker mode of the same engine executable. It loads the local clipp-media.dll adapter and shared FFmpeg libraries only inside the capture worker. File probing and export use the independent FFmpeg command-line tools. Each portable build places `media/ffmpeg.exe`, `media/ffprobe.exe` and the upstream `media/LICENSE` beside the engine. A source build also checks `target/media` in the checkout.

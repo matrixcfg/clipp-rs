@@ -27,7 +27,7 @@ export struct Shortcuts {
     alternate: string, alternate-seconds: int,
     third: string, third-seconds: int,
     fourth: string, fourth-seconds: int,
-    copy-key: string,
+    copy-key: string, preview: string,
     session: string, bookmark: string, screenshot: string,
 }
 export enum UpdateAction { none, download, cancel, install }
@@ -52,6 +52,9 @@ export global Store {
     in property <bool> has-quit-action;
     in property <bool> has-uninstaller;
     in property <bool> has-push-to-talk;
+    in property <string> right-alt-name: "right Alt";
+    in property <string> shortcut-help: "Select a shortcut and press a letter, digit or function key (except F12). You can hold Ctrl, Alt, Shift or Win. Esc cancels recording. Clear a shortcut to turn it off. Changes apply immediately.";
+    in property <string> hdr-help: "Use HDR with an HDR source and Windows HDR enabled. Playback requires a compatible decoder and display.";
     in property <string> decoder-name;
     in property <string> manual-update-help;
     in property <bool> portal-capture;
@@ -103,11 +106,14 @@ export global Store {
     in-out property <int> budget-index;
     in-out property <int> retention-index: -1;
     in property <[string]> playing-apps: ["Choose a running app"];
+    in property <string> audio-apps-label: "Apps playing sound";
+    in property <string> capture-access-help;
     in-out property <bool> include-game-audio;
     in-out property <float> game-volume: 100;
     in property <string> storage-warning;
     callback add-playing-app(int);
     callback refresh-sources;
+    callback refresh-capture-sources;
     in-out property <int> talk-index;
     in property <bool> testing-mic;
     in property <int> meter-level;
@@ -158,6 +164,7 @@ export global Store {
     in property <bool> connected;
     in property <bool> connecting;
     in property <bool> has-screenshot-support;
+    in property <bool> has-quick-preview;
 
     // Library
     in property <image> fallback-game-icon: @image-url("../../../../assets/icons/device-gamepad.svg");

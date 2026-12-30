@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(windows)]
 mod windows;
 use super::{GameKey, icon_path, identify};
@@ -28,7 +30,9 @@ pub(in crate::capture) struct Detector {
     desktop: windows::Desktop,
     #[cfg(target_os = "linux")]
     desktop: linux::Desktop,
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "macos")]
+    desktop: macos::Desktop,
+    #[cfg(unix)]
     reset_presence: bool,
     cache: VecDeque<(PathBuf, Instant, Option<Game>)>,
     sample: Option<(Selector, Instant, Option<PathBuf>)>,
@@ -43,7 +47,7 @@ impl Detector {
             discard_lookup: false,
             revision: 0,
             desktop: Default::default(),
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             reset_presence: false,
             cache: VecDeque::new(),
             sample: None,
@@ -72,6 +76,13 @@ impl Detector {
         self.sample = None;
         // A result started before the registration must never repopulate the cache.
         self.discard_lookup = self.lookup.is_some();
+    }
+
+    #[cfg(unix)]
+    pub fn status_game(&mut self, selector: Option<Selector>) -> Option<(PathBuf, Game)> {
+        let exe = self.sample(selector?)?;
+        let game = self.game(Some(&exe))?.clone();
+        Some((exe, game))
     }
 
     pub fn sample(&mut self, selector: Selector) -> Option<PathBuf> {
@@ -113,12 +124,7 @@ impl Detector {
             if let Ok(job) = thread::Builder::new()
                 .name("game metadata".into())
                 .spawn(move || {
-                    let (name, store) = identify(&root, &path).or_else(|| {
-                        let name = custom?;
-                        #[cfg(windows)]
-                        let _ = super::icon::cache(&root, &name, &path);
-                        Some((name, None))
-                    })?;
+                    let (name, store) = identify(&root, &path, custom)?;
                     let icon = icon_path(&root, &name);
                     Some(Game {
                         key: GameKey {

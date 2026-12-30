@@ -24,6 +24,7 @@ pub(crate) fn replay_policy() -> super::ReplayPolicy {
     super::ReplayPolicy {
         pause_on_source_loss: false,
         requires_grant: false,
+        retain_input_selection: false,
     }
 }
 
@@ -45,7 +46,12 @@ pub(super) fn sources(
     })
 }
 
-pub(super) fn prepare(tools: &Path, selector: Selector, settings: &Settings) -> Result<Selector> {
+pub(super) fn prepare(
+    tools: &Path,
+    selector: Selector,
+    settings: &Settings,
+    _selected: Option<&Binding>,
+) -> Result<Selector> {
     ensure!(
         settings.desktop_audio != clipp_protocol::APPLICATION_AUDIO
             || desktop::build_number()? >= 20348,

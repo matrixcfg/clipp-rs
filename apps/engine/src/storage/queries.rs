@@ -2,7 +2,11 @@ use super::{Library, checked, files::valid_media_name};
 use clipp_protocol::{Clip, media::read_limited};
 use rusqlite::{OptionalExtension, Row, params};
 use serde::Deserialize;
-use std::{fs::File, io, path::Path};
+use std::{
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+};
 
 const COLUMNS: &str = "id, title, filename, kind, duration_ms, created_ms, bytes, trashed, game, EXISTS(SELECT 1 FROM favorites WHERE clip_id=clips.id)";
 pub(super) const MAX_RETURNED_BOOKMARKS: usize = 4096;
@@ -41,6 +45,31 @@ impl Library {
             },
         ))
     }
+
+    pub fn latest_clip(&self) -> Result<Option<PathBuf>, String> {
+        // Validate the directory but keep the same playback path as detail() on Windows.
+        self.managed_dir("media")?;
+        let media = self.root.join("media");
+        let mut query = checked(self.db.prepare(
+            "SELECT id, filename FROM clips WHERE trashed=0 AND ready=1 AND kind='clip'
+             ORDER BY created_ms DESC, id DESC",
+        ))?;
+        let mut rows = checked(query.query([]))?;
+        while let Some(row) = checked(rows.next())? {
+            let id: String = checked(row.get(0))?;
+            let filename: String = checked(row.get(1))?;
+            if valid_media_name(&id, &filename)
+                && (id.starts_with("Clip-") || id.starts_with("Edit-"))
+            {
+                let path = media.join(filename);
+                if path.symlink_metadata().is_ok_and(|entry| entry.is_file()) {
+                    return Ok(Some(path));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub fn list(&self, trashed: bool, offset: u32, limit: u32) -> Result<Vec<Clip>, String> {
         let mut query = checked(self.db.prepare(&format!(
             "SELECT {COLUMNS} FROM clips WHERE ready=1 AND trashed BETWEEN ?1 AND ?2 AND kind!='screenshot'

@@ -1,4 +1,4 @@
-use super::{Dashboard, OverlayCutout, Surface, hwnd};
+use super::{OverlayCutout, PlaybackView, Surface, hwnd};
 use anyhow::{Result, ensure};
 use windows::{
     Win32::{
@@ -71,7 +71,12 @@ fn rim(width: i32, height: i32, radius: f32, color: slint::Color) -> Vec<[u8; 4]
 }
 
 // A click-through sibling above the native video. No per-frame work.
-pub(super) fn create(ui: &Dashboard, panel: OverlayCutout, x: i32, y: i32) -> Result<Surface> {
+pub(super) fn create(
+    ui: &impl PlaybackView,
+    panel: OverlayCutout,
+    x: i32,
+    y: i32,
+) -> Result<Surface> {
     let r = panel.bounds;
     let (width, height) = (r.right - r.left, r.bottom - r.top);
     ensure!(
@@ -82,7 +87,7 @@ pub(super) fn create(ui: &Dashboard, panel: OverlayCutout, x: i32, y: i32) -> Re
         width,
         height,
         panel.diameter as f32 / 2.,
-        ui.get_player_surface().color(),
+        ui.theme().get_surface(),
     );
     let parent = hwnd(ui)?;
     unsafe {

@@ -14,6 +14,14 @@ use windows_sys::Win32::{
 const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\clipp-rs";
 const STAMP: &str = ".clipp-rs-install.ini";
 
+pub fn dashboard_command() -> Result<std::process::Command> {
+    use std::{os::windows::process::CommandExt, process::Command};
+    let exe = std::env::current_exe()?.with_file_name("clipp-dashboard.exe");
+    let mut command = Command::new(exe);
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    Ok(command)
+}
+
 fn stamp_value(path: &Path, field: &str) -> Result<OsString> {
     let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let field: Vec<u16> = field.encode_utf16().chain([0]).collect();

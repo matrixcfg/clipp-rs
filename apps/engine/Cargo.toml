@@ -36,9 +36,14 @@ gst-app = { package = "gstreamer-app", version = "0.24" }
 gst-video = { package = "gstreamer-video", version = "0.24" }
 ksni = { version = "0.3", features = ["blocking"] }
 libpulse-binding = "2.30"
-rustix = { version = "1", features = ["fs", "process"] }
 x11rb = { version = "0.13.2", features = ["randr", "xfixes", "composite"] }
 xkeysym = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 cpal = "0.15.3"
@@ -73,6 +78,7 @@ windows-sys = { workspace = true, features = [
 wasapi = "0.28"
 
 [build-dependencies]
+cc = "1"
 embed-resource.workspace = true
 
 [dev-dependencies]

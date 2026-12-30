@@ -1,18 +1,23 @@
-pub(crate) mod dialogs;
+pub(crate) mod diagnostics;
 pub(crate) mod drag;
-pub(crate) mod frame;
-mod instance;
 pub(crate) mod microphone;
 pub(crate) mod player;
-pub(crate) mod preview;
-mod shortcuts;
 
 use clipp_protocol::VideoFormat;
 use slint::ComponentHandle;
 
+pub(crate) const REQUIRE_WINDOW_SELECTION: bool = false;
 pub(crate) const ENCODERS: [&str; 4] = ["auto", "software", "nvenc", "vaapi"];
 pub(crate) const FORMATS: [VideoFormat; 3] =
     [VideoFormat::H264, VideoFormat::Hevc, VideoFormat::Av1];
+
+pub(crate) fn reduced_motion() -> bool {
+    false
+}
+
+pub(crate) fn uses_package_installer(status: &clipp_protocol::UpdateStatus) -> bool {
+    status.install_dir.as_ref() == Some(&clipp_protocol::installation::Package::Debian.location())
+}
 
 pub(crate) fn configure(ui: &crate::Dashboard) {
     let store = ui.global::<crate::Store>();

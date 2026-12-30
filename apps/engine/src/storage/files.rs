@@ -1,13 +1,33 @@
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(unix)]
+use unix as platform;
+#[cfg(windows)]
+use windows as platform;
+
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind},
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 static FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn data_root() -> anyhow::Result<PathBuf> {
+    let scope = clipp_protocol::scope()?;
+    let base = platform::data_dir()?;
+    Ok(if scope == "app" {
+        base.join("clipp-rs")
+    } else {
+        base.join("clipp-rs-tests").join(scope)
+    })
+}
 
 pub(super) fn recording_name(filename: &str) -> Option<(&str, &str)> {
     let id = filename.strip_suffix(".mp4")?;

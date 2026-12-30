@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.github.ohne-b.clipp-rs.engine</string>
+    <key>CFBundleName</key>
+    <string>clipp-rs recorder</string>
+    <key>CFBundleExecutable</key>
+    <string>clipp-engine</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Record the display, window or game you choose for clips, sessions and screenshots.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Include audio from the system or selected applications in your recordings.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Include your voice in recordings or test the selected microphone.</string>
+</dict>
+</plist>

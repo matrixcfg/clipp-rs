@@ -3,10 +3,12 @@ pub use artwork::{artwork_path, icon_path};
 pub mod media;
 pub mod mixer;
 mod model;
+#[cfg_attr(unix, path = "paths/unix.rs")]
+#[cfg_attr(windows, path = "paths/windows.rs")]
+mod paths;
+pub use paths::{executable_key, executable_path, local_path, normalized_path};
 mod presets;
-pub use presets::{
-    GameMode, GamePreset, executable_key, executable_path, local_path, normalized_path,
-};
+pub use presets::{GameMode, GamePreset};
 mod pipe;
 mod quality;
 pub use quality::{AudioBitrate, Encoding, VideoFormat};
@@ -17,7 +19,7 @@ pub use model::{
     Choice, Clip, ClipEdit, Command, EditAudio, EditOutput, GAME_PAGE_SIZE, GameSummary, Page,
     Quality, RenderState, RenderStatus, Sources, Status, TrashAction, UpdatePhase, UpdateStatus,
 };
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub use pipe::runtime_dir;
 pub use pipe::{cancel_render, request, scope, serve};
 #[cfg(windows)]
@@ -32,7 +34,23 @@ pub const MAX_FRAME: usize = 256 * 1024;
 pub const MAX_FILTER_GAMES: usize = 128;
 pub const MAX_EDIT_TITLE_CHARS: usize = 120;
 pub const APPLICATION_AUDIO: &str = "clipp:apps";
+pub const MACOS_LOGIN_APPROVAL_NOTICE: &str =
+    "Allow clipp-rs in System Settings → General → Login Items & Extensions";
 pub const VERSION: u16 = 1;
+
+/// One activation on the private pipe from the recorder to its preview window.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct ClipPreview {
+    pub path: std::path::PathBuf,
+    pub theme: AppTheme,
+    pub muted: bool,
+    pub volume: u8,
+    /// Optional focus grant from the desktop's GlobalShortcuts portal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activation_token: Option<String>,
+}
+
 #[cfg_attr(windows, path = "installation/windows.rs")]
 #[cfg_attr(target_os = "linux", path = "installation/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "installation/macos.rs")]
 pub mod installation;

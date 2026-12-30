@@ -5,12 +5,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Linux may need a screen sharing grant, a first frame and encoder startup
+// Unix recorders may need a sharing grant, a first frame and encoder startup
 // before the recorder opens its command socket. Allow the same time as Configure.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(windows)]
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(in crate::platform) fn start_recorder() -> Result<std::process::Child> {
+    clipp_protocol::installation::engine_command()?
+        .arg("--background")
+        .spawn()
+        .context("Start the recorder")
+}
 
 pub(super) fn connect(closing: &Receiver<()>) -> Result<Status> {
     if let Ok(status) = super::status() {
@@ -20,10 +27,7 @@ pub(super) fn connect(closing: &Receiver<()>) -> Result<Status> {
         !clipp_protocol::installation_in_progress(),
         "clipp-rs is installing an update"
     );
-    let mut child = clipp_protocol::installation::engine_command()?
-        .arg("--background")
-        .spawn()
-        .context("Start the recorder")?;
+    let mut child = start_recorder()?;
     wait_for_recorder(closing, STARTUP_TIMEOUT, || {
         if let Ok(status) = super::status() {
             return Ok(Some(status));

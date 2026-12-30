@@ -54,6 +54,12 @@ fn test_dashboard() -> anyhow::Result<Dashboard> {
 fn test_dashboard_with_clock(
     clock: impl Fn() -> std::time::Duration + 'static,
 ) -> anyhow::Result<Dashboard> {
+    test_platform(clock)?;
+    Ok(Dashboard::new()?)
+}
+
+#[cfg(test)]
+fn test_platform(clock: impl Fn() -> std::time::Duration + 'static) -> anyhow::Result<()> {
     use slint::platform::{
         Platform, PlatformError, WindowAdapter,
         software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
@@ -73,7 +79,7 @@ fn test_dashboard_with_clock(
     }
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(Headless(window, Box::new(clock))))?;
-    Ok(Dashboard::new()?)
+    Ok(())
 }
 
 #[cfg(test)]

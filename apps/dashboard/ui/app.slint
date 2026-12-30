@@ -16,6 +16,7 @@ import { Settings } from "features/settings.slint";
 import { RecorderMenu } from "features/recorder-menu.slint";
 
 export { Theme } from "shared/tokens.slint";
+export { QuickPreview } from "features/quick-preview.slint";
 export { AppPage, AudioApp, ClipCard, ClipGroup, PresetField, PresetGroup, PresetItem, SettingsSection, Shortcuts, Store, UpdateAction, UpdateView } from "shared/models.slint";
 
 export component Dashboard inherits Window {
@@ -43,7 +44,6 @@ export component Dashboard inherits Window {
     callback refresh-player;
     changed page => { root.recorder-menu-open = false; Store.selected-ids = []; }
     changed immersive => { root.recorder-menu-open = false; }
-    out property <brush> player-surface: Theme.surface;
     private property <VideoOverlay> fullscreen-overlay;
     private property <VideoOverlay> volume-overlay;
     out property <VideoOverlay> player-volume-overlay: {
@@ -191,7 +191,6 @@ export component Dashboard inherits Window {
     in-out property shortcut-draft <=> Store.shortcut-draft;
     in property capture-row <=> Store.capture-row;
     in property shortcuts-pending <=> Store.shortcuts-pending;
-    callback refresh-sources;
     callback check-for-updates;
     callback set-auto-check(bool);
     callback set-prereleases(bool);
@@ -209,7 +208,7 @@ export component Dashboard inherits Window {
         capture-source: root.source-name;
         visible: !root.immersive;
         x: 0px; y: 0px; width: root.width; height: root.caption-height;
-        show-recorder => { root.refresh-sources(); root.recorder-menu-open = true; quick.focus(); }
+        show-recorder => { Store.refresh-sources(); root.recorder-menu-open = true; quick.focus(); }
     }
     rail := Navigation {
         visible: !root.immersive;
@@ -239,7 +238,6 @@ export component Dashboard inherits Window {
                 spacing: 0px;
                 if root.page == AppPage.settings && !root.shortcuts-page && !root.player-open: SectionHeader {
                     height: root.section-height;
-                    refresh-sources => { root.refresh-sources(); }
                 }
                 if root.player-open: Player {
                     overlay-changed(bounds) => { root.fullscreen-overlay = bounds; }

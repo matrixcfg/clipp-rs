@@ -1,9 +1,3 @@
-#[cfg(windows)]
-mod system;
-#[cfg(target_os = "linux")]
-#[path = "diagnostics/linux.rs"]
-mod system;
-
 use crate::{Dashboard, Store};
 use clipp_protocol::{AUTO_GAME, Settings, Status};
 use serde_json::Value;
@@ -26,7 +20,7 @@ pub(crate) fn attach(ui: &Dashboard) {
             .name("diagnostics".into())
             .spawn(move || {
                 let mut report = format!("clipp-rs {}\n{}", env!("CARGO_PKG_VERSION"), snapshot());
-                system::append_to(&mut report);
+                crate::platform::diagnostics::append_to(&mut report);
                 let _ = target.upgrade_in_event_loop(move |ui| {
                     let store = ui.global::<Store>();
                     store.set_diagnostics_busy(false);
@@ -103,7 +97,9 @@ fn recorder(settings: &Settings, capture: &Value) -> String {
         }
     }
     if active {
-        if let Some(name @ ("nvenc" | "software" | "amf" | "qsv")) = capture["encoder"].as_str() {
+        if let Some(name @ ("nvenc" | "software" | "amf" | "qsv" | "videotoolbox" | "vaapi")) =
+            capture["encoder"].as_str()
+        {
             let _ = writeln!(report, "Active encoder: {name}");
         }
         if capture["source_stalled"] == true {

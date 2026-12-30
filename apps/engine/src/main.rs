@@ -23,6 +23,10 @@ fn run() -> Result<()> {
         if first == "--update-public-key" && args.len() == 1 {
             return updates::print_public_key();
         }
+        #[cfg(target_os = "macos")]
+        if first == "--check-application" && args.len() == 1 {
+            return tray::check_application();
+        }
         #[cfg(windows)]
         if first == "--update-helper" && args.len() == 3 {
             return updates::run_helper(
@@ -42,6 +46,11 @@ fn run() -> Result<()> {
             "Unknown engine arguments"
         );
     }
+    #[cfg(target_os = "macos")]
+    {
+        tray::run(runtime::run)
+    }
+    #[cfg(not(target_os = "macos"))]
     runtime::run()
 }
 
@@ -55,6 +64,7 @@ fn main() {
                 || s == "--capture-worker"
                 || s == "--update-helper"
                 || s == "--update-public-key"
+                || s == "--check-application"
         }) && let Ok(root) = storage::data_root()
         {
             let _ = fs::write(root.join("startup-error.txt"), text);

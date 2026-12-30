@@ -15,8 +15,8 @@ struct Defaults {
 }
 
 #[derive(Default)]
-pub(in crate::capture::linux) struct Inputs {
-    pub(in crate::capture::linux) game: super::Game,
+pub(in crate::capture) struct Inputs {
+    pub(in crate::capture) game: super::Game,
     pub(super) output: Option<Source>,
     pub(super) microphone: Option<Source>,
 }

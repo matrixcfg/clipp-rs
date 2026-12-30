@@ -191,6 +191,10 @@ export component Settings inherits Rectangle {
                 text: "When recording starts, your desktop asks which source to share. It may remember a display selection.";
                 color: Theme.muted; font-size: 12px; wrap: word-wrap;
             }
+            if root.capture && Store.capture-access-help != "": Text {
+                text: Store.capture-access-help;
+                color: Theme.muted; font-size: 12px; wrap: word-wrap;
+            }
             if root.audio: AudioSettings {}
             if root.quality: GroupLabel { text: "VIDEO AND REPLAY"; }
             if root.quality: SettingsGroup {
@@ -220,7 +224,7 @@ export component Settings inherits Rectangle {
             }
             if root.quality && Store.has-encoding && Store.format-index > 0: Text {
                 text: Store.format-index >= 3
-                    ? "Use HDR with an HDR source and Windows HDR enabled. Playback requires a compatible decoder and display."
+                    ? Store.hdr-help
                     : "Playback requires a compatible " + Store.decoder-name + " decoder. Choose H.264 for wider compatibility.";
                 color: Theme.muted; font-size: 12px; wrap: word-wrap;
             }

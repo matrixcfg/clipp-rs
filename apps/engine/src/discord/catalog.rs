@@ -88,7 +88,7 @@ fn entries(bytes: &[u8]) -> Result<Vec<Entry>> {
                 && sku.id.len() <= 128
         });
         entry.executables.retain(|exe| {
-            (exe.os == "win32" || (cfg!(target_os = "linux") && exe.os == "linux"))
+            super::platform::CATALOG_PLATFORMS.contains(&exe.os.as_str())
                 && !exe.is_launcher
                 && exe.name.len() <= 512
         });
@@ -277,6 +277,12 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const ROCKET_LEAGUE_EXE: &str = if cfg!(target_os = "macos") {
+        "rocketleague"
+    } else {
+        "rocketleague.exe"
+    };
+
     fn example() -> serde_json::Value {
         json!({
             "id":"356877880938070016","name":"Rocket League",
@@ -285,7 +291,10 @@ mod tests {
                 {"distributor":"epic","id":"9773AA1AA54F4F7B80E44BEF04986CEA"}],
             "executables":[{"os":"win32","name":"Binaries/Win64/RocketLeague.exe"},
                 {"os":"win32","name":"start.exe","is_launcher":true},
-                {"os":"darwin","name":"other.exe"}]
+                {"os":"linux","name":"Binaries/Linux/RocketLeague.x86_64"},
+                {"os":"darwin","name":"RocketLeague.app/Contents/MacOS/RocketLeague"},
+                {"os":"darwin","name":"start.exe","is_launcher":true},
+                {"os":"unsupported","name":"other.exe"}]
         })
     }
 
@@ -305,7 +314,9 @@ mod tests {
         let game = catalog.lookup(&steam).unwrap();
         assert_eq!(game.name, "Rocket League");
         assert_eq!(Some(game), catalog.lookup(&epic));
-        assert_eq!(Some(game), catalog.lookup(&key(None, "rocketleague.exe")));
+        assert_eq!(Some(game), catalog.lookup(&key(None, ROCKET_LEAGUE_EXE)));
+        #[cfg(target_os = "macos")]
+        assert!(catalog.lookup(&key(None, "rocketleague.exe")).is_none());
         assert!(
             game.image
                 .as_ref()
@@ -331,6 +342,10 @@ mod tests {
         let (catalog, wait) = read_cache(&path).unwrap();
         assert!(wait > RETRY);
         check_rocket_league(&catalog);
+        assert_eq!(
+            catalog.lookup(&key(None, "rocketleague.x86_64")).is_some(),
+            cfg!(target_os = "linux")
+        );
         assert!(catalog.lookup(&key(None, "start.exe")).is_none());
         assert!(catalog.lookup(&key(None, "other.exe")).is_none());
         assert_eq!(
@@ -393,7 +408,7 @@ mod tests {
                 .unwrap();
         assert!(catalog.lookup(&key(None, "rocketleague.exe")).is_none());
         let matched = catalog
-            .lookup(&key(Some(StoreId::Steam(12)), "rocketleague.exe"))
+            .lookup(&key(Some(StoreId::Steam(12)), ROCKET_LEAGUE_EXE))
             .unwrap();
         assert_eq!(matched.name, "Another game");
         assert!(matched.image.is_none());

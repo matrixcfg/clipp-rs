@@ -56,7 +56,7 @@ fn recording(root: &Path, time: f64) -> Result<Capture> {
         closed: 4,
         retain: 30,
         disk_check: Instant::now(),
-        audio_game_check: None,
+        audio_game: crate::capture::game_audio::GameAudio::new(&Settings::default()),
         last_frame: 0,
         last_frame_at: Instant::now(),
     });

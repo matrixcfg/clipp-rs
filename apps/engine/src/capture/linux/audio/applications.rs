@@ -323,15 +323,16 @@ fn game_precedes_selected_wine_program_and_its_parent() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let loader = dir.path().join("wine64-preloader");
     let game = dir.path().join("Game.exe");
-    fs::copy("/bin/cat", &loader)?;
+    // A multicall cat can refuse to run under a different executable name.
+    fs::copy("/bin/sh", &loader)?;
     fs::write(&game, [])?;
     let mut child = Command::new(loader)
         .arg0(format!("Z:{}", game.display()))
+        .args(["-c", "printf x; read -r line"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
-    // Wait for cat to run before reading the Wine command line from /proc.
-    child.stdin.as_mut().unwrap().write_all(b"x")?;
+    // Wait for the child before reading the Wine command line from /proc.
     child.stdout.as_mut().unwrap().read_exact(&mut [0])?;
     let mut selection = Selection {
         prefs: Preferences {

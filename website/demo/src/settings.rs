@@ -85,6 +85,7 @@ pub fn connect(ui: &Dashboard) {
     ]));
     ui.set_system_index(1);
     store.set_has_screenshot_support(true);
+    store.set_has_quick_preview(true);
     store.set_has_recording_options(true);
     store.set_has_preferences(true);
     store.set_has_replay_options(true);
@@ -158,7 +159,7 @@ pub fn connect(ui: &Dashboard) {
     ui.on_toggle_session(unavailable());
     ui.on_save_clip(unavailable());
     ui.on_take_screenshot(unavailable());
-    ui.on_refresh_sources(unavailable());
+    store.on_refresh_capture_sources(unavailable());
     store.on_refresh_sources(unavailable());
     store.on_choose_folder(unavailable());
     store.on_test_mic(unavailable());

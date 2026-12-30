@@ -1,17 +1,42 @@
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(target_os = "linux")]
-pub(crate) use linux::{Tray, recording_sound, spawn};
-#[cfg(windows)]
-pub(crate) use windows::recording_sound;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(windows)]
 mod windows;
+
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
 #[cfg(windows)]
-pub(crate) use windows::Tray;
-#[cfg(windows)]
-pub use windows::spawn;
+use windows as platform;
+
+#[cfg(unix)]
+pub(crate) use platform::autostart;
+pub(crate) use platform::{Tray, recording_sound, spawn};
+#[cfg(target_os = "macos")]
+pub(crate) use platform::{check_application, run, talk_events};
 
 use anyhow::{Context, Result, bail, ensure};
+use clipp_protocol::Settings;
+
+struct ShortcutRules {
+    partial_registration: bool,
+    last_function: u8,
+    help: &'static str,
+    aliases: &'static [(&'static str, &'static str)],
+}
+
+#[cfg(target_os = "macos")]
+use macos::SHORTCUTS;
+#[cfg(not(target_os = "macos"))]
+const SHORTCUTS: ShortcutRules = ShortcutRules {
+    partial_registration: cfg!(windows),
+    last_function: 24,
+    help: "Use Ctrl, Alt, Shift or Win with a letter, digit or F-key (F12 is reserved)",
+    aliases: &[],
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Trigger {
@@ -27,8 +52,8 @@ pub(crate) struct Chord {
     trigger: Trigger,
 }
 
-// Replay, session, bookmark, shared replay/bookmark, screenshot, three alternate replays, clip and copy.
-const SLOT_COUNT: usize = 9;
+// Replay, session, bookmark, shared replay/bookmark, screenshot, three alternate replays, clip and copy, preview.
+const SLOT_COUNT: usize = 10;
 type Keys = [Option<Chord>; SLOT_COUNT];
 
 fn chord(s: &str) -> Result<Option<Chord>> {
@@ -39,7 +64,12 @@ fn chord(s: &str) -> Result<Option<Chord>> {
     let mut key = None;
     for part in s.split('+') {
         let part = part.trim().to_ascii_uppercase();
-        let modifier = match part.as_str() {
+        let part = SHORTCUTS
+            .aliases
+            .iter()
+            .find_map(|&(name, alias)| (name == part).then_some(alias))
+            .unwrap_or(&part);
+        let modifier = match part {
             "CTRL" | "CONTROL" => Some(&mut control),
             "ALT" => Some(&mut alt),
             "SHIFT" => Some(&mut shift),
@@ -56,11 +86,11 @@ fn chord(s: &str) -> Result<Option<Chord>> {
         } else if let Some(n) = part
             .strip_prefix('F')
             .and_then(|n| n.parse::<u8>().ok())
-            .filter(|n| (1..=24).contains(n) && *n != 12)
+            .filter(|n| (1..=SHORTCUTS.last_function).contains(n) && *n != 12)
         {
             Trigger::Function(n)
         } else {
-            bail!("Use Ctrl, Alt, Shift or Win with a letter, digit or F-key (F12 is reserved)")
+            bail!(SHORTCUTS.help)
         };
         ensure!(
             key.replace(trigger).is_none(),
@@ -75,7 +105,7 @@ fn chord(s: &str) -> Result<Option<Chord>> {
         trigger: key.context("Shortcut needs a key")?,
     }))
 }
-pub fn validate(save: &str, session: &str, bookmark: &str, screenshot: &str) -> Result<Keys> {
+fn validate(save: &str, session: &str, bookmark: &str, screenshot: &str) -> Result<Keys> {
     let (save, session, bookmark, screenshot) = (
         chord(save)?,
         chord(session)?,
@@ -92,16 +122,61 @@ pub fn validate(save: &str, session: &str, bookmark: &str, screenshot: &str) -> 
     );
     if save.is_some() && save == bookmark {
         Ok([
-            None, session, None, save, screenshot, None, None, None, None,
+            None, session, None, save, screenshot, None, None, None, None, None,
         ])
     } else {
         Ok([
-            save, session, bookmark, None, screenshot, None, None, None, None,
+            save, session, bookmark, None, screenshot, None, None, None, None, None,
         ])
     }
 }
 
-pub(crate) fn bindings(settings: &clipp_protocol::Settings) -> Result<Keys> {
+#[cfg(not(target_os = "macos"))]
+impl Tray {
+    pub fn bind_saved(&self, settings: &Settings) -> Result<()> {
+        self.bind(settings)
+    }
+}
+
+// Preserve recording shortcuts when preview or the screenshot default conflicts.
+// Backends that install a subset report conflicts even after a successful bind.
+pub(crate) fn bind_initial(
+    settings: &mut Settings,
+    bind: impl Fn(&Settings) -> Result<()>,
+) -> Result<()> {
+    let result = bind(settings);
+    if result.is_ok() || (SHORTCUTS.partial_registration && bindings(settings).is_ok()) {
+        return result;
+    }
+    // A conflicting optional shortcut must not disable unrelated recording keys.
+    let assigned = |key: &Option<String>| key.as_ref().is_some_and(|s| !s.is_empty());
+    for (skip_preview, skip_screenshot) in [(true, false), (false, true), (true, true)] {
+        if (skip_preview && !assigned(&settings.preview_hotkey))
+            || (skip_screenshot && !assigned(&settings.screenshot_hotkey))
+        {
+            continue;
+        }
+        let mut next = settings.clone();
+        if skip_preview {
+            next.preview_hotkey = None;
+        }
+        if skip_screenshot {
+            next.screenshot_hotkey = Some(String::new());
+        }
+        if bindings(&next).is_err() {
+            continue;
+        }
+        let retry = bind(&next);
+        if retry.is_ok() || SHORTCUTS.partial_registration {
+            *settings = next;
+            retry?;
+            break;
+        }
+    }
+    result
+}
+
+pub(crate) fn bindings(settings: &Settings) -> Result<Keys> {
     let mut keys = validate(
         &settings.save_hotkey,
         &settings.session_hotkey,
@@ -125,6 +200,13 @@ pub(crate) fn bindings(settings: &clipp_protocol::Settings) -> Result<Keys> {
         );
         keys[8] = binding;
     }
+    let preview = chord(settings.preview_hotkey.as_deref().unwrap_or_default())?;
+    ensure!(
+        preview.is_none() || !keys.contains(&preview),
+        "Choose a separate Quick Clip Preview shortcut"
+    );
+    keys[9] = preview;
+
     Ok(keys)
 }
 
@@ -153,6 +235,66 @@ mod tests {
     }
 
     #[test]
+    fn platform_shortcuts_preserve_aliases_and_reserved_keys() {
+        assert!(chord("Ctrl+F12").is_err());
+        assert!(chord("F25").is_err());
+        assert_eq!(chord("F24").is_ok(), !cfg!(target_os = "macos"));
+        assert_eq!(chord("Command+Option+A").is_ok(), cfg!(target_os = "macos"));
+        assert!(chord("Command+Super+A").is_err());
+    }
+
+    #[test]
+    fn preview_is_opt_in_and_cannot_replace_a_recording_shortcut() {
+        let mut settings = clipp_protocol::Settings {
+            screenshot_hotkey: Some("F7".into()),
+            preferences: Some(clipp_protocol::Preferences {
+                alternate_key: "F9".into(),
+                alternate_seconds: 45,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let options = settings.replay_options.get_or_insert_default();
+        options.copy_key = "Ctrl+F8".into();
+        options.extra[0].key = "Shift+F8".into();
+        options.extra[1].key = "F10".into();
+        let mut expected = super::bindings(&settings).unwrap();
+        assert_eq!(expected[9], None);
+        for key in [
+            "f8", "F7", "F7 + ALT", "f9", "Ctrl+F8", "Shift+F8", "F10", "Ctrl+F12",
+        ] {
+            settings.preview_hotkey = Some(key.into());
+            assert!(super::bindings(&settings).is_err(), "{key}");
+        }
+        settings.preview_hotkey = Some("Ctrl+Alt+P".into());
+        expected[9] = chord("Ctrl+Alt+P").unwrap();
+        assert_eq!(super::bindings(&settings).unwrap(), expected);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn startup_preserves_recording_keys_through_optional_conflicts() {
+        for (preview_taken, screenshot_taken) in [(true, false), (false, true), (true, true)] {
+            let mut settings = Settings {
+                preview_hotkey: Some("Ctrl+Alt+P".into()),
+                screenshot_hotkey: Some("F7".into()),
+                ..Default::default()
+            };
+            let result = bind_initial(&mut settings, |candidate| {
+                let keys = super::bindings(candidate)?;
+                assert_eq!(keys[3], chord("F8")?);
+                ensure!(!screenshot_taken || keys[4].is_none(), "Screenshot in use");
+                ensure!(!preview_taken || keys[9].is_none(), "Preview in use");
+                Ok(())
+            });
+            assert!(result.is_err());
+            let keys = super::bindings(&settings).unwrap();
+            assert_eq!(keys[4].is_none(), screenshot_taken);
+            assert_eq!(keys[9].is_none(), preview_taken);
+        }
+    }
+
+    #[test]
     fn replay_chords_must_be_distinct_even_with_shared_bookmarks() -> Result<()> {
         let mut settings = clipp_protocol::Settings {
             screenshot_hotkey: Some("F7".into()),
@@ -168,7 +310,7 @@ mod tests {
         let keys = super::bindings(&settings)?;
         assert_eq!(keys[3], chord("F8")?);
         assert_eq!(
-            &keys[5..],
+            &keys[5..9],
             &[
                 chord("Shift+F8")?,
                 chord("Ctrl+F8")?,
@@ -210,20 +352,21 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 None
             ]
         );
         assert_eq!(
             validate("F8", "", "Alt+F7", "").unwrap(),
-            [f8, None, session, None, None, None, None, None, None]
+            [f8, None, session, None, None, None, None, None, None, None]
         );
         assert_eq!(
             validate("", "Alt+F7", "F8", "").unwrap(),
-            [None, session, f8, None, None, None, None, None, None]
+            [None, session, f8, None, None, None, None, None, None, None]
         );
         assert_eq!(
             validate("F8", "Alt+F7", "", "").unwrap(),
-            [f8, session, None, None, None, None, None, None, None]
+            [f8, session, None, None, None, None, None, None, None, None]
         );
     }
 }

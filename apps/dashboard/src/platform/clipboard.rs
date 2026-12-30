@@ -1,5 +1,7 @@
 #[path = "../../../clipboard.rs"]
 mod shared;
+#[cfg(target_os = "macos")]
+use arboard::SetExtApple;
 #[cfg(target_os = "linux")]
 use arboard::SetExtLinux;
 #[cfg(windows)]
