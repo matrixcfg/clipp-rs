@@ -24,11 +24,11 @@ slint = { version = "=1.18.1", default-features = false, features = ["std", "bac
 gst = { package = "gstreamer", version = "0.24" }
 gst-app = { package = "gstreamer-app", version = "0.24" }
 gst-video = { package = "gstreamer-video", version = "0.24" }
+wayland-client = { version = "0.31", features = ["system"] }
+x11rb = "0.13.2"
 
 [target.'cfg(unix)'.dependencies]
 rfd = "0.18"
-wayland-client = { version = "0.31", features = ["system"] }
-x11rb = "0.13.2"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 cpal = "0.15.3"
