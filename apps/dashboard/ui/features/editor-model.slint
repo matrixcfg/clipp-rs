@@ -1,17 +1,31 @@
 export struct Fader { name: string, level: int, muted: bool, locked: bool, grouped: bool }
 
-export struct CropSettings { preset: int, x: float, y: float, zoom: int }
+export struct CropSettings { preset: int, x: float, y: float, zoom: int, width: int, height: int }
 export struct CropFrame { x: float, y: float, width: float, height: float, aspect: float }
 
 export global Editor {
     in-out property <int> panel;
     in-out property <CropSettings> crop;
     in property <float> source-aspect;
+    in property <int> source-width;
+    in property <int> source-height;
+    out property <bool> free-crop: self.crop.preset == 3;
+    out property <bool> cropped: self.free-crop
+        ? self.crop.width < self.source-width || self.crop.height < self.source-height
+        : self.crop.preset != 0;
     pure callback crop-frame(CropSettings) -> CropFrame;
-    out property <CropFrame> frame: self.active && self.ready && self.crop.preset != 0
+    out property <CropFrame> frame: self.active && self.ready && self.cropped
         ? self.crop-frame(self.crop) : {x: 0, y: 0, width: 1, height: 1, aspect: 0};
     public function reset-crop() {
-        self.crop = {preset: 0, x: 0.5, y: 0.5, zoom: 100};
+        self.crop = {preset: 0, x: 0.5, y: 0.5, zoom: 100, width: 0, height: 0};
+    }
+    public function select-crop(index: int) {
+        if index == 0 { self.reset-crop(); }
+        else if index == 3 {
+            self.crop = {preset: 3, x: self.crop.x, y: self.crop.y, zoom: 100,
+                width: round(self.frame.width * self.source-width / 2) * 2,
+                height: round(self.frame.height * self.source-height / 2) * 2};
+        } else { self.crop.preset = index; }
     }
 
     in property <[Fader]> faders;

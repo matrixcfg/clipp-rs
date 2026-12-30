@@ -1,7 +1,7 @@
 import { Theme } from "../shared/tokens.slint";
 import { Store } from "../shared/models.slint";
 import { Action } from "../shared/controls.slint";
-import { Editor } from "editor-model.slint";
+import { Editor, CropSettings } from "editor-model.slint";
 import { RecordingLevel } from "recording-level.slint";
 
 component Caption inherits Text {
@@ -10,13 +10,19 @@ component Caption inherits Text {
 }
 
 component Framing inherits FocusScope {
-    accessible-role: image; accessible-label: "Move crop with the arrow keys";
+    accessible-role: image; accessible-label: Editor.free-crop
+        ? "Move with arrows, resize with Shift and arrows" : "Move crop with the arrow keys";
     key-pressed(event) => {
-        if event.text == Key.LeftArrow || event.text == Key.RightArrow {
-            Editor.crop.x = clamp(Editor.crop.x + (event.text == Key.LeftArrow ? -0.01 : 0.01), 0, 1);
-        } else if event.text == Key.UpArrow || event.text == Key.DownArrow {
-            Editor.crop.y = clamp(Editor.crop.y + (event.text == Key.UpArrow ? -0.01 : 0.01), 0, 1);
-        } else { return reject; }
+        let dx = event.text == Key.LeftArrow ? -1 : event.text == Key.RightArrow ? 1 : 0;
+        let dy = event.text == Key.UpArrow ? -1 : event.text == Key.DownArrow ? 1 : 0;
+        if dx == 0 && dy == 0 { return reject; }
+        if Editor.free-crop && event.modifiers.shift {
+            Editor.crop.width = clamp(Editor.crop.width + 2 * dx, 2, Editor.source-width);
+            Editor.crop.height = clamp(Editor.crop.height + 2 * dy, 2, Editor.source-height);
+        } else {
+            Editor.crop.x = clamp(Editor.crop.x + dx * 0.01, 0, 1);
+            Editor.crop.y = clamp(Editor.crop.y + dy * 0.01, 0, 1);
+        }
         return accept;
     }
     Image {
@@ -41,9 +47,44 @@ component Framing inherits FocusScope {
             for i in 2: Rectangle {
                 y: (i + 1) * parent.height / 3; height: 1phx; background: #ffffff60;
             }
+            if Editor.free-crop: Rectangle {
+                for i in 4: Rectangle {
+                    x: mod(i, 2) * (parent.width - self.width);
+                    y: floor(i / 2) * (parent.height - self.height);
+                    width: 7px; height: 7px; border-radius: 2px;
+                    background: white; border-width: 1px; border-color: #0008;
+                }
+            }
         }
         TouchArea {
-            mouse-cursor: move;
+            private property <CropSettings> initial;
+            private property <int> drag-x;
+            private property <int> drag-y;
+            private property <length> dx: self.mouse-x - box.x;
+            private property <length> dy: self.mouse-y - box.y;
+            private property <bool> near: Editor.free-crop && self.dx >= -6px && self.dx <= box.width + 6px
+                && self.dy >= -6px && self.dy <= box.height + 6px;
+            pure function edge(at: length, span: length) -> int {
+                if !self.near { return 0; }
+                let reach = min(7px, span / 3);
+                return at < reach ? -1 : at > span - reach ? 1 : 0;
+            }
+            private property <int> grip-x: self.pressed ? self.drag-x : self.edge(self.dx, box.width);
+            private property <int> grip-y: self.pressed ? self.drag-y : self.edge(self.dy, box.height);
+            mouse-cursor: self.grip-x == 0 ? (self.grip-y == 0 ? move : ns-resize)
+                : self.grip-y == 0 ? ew-resize : self.grip-x == self.grip-y ? nwse-resize : nesw-resize;
+
+            // Measure from pointer-down so the opposite edge stays on the same source pixel.
+            pure function resize(pos: float, size: int, total: int, edge: int, change: float)
+                -> {pos: float, size: int} {
+                if edge == 0 { return {pos: pos, size: size}; }
+                let start = round(pos * (total - size) / 2) * 2;
+                let shift = round(change * total / 2) * 2;
+                let left = edge < 0 ? clamp(start + shift, 0, start + size - 2) : start;
+                let right = edge > 0 ? clamp(start + size + shift, start + 2, total) : start + size;
+                let span = right - left;
+                return {pos: span < total ? left / (total - span) : 0.5, size: span};
+            }
             function pan() {
                 if self.width > box.width {
                     Editor.crop.x = clamp((self.mouse-x - parent.grab-x) / (self.width - box.width), 0, 1);
@@ -55,15 +96,25 @@ component Framing inherits FocusScope {
             pointer-event(event) => {
                 if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
                     root.focus();
-                    let dx = self.mouse-x - box.x;
-                    let dy = self.mouse-y - box.y;
-                    let inside = dx >= 0px && dx <= box.width && dy >= 0px && dy <= box.height;
-                    parent.grab-x = inside ? dx : box.width / 2;
-                    parent.grab-y = inside ? dy : box.height / 2;
+                    self.drag-x = self.edge(self.dx, box.width);
+                    self.drag-y = self.edge(self.dy, box.height);
+                    self.initial = Editor.crop;
+                    if self.drag-x != 0 || self.drag-y != 0 { return; }
+                    let inside = self.dx >= 0px && self.dx <= box.width && self.dy >= 0px && self.dy <= box.height;
+                    parent.grab-x = inside ? self.dx : box.width / 2;
+                    parent.grab-y = inside ? self.dy : box.height / 2;
                     if !inside { self.pan(); }
                 }
             }
-            moved => { if self.pressed { self.pan(); } }
+            moved => {
+                if !self.pressed { return; }
+                if self.drag-x == 0 && self.drag-y == 0 { self.pan(); return; }
+                let x = self.resize(self.initial.x, self.initial.width, Editor.source-width,
+                    self.drag-x, (self.mouse-x - self.pressed-x) / self.width);
+                let y = self.resize(self.initial.y, self.initial.height, Editor.source-height,
+                    self.drag-y, (self.mouse-y - self.pressed-y) / self.height);
+                Editor.crop = {preset: 3, x: x.pos, y: y.pos, width: x.size, height: y.size, zoom: 100};
+            }
         }
     }
 }
@@ -86,7 +137,7 @@ export component CropPanel inherits VerticalLayout {
     HorizontalLayout {
         spacing: 6px; height: root.compact ? 44px : 54px;
         accessible-role: radio-group; accessible-label: "Aspect ratio";
-        for name[index] in ["Original", "9:16", "1:1"]: Action {
+        for name[index] in ["Original", "9:16", "1:1", "Free"]: Action {
             label: name; display-text: ""; height: parent.height;
             min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
             accessible-role: radio-button; accessible-checkable: true; accessible-checked: self.selected;
@@ -95,13 +146,18 @@ export component CropPanel inherits VerticalLayout {
             background: self.focus-visible || self.hovered ? Theme.raised-hover
                 : self.selected ? Theme.accent.with-alpha(0.09) : Theme.field;
             clicked => {
-                if index == 0 { Editor.reset-crop(); } else { Editor.crop.preset = index; }
+                Editor.select-crop(index);
                 if !self.focus-visible { root.focus-player(); }
             }
-            Rectangle {
+            if index != 3: Rectangle {
                 y: (parent.height - 34px) / 2; height: 16px;
                 width: index == 0 ? 23px : index == 1 ? 10px : 16px;
                 border-radius: 2px; border-width: 1.5px; border-color: parent.selected ? Theme.accent : Theme.muted;
+            }
+            if index == 3: Image {
+                y: (parent.height - 38px) / 2; width: 20px; height: 20px;
+                source: @image-url("../../../../assets/icons/fullscreen.svg");
+                colorize: parent.selected ? Theme.accent : Theme.text;
             }
             Text {
                 y: parent.height / 2 + 1px; height: 18px; horizontal-alignment: center;
@@ -119,10 +175,19 @@ export component CropPanel inherits VerticalLayout {
         }
     }
     Caption {
-        text: Editor.crop.preset == 0 ? "Choose a ratio to crop." : "Drag the frame to reposition.";
+        text: Editor.crop.preset == 0 ? "Choose a ratio to crop."
+            : Editor.free-crop ? "Drag edges to resize or inside to move." : "Drag the frame to reposition.";
         horizontal-alignment: center; font-size: 11px;
     }
-    VerticalLayout {
+    if Editor.free-crop: VerticalLayout {
+        spacing: 2px;
+        HorizontalLayout {
+            Caption { text: "Crop size"; }
+            Caption { text: "\{Editor.crop.width} × \{Editor.crop.height} px"; color: Theme.text; horizontal-alignment: right; }
+        }
+        Caption { height: 32px; text: "Shift + arrow keys to resize"; font-size: 11px; }
+    }
+    if !Editor.free-crop: VerticalLayout {
         spacing: 2px;
         Caption { text: "Zoom"; }
         RecordingLevel {

@@ -15,13 +15,19 @@ pub struct Crop {
 pub enum Aspect {
     Portrait,
     Square,
+    /// Dimensions in oriented source pixels, including any resizing by the user.
+    Free {
+        width: u32,
+        height: u32,
+    },
 }
 
 impl Aspect {
-    pub fn ratio(self) -> f32 {
+    pub fn fixed_ratio(self) -> Option<f32> {
         match self {
-            Self::Portrait => 9. / 16.,
-            Self::Square => 1.,
+            Self::Portrait => Some(9. / 16.),
+            Self::Square => Some(1.),
+            Self::Free { .. } => None,
         }
     }
 }
@@ -79,11 +85,22 @@ impl Crop {
         if w < 2 || h < 2 {
             return None;
         }
-        let ratio = self.aspect.ratio() / sar;
-        let scale = 100. / f32::from(self.zoom);
         let even = |n: f32| (n / 2.).round() as u32 * 2;
-        let width = even((w as f32).min(h as f32 * ratio) * scale).clamp(2, w & !1);
-        let height = even((h as f32).min(w as f32 / ratio) * scale).clamp(2, h & !1);
+        let (width, height) = match self.aspect {
+            Aspect::Free { width, height } => {
+                if self.zoom != 100 || width > w || height > h || width < 2 || height < 2 {
+                    return None;
+                }
+                (width & !1, height & !1)
+            }
+            fixed => {
+                let ratio = fixed.fixed_ratio()? / sar;
+                let scale = 100. / f32::from(self.zoom);
+                let width = even((w as f32).min(h as f32 * ratio) * scale).clamp(2, w & !1);
+                let height = even((h as f32).min(w as f32 / ratio) * scale).clamp(2, h & !1);
+                (width, height)
+            }
+        };
         let offset = |span: u32, pos: f32| even(span as f32 * pos).min(span & !1);
         Some([
             offset(w - width, self.x),
@@ -98,6 +115,26 @@ impl Crop {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn free_crop_is_bounded_by_the_oriented_source() {
+        let size = serde_json::from_value(json!({
+            "width": 1280, "height": 720, "side_data_list": [{"rotation": 90}]
+        }))
+        .unwrap();
+        let rect = |width, height| {
+            Crop {
+                aspect: Aspect::Free { width, height },
+                x: 1.,
+                y: 0.5,
+                zoom: 100,
+            }
+            .rect(&size)
+        };
+        assert_eq!(rect(501, 904), Some([220, 188, 500, 904]));
+        assert!(rect(722, 904).is_none());
+        assert!(rect(500, 0).is_none());
+    }
 
     #[test]
     fn framing_tracks_display_rotation_and_pixel_aspect() {

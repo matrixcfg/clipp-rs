@@ -260,7 +260,7 @@ also applies to fullscreen. Restore missing files and choose **Retry playback**.
 1. Open a [video](images/playback.png) and choose **Edit clip**.
 2. Drag the [selection handles](images/clip-editor.png) or move the playhead
    and press **I** for start and **O** for end. The end frame is excluded.
-3. To change the framing, open [**Crop**](#crop-a-clip) and choose **9:16** or **1:1**.
+3. To change the framing, open [**Crop**](#crop-a-clip) and choose **Free**, **9:16** or **1:1**.
 4. Choose **Preview selection**. Space pauses or resumes. Select one audio track,
    **No audio** or **Keep all tracks**. Choose **Mixer** to [adjust audio](#adjust-audio).
    Switch back to **Clip** to edit the title, quality and file size limit.
@@ -284,11 +284,17 @@ Choose **Cancel** during rendering to stop the job.
 
 ### Crop a clip
 
-Open [**Crop**](images/clip-crop.png) and choose **9:16** for vertical video
-or **1:1** for a square.
-Drag the frame in the small preview or use the arrow keys while it has focus.
-Use **Zoom** to bring the action closer. The player shows what the saved clip
-will look like. The same framing applies throughout the selection.
+Open [**Crop**](images/clip-crop.png) and choose how to frame the selection.
+
+- **Free** lets you drag any edge or corner to resize the frame. It starts
+  with the whole video or your current preset framing. For fine adjustments,
+  click inside the frame and press **Shift + arrow keys** to resize by two pixels.
+- **9:16** keeps a vertical frame and **1:1** keeps a square. Use **Zoom** to
+  bring the action closer.
+
+Drag inside the frame in the small preview or use the arrow keys to move it.
+The player shows how the saved clip will look. The same framing applies
+throughout the selection.
 
 Choose **Original** to remove the crop without changing your trim or audio.
 Saving, exporting an MP4 and copying a file all use the crop. Audio exports

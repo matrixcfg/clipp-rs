@@ -1441,6 +1441,16 @@ fn edits_keep_sources_and_only_publish_verified_outputs() {
     };
     let size = lib.probe(&square).unwrap().size;
     assert_eq!((size.width, size.height), (240, 240));
+    crop.aspect = clipp_protocol::Aspect::Free {
+        width: 414,
+        height: 282,
+    };
+    crop.zoom = 100;
+    edit.crop = Some(crop);
+    let RenderState::Clipboard(free) = lib.render(&edit, &job).unwrap() else {
+        panic!()
+    };
+    assert_eq!(lib.probe(&free).unwrap().size.oriented(), (414, 282, 1.));
     edit.crop = None;
     edit.audio = None;
     edit.limit_mb = None;

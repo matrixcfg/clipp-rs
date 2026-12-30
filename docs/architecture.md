@@ -293,7 +293,8 @@ seeks to the selected frame immediately.
 The dashboard sends the source ID, start and exclusive end in microseconds, audio choice, quality,
 optional crop, size limit and destination to the engine. The dashboard and
 engine use the [same crop calculation](../crates/protocol/src/crop.rs) to map
-position and zoom to even pixels after video rotation. The worker crops before
+position and either a preset zoom or freeform dimensions to even pixels after
+video rotation. Freeform crops preserve the source pixel aspect ratio. The worker crops before
 scaling to the selected quality. A single render can be queued
 or running. Its token and progress travel in Status independently of recorder
 notices. Closing the dashboard releases the preview and leaves the job with the

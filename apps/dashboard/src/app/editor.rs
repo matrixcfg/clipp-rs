@@ -23,6 +23,10 @@ impl CropSettings {
             aspect: match self.preset {
                 1 => Aspect::Portrait,
                 2 => Aspect::Square,
+                3 => Aspect::Free {
+                    width: self.width as u32,
+                    height: self.height as u32,
+                },
                 _ => return None,
             },
             x: self.x,
@@ -34,6 +38,8 @@ impl CropSettings {
 
 fn setup_crop(editor: &Editor, size: VideoSize) {
     let (w, h, sar) = size.oriented();
+    editor.set_source_width((w & !1) as i32);
+    editor.set_source_height((h & !1) as i32);
     editor.set_source_aspect(if w >= 2 && h >= 2 {
         w as f32 * sar / h as f32
     } else {
@@ -51,7 +57,10 @@ fn setup_crop(editor: &Editor, size: VideoSize) {
             y: y as f32 / h as f32,
             width: width as f32 / w as f32,
             height: height as f32 / h as f32,
-            aspect: crop.aspect.ratio(),
+            aspect: crop
+                .aspect
+                .fixed_ratio()
+                .unwrap_or(width as f32 * sar / height as f32),
         }
     });
 }
@@ -741,7 +750,7 @@ mod tests {
         assert!(editor.get_crop().request().is_none());
         ui.move_and_click(1030., 227.);
         ui.window().take_snapshot()?;
-        ui.move_and_click(1030., 312.);
+        ui.move_and_click(986., 312.);
         assert_eq!(editor.get_frame().aspect, 9. / 16.);
         let played = Rc::new(std::cell::Cell::new(false));
         let toggle = played.clone();
@@ -752,6 +761,14 @@ mod tests {
         ui.move_and_click(1140., 407.);
         let frame = editor.get_frame();
         assert_eq!(frame.x + frame.width, 1.);
+        // Unlocking the preset keeps its source pixels, including its position.
+        ui.move_and_click(1120., 312.);
+        assert!(editor.get_free_crop());
+        assert_eq!(
+            editor.get_crop().request().unwrap().rect(&size),
+            Some([874, 0, 406, 720])
+        );
+        ui.move_and_click(986., 312.);
         ui.move_and_click(960., 227.);
         assert_eq!(editor.get_frame(), frame);
         editor.invoke_copy();
@@ -762,6 +779,51 @@ mod tests {
         editor.invoke_reset_crop();
         assert_eq!(editor.get_frame().width, 1.);
         assert!(editor.get_crop().request().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn free_crop_drags_keep_the_opposite_edges_fixed() -> Result<()> {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        let ui = crate::test_dashboard()?;
+        ui.window().set_size(slint::LogicalSize::new(1280., 840.));
+        ui.set_connected(true);
+        ui.set_player_open(true);
+        ui.set_playback_ready(true);
+        let editor = ui.global::<Editor>();
+        let size: VideoSize =
+            serde_json::from_value(serde_json::json!({"width":1280, "height":720}))?;
+        setup_crop(&editor, size.clone());
+        editor.set_active(true);
+        editor.set_ready(true);
+        editor.set_panel(1);
+        editor.invoke_reset_crop();
+        ui.show()?;
+        ui.window().take_snapshot()?;
+        ui.move_and_click(1230., 312.);
+        assert!(editor.get_free_crop() && !editor.get_cropped());
+        let drag = |x, y, to_x, to_y| -> Result<_> {
+            ui.window().take_snapshot()?;
+            let position = slint::LogicalPosition::new(x, y);
+            let button = PointerEventButton::Left;
+            ui.window()
+                .dispatch_event(WindowEvent::PointerMoved { position });
+            ui.window()
+                .dispatch_event(WindowEvent::PointerPressed { position, button });
+            let position = slint::LogicalPosition::new(to_x, to_y);
+            ui.window()
+                .dispatch_event(WindowEvent::PointerMoved { position });
+            ui.window()
+                .dispatch_event(WindowEvent::PointerReleased { position, button });
+            Ok(editor.get_crop().request().unwrap().rect(&size).unwrap())
+        };
+        let [left, top, width, height] = drag(1001., 410., 1045., 426.)?;
+        assert!(left > 0 && editor.get_cropped());
+        assert_eq!((left + width, top, height), (1280, 0, 720));
+        let [x, y, w, h] = drag(1258., 359., 1208., 395.)?;
+        assert!(w < width && h < height);
+        assert_eq!((x, y + h), (left, 720));
+        assert_eq!(drag(1100., 430., 950., 300.)?, [0, 0, w, h]);
         Ok(())
     }
 

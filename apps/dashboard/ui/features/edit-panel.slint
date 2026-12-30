@@ -61,7 +61,7 @@ component EditorModes inherits Rectangle {
     HorizontalLayout {
         padding: 2px; spacing: 2px;
         for name[index] in ["Clip", "Crop", "Mixer"]: Action {
-            property <bool> edited: index == 1 ? Editor.crop.preset != 0 : index == 2 && Editor.adjusted;
+            property <bool> edited: index == 1 ? Editor.cropped : index == 2 && Editor.adjusted;
             label: self.edited ? name + ", edited" : name;
             display-text: ""; height: 28px; min-width: 0px; preferred-width: 0px;
             horizontal-stretch: 1; border-radius: Theme.radius - 2px;

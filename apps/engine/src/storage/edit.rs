@@ -300,9 +300,11 @@ impl Library {
                 let mut filter = super::video::share_filter(&scale);
                 if let Some(crop) = edit.crop {
                     let [x, y, w, h] = crop.rect(&input.size).ok_or("Invalid video crop")?;
-                    // Preserve the requested display ratio after rounding to even pixels.
-                    let dar = crop.aspect.ratio();
-                    filter = format!("crop={w}:{h}:{x}:{y},{filter},setdar={dar}");
+                    filter = format!("crop={w}:{h}:{x}:{y},{filter}");
+                    // Fixed presets may need a small correction after chroma alignment.
+                    if let Some(dar) = crop.aspect.fixed_ratio() {
+                        filter.push_str(&format!(",setdar={dar}"));
+                    }
                 }
                 command.args(["-vf", &filter]);
                 if let Some((_, rate)) = budget {
