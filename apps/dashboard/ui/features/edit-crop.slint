@@ -1,0 +1,135 @@
+import { Theme } from "../shared/tokens.slint";
+import { Store } from "../shared/models.slint";
+import { Action } from "../shared/controls.slint";
+import { Editor } from "editor-model.slint";
+import { RecordingLevel } from "recording-level.slint";
+
+component Caption inherits Text {
+    font-size: 12px; font-weight: 550; color: Theme.muted;
+    vertical-alignment: center; height: 18px;
+}
+
+component Framing inherits FocusScope {
+    accessible-role: image; accessible-label: "Move crop with the arrow keys";
+    key-pressed(event) => {
+        if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+            Editor.crop.x = clamp(Editor.crop.x + (event.text == Key.LeftArrow ? -0.01 : 0.01), 0, 1);
+        } else if event.text == Key.UpArrow || event.text == Key.DownArrow {
+            Editor.crop.y = clamp(Editor.crop.y + (event.text == Key.UpArrow ? -0.01 : 0.01), 0, 1);
+        } else { return reject; }
+        return accept;
+    }
+    Image {
+        preferred-height: 0px; preferred-width: 0px;
+        source: Store.playback-frame.width > 0 ? Store.playback-frame : Store.selected-clip.thumbnail;
+        width: parent.width; height: parent.height; image-fit: fill;
+    }
+    if Editor.crop.preset != 0: Rectangle {
+        private property <length> grab-x;
+        private property <length> grab-y;
+        Rectangle { x: 0px; width: box.x; background: #000a; }
+        Rectangle { x: box.x + box.width; width: parent.width - self.x; background: #000a; }
+        Rectangle { x: box.x; y: 0px; width: box.width; height: box.y; background: #000a; }
+        Rectangle { x: box.x; y: box.y + box.height; width: box.width; height: parent.height - self.y; background: #000a; }
+        box := Rectangle {
+            x: Editor.frame.x * parent.width; y: Editor.frame.y * parent.height;
+            width: Editor.frame.width * parent.width; height: Editor.frame.height * parent.height;
+            border-width: 2px; border-color: root.has-focus ? Theme.text : Theme.accent;
+            for i in 2: Rectangle {
+                x: (i + 1) * parent.width / 3; width: 1phx; background: #ffffff60;
+            }
+            for i in 2: Rectangle {
+                y: (i + 1) * parent.height / 3; height: 1phx; background: #ffffff60;
+            }
+        }
+        TouchArea {
+            mouse-cursor: move;
+            function pan() {
+                if self.width > box.width {
+                    Editor.crop.x = clamp((self.mouse-x - parent.grab-x) / (self.width - box.width), 0, 1);
+                }
+                if self.height > box.height {
+                    Editor.crop.y = clamp((self.mouse-y - parent.grab-y) / (self.height - box.height), 0, 1);
+                }
+            }
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                    root.focus();
+                    let dx = self.mouse-x - box.x;
+                    let dy = self.mouse-y - box.y;
+                    let inside = dx >= 0px && dx <= box.width && dy >= 0px && dy <= box.height;
+                    parent.grab-x = inside ? dx : box.width / 2;
+                    parent.grab-y = inside ? dy : box.height / 2;
+                    if !inside { self.pan(); }
+                }
+            }
+            moved => { if self.pressed { self.pan(); } }
+        }
+    }
+}
+
+export component CropPanel inherits VerticalLayout {
+    in property <bool> compact;
+    callback focus-player;
+    vertical-stretch: 1; min-height: 0px;
+    spacing: root.compact ? 5px : 10px;
+    HorizontalLayout {
+        height: 24px;
+        Caption { text: "Aspect ratio"; horizontal-stretch: 1; }
+        Action {
+            label: "Reset crop"; hint: self.label; quiet: true;
+            height: 24px; icon-only: true; icon-size: 15px; enabled: Editor.crop.preset != 0;
+            symbol: @image-url("../../../../assets/icons/reset-trim.svg");
+            clicked => { Editor.reset-crop(); root.focus-player(); }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px; height: root.compact ? 44px : 54px;
+        accessible-role: radio-group; accessible-label: "Aspect ratio";
+        for name[index] in ["Original", "9:16", "1:1"]: Action {
+            label: name; display-text: ""; height: parent.height;
+            min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
+            accessible-role: radio-button; accessible-checkable: true; accessible-checked: self.selected;
+            selected: Editor.crop.preset == index;
+            border-width: 1px; border-color: self.selected ? Theme.accent : Theme.border;
+            background: self.focus-visible || self.hovered ? Theme.raised-hover
+                : self.selected ? Theme.accent.with-alpha(0.09) : Theme.field;
+            clicked => {
+                if index == 0 { Editor.reset-crop(); } else { Editor.crop.preset = index; }
+                if !self.focus-visible { root.focus-player(); }
+            }
+            Rectangle {
+                y: (parent.height - 34px) / 2; height: 16px;
+                width: index == 0 ? 23px : index == 1 ? 10px : 16px;
+                border-radius: 2px; border-width: 1.5px; border-color: parent.selected ? Theme.accent : Theme.muted;
+            }
+            Text {
+                y: parent.height / 2 + 1px; height: 18px; horizontal-alignment: center;
+                text: name; font-size: 12px; font-weight: 600; color: parent.selected ? Theme.accent : Theme.text;
+            }
+        }
+    }
+    Rectangle {
+        min-height: 0px; max-height: root.compact ? 142px : 200px; vertical-stretch: 2;
+        background: Theme.player; border-radius: Theme.radius; clip: true;
+        Framing {
+            width: min(parent.width, parent.height * Editor.source-aspect);
+            height: min(parent.height, parent.width / max(0.001, Editor.source-aspect));
+            enabled: Editor.crop.preset != 0;
+        }
+    }
+    Caption {
+        text: Editor.crop.preset == 0 ? "Choose a ratio to crop." : "Drag the frame to reposition.";
+        horizontal-alignment: center; font-size: 11px;
+    }
+    VerticalLayout {
+        spacing: 2px;
+        Caption { text: "Zoom"; }
+        RecordingLevel {
+            label: "Crop zoom"; minimum: 100; maximum: 300; value: Editor.crop.zoom;
+            enabled: Editor.crop.preset != 0; live: true;
+            adjusted(value) => { Editor.crop.zoom = value; }
+        }
+    }
+    Rectangle { min-height: 0px; vertical-stretch: 1; }
+}

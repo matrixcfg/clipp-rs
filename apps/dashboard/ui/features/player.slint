@@ -186,8 +186,14 @@ export component Player inherits FocusScope {
         x: 0px; y: root.video-top; width: root.video-width; height: root.video-height;
         background: Theme.player;
         if Store.playback-ready && Store.playback-frame.width > 0: Image {
-            width: parent.width; height: parent.height;
-            source: Store.playback-frame; image-fit: contain;
+            property <float> aspect: Editor.frame.aspect;
+            width: self.aspect > 0 ? min(parent.width, parent.height * self.aspect) : parent.width;
+            height: self.aspect > 0 ? min(parent.height, parent.width / self.aspect) : parent.height;
+            source: Store.playback-frame; image-fit: self.aspect > 0 ? fill : contain;
+            source-clip-x: round(Editor.frame.x * self.source.width);
+            source-clip-y: round(Editor.frame.y * self.source.height);
+            source-clip-width: max(1, round(Editor.frame.width * self.source.width));
+            source-clip-height: max(1, round(Editor.frame.height * self.source.height));
         }
         if Store.playback-ready: TouchArea {
             mouse-cursor: root.fullscreen && !floating.visible ? none : pointer;

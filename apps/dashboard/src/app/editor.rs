@@ -8,14 +8,53 @@ pub(super) use retry::Retry;
 
 use super::{App, message};
 use crate::{
-    Dashboard, Editor, Store,
+    CropFrame, CropSettings, Dashboard, Editor, Store,
     features::library::timestamp,
     platform::filmstrip::{self, Filmstrip, Info, Sample},
 };
 use anyhow::Result;
-use clipp_protocol::{EditAudio, MAX_EDIT_TITLE_CHARS};
+use clipp_protocol::{Aspect, Crop, EditAudio, MAX_EDIT_TITLE_CHARS, VideoSize};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{cell::RefCell, rc::Rc};
+
+impl CropSettings {
+    fn request(&self) -> Option<Crop> {
+        Some(Crop {
+            aspect: match self.preset {
+                1 => Aspect::Portrait,
+                2 => Aspect::Square,
+                _ => return None,
+            },
+            x: self.x,
+            y: self.y,
+            zoom: self.zoom as u16,
+        })
+    }
+}
+
+fn setup_crop(editor: &Editor, size: VideoSize) {
+    let (w, h, sar) = size.oriented();
+    editor.set_source_aspect(if w >= 2 && h >= 2 {
+        w as f32 * sar / h as f32
+    } else {
+        0.
+    });
+    editor.on_crop_frame(move |settings| {
+        let Some(crop) = settings.request() else {
+            return CropFrame::default();
+        };
+        let Some([x, y, width, height]) = crop.rect(&size) else {
+            return CropFrame::default();
+        };
+        CropFrame {
+            x: x as f32 / w as f32,
+            y: y as f32 / h as f32,
+            width: width as f32 / w as f32,
+            height: height as f32 / h as f32,
+            aspect: crop.aspect.ratio(),
+        }
+    });
+}
 
 type Frames = Rc<VecModel<slint::Image>>;
 
@@ -205,7 +244,8 @@ impl App {
         editor.set_quality(1);
         editor.set_size_index(0);
         editor.set_custom_size("25".into());
-        editor.set_mixer_open(false);
+        editor.set_panel(0);
+        editor.invoke_reset_crop();
         editor.set_adjusted(false);
         editor.set_faders(Default::default());
         editor.set_track(0);
@@ -307,6 +347,7 @@ impl App {
                         .chain(["No audio".into()])
                         .collect::<Vec<_>>();
                     editor.set_tracks(ModelRc::new(VecModel::from(tracks)));
+                    setup_crop(&editor, info.size.clone());
                     mixer::reset(&editor, &info);
                     edit.range.frame = info.frame_us;
                     edit.info = Some(info);
@@ -674,6 +715,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn crop_preview_and_render_follow_the_same_draft() -> Result<()> {
+        use crate::platform::client::Job;
+        use std::sync::mpsc;
+
+        let ui = crate::test_dashboard()?;
+        let (tx, jobs) = mpsc::sync_channel(1);
+        let app = crate::app::bind_dashboard(&ui, None, tx, mpsc::channel().1);
+        ui.window().set_size(slint::LogicalSize::new(1170., 800.));
+        ui.set_connected(true);
+        ui.set_player_open(true);
+        ui.set_playback_ready(true);
+        app.borrow_mut().selected = Some(serde_json::from_value(serde_json::json!({
+            "id": "test", "title": "Original", "kind": "clip",
+            "path": "", "duration_ms": 12000, "created_ms": 0, "bytes": 0
+        }))?);
+        app.borrow_mut().start_editor(&ui, None, 0);
+        let editor = ui.global::<Editor>();
+        let size: VideoSize =
+            serde_json::from_value(serde_json::json!({"width":1280, "height":720}))?;
+        setup_crop(&editor, size.clone());
+        editor.set_ready(true);
+        ui.show()?;
+        ui.window().take_snapshot()?;
+        assert!(editor.get_crop().request().is_none());
+        ui.move_and_click(1030., 227.);
+        ui.window().take_snapshot()?;
+        ui.move_and_click(1030., 312.);
+        assert_eq!(editor.get_frame().aspect, 9. / 16.);
+        let played = Rc::new(std::cell::Cell::new(false));
+        let toggle = played.clone();
+        ui.on_play_toggle(move || toggle.set(true));
+        ui.press_key(" ");
+        assert!(played.get());
+        ui.window().take_snapshot()?;
+        ui.move_and_click(1140., 407.);
+        let frame = editor.get_frame();
+        assert_eq!(frame.x + frame.width, 1.);
+        ui.move_and_click(960., 227.);
+        assert_eq!(editor.get_frame(), frame);
+        editor.invoke_copy();
+        let Job::Render(request, _) = jobs.try_recv()? else {
+            panic!()
+        };
+        assert_eq!(request.crop.unwrap().rect(&size), Some([874, 0, 406, 720]));
+        editor.invoke_reset_crop();
+        assert_eq!(editor.get_frame().width, 1.);
+        assert!(editor.get_crop().request().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn editor_mixer_uses_clip_levels_and_only_edits_the_render_request() -> Result<()> {
         use std::sync::mpsc;
         let ui = crate::test_dashboard()?;
@@ -717,6 +809,7 @@ mod tests {
             .to_vec(),
         )));
         let info = Info {
+            size: Default::default(),
             frame_us: 33333.,
             audio: ["Recording mix", "Game", "Microphone", "Discord"]
                 .into_iter()
@@ -923,6 +1016,7 @@ mod tests {
             edit.view = (3_003_000, 4_504_500);
             edit.show_view(&editor);
             edit.info = Some(Info {
+                size: Default::default(),
                 frame_us: edit.range.frame,
                 mix: Default::default(),
                 audio: vec![(1, "Game".into())],

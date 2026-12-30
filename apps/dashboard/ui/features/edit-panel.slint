@@ -5,6 +5,7 @@ import { Action } from "../shared/controls.slint";
 import { DropDown } from "../shared/dropdown.slint";
 import { ScrollView } from "std-widgets.slint";
 import { RecordingLevel } from "recording-level.slint";
+import { CropPanel } from "edit-crop.slint";
 import { Editor } from "editor-model.slint";
 
 component Label inherits Text {
@@ -59,18 +60,18 @@ component EditorModes inherits Rectangle {
     accessible-role: radio-group; accessible-label: "Editor panel";
     HorizontalLayout {
         padding: 2px; spacing: 2px;
-        for name[index] in ["Clip", "Mixer"]: Action {
-            property <bool> edited: index == 1 && Editor.adjusted;
-            label: self.edited ? "Mixer, audio edited" : name;
+        for name[index] in ["Clip", "Crop", "Mixer"]: Action {
+            property <bool> edited: index == 1 ? Editor.crop.preset != 0 : index == 2 && Editor.adjusted;
+            label: self.edited ? name + ", edited" : name;
             display-text: ""; height: 28px; min-width: 0px; preferred-width: 0px;
             horizontal-stretch: 1; border-radius: Theme.radius - 2px;
             accessible-role: radio-button; accessible-checkable: true; accessible-checked: self.selected;
-            enabled: index == 0 || Editor.faders.length > 0;
-            selected: Editor.mixer-open == (index == 1);
+            enabled: index == 0 || (index == 1 ? Editor.ready && Editor.source-aspect > 0 : Editor.faders.length > 0);
+            selected: Editor.panel == index;
             background: Theme.high-contrast ? transparent : self.focus-visible ? Theme.focus-fill
                 : self.selected ? Theme.track : self.hovered ? Theme.raised-hover : transparent;
             clicked => {
-                Editor.mixer-open = index == 1;
+                Editor.panel = index;
                 if !self.focus-visible { root.focus-player(); }
             }
             caption := Text {
@@ -133,12 +134,13 @@ export component EditPanel inherits Rectangle {
             clicked => { root.focus-player(); Editor.preview(); }
         }
         EditorModes { focus-player => { root.focus-player(); } }
-        if !Editor.mixer-open: VerticalLayout {
+        if Editor.panel == 1: CropPanel { compact: root.compact; focus-player => { root.focus-player(); } }
+        if Editor.panel == 0: VerticalLayout {
             spacing: 5px;
             Label { text: "Clip title"; }
             Field { label: "Clip title"; value <=> Editor.title; }
         }
-        VerticalLayout {
+        if Editor.panel != 1: VerticalLayout {
             spacing: 5px;
             HorizontalLayout {
                 height: root.compact ? 20px : 24px; spacing: 4px;
@@ -190,7 +192,7 @@ export component EditPanel inherits Rectangle {
                 }
             }
         }
-        if !Editor.mixer-open: VerticalLayout {
+        if Editor.panel == 0: VerticalLayout {
             spacing: 5px;
             Label { text: "Video quality"; }
             DropDown {
@@ -199,7 +201,7 @@ export component EditPanel inherits Rectangle {
                 current-index <=> Editor.quality;
             }
         }
-        if !Editor.mixer-open: VerticalLayout {
+        if Editor.panel == 0: VerticalLayout {
             spacing: 5px;
             Label { text: "File size limit"; }
             HorizontalLayout {
@@ -214,7 +216,7 @@ export component EditPanel inherits Rectangle {
                 }
             }
         }
-        if !Editor.mixer-open: Rectangle { vertical-stretch: 1; min-height: 0; }
+        if Editor.panel == 0: Rectangle { vertical-stretch: 1; min-height: 0; }
         if Editor.rendering: VerticalLayout {
             spacing: 6px;
             HorizontalLayout {

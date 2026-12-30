@@ -1302,6 +1302,7 @@ fn edits_keep_sources_and_only_publish_verified_outputs() {
         start_us: 500_000,
         end_us: 4_500_000,
         audio: Some(EditAudio::Track(1)),
+        crop: None,
         levels: vec![],
         quality: Quality::High,
         limit_mb: Some(1),
@@ -1416,6 +1417,31 @@ fn edits_keep_sources_and_only_publish_verified_outputs() {
     };
     assert_eq!(audio_hash(&full), audio_hash(&original));
     assert_eq!(lib.probe(&full).unwrap().audio_tracks[1].name, "Track 2");
+    // A full-length crop must bypass H.264 stream copy, but can still copy AAC.
+    let mut crop = clipp_protocol::Crop {
+        aspect: clipp_protocol::Aspect::Portrait,
+        x: 1.,
+        y: 0.5,
+        zoom: 100,
+    };
+    edit.crop = Some(crop);
+    let RenderState::Clipboard(portrait) = lib.render(&edit, &job).unwrap() else {
+        panic!()
+    };
+    let size = lib.probe(&portrait).unwrap().size;
+    assert_eq!((size.width, size.height), (202, 360));
+    assert_eq!(audio_hash(&portrait), audio_hash(&original));
+    crop.aspect = clipp_protocol::Aspect::Square;
+    crop.zoom = 150;
+    edit.crop = Some(crop);
+    edit.limit_mb = Some(1);
+    edit.end_us = 2_000_000;
+    let RenderState::Clipboard(square) = lib.render(&edit, &job).unwrap() else {
+        panic!()
+    };
+    let size = lib.probe(&square).unwrap().size;
+    assert_eq!((size.width, size.height), (240, 240));
+    edit.crop = None;
     edit.audio = None;
     edit.limit_mb = None;
     edit.quality = Quality::Compact;

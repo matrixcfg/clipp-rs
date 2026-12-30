@@ -1,10 +1,23 @@
 export struct Fader { name: string, level: int, muted: bool, locked: bool, grouped: bool }
 
+export struct CropSettings { preset: int, x: float, y: float, zoom: int }
+export struct CropFrame { x: float, y: float, width: float, height: float, aspect: float }
+
 export global Editor {
+    in-out property <int> panel;
+    in-out property <CropSettings> crop;
+    in property <float> source-aspect;
+    pure callback crop-frame(CropSettings) -> CropFrame;
+    out property <CropFrame> frame: self.active && self.ready && self.crop.preset != 0
+        ? self.crop-frame(self.crop) : {x: 0, y: 0, width: 1, height: 1, aspect: 0};
+    public function reset-crop() {
+        self.crop = {preset: 0, x: 0.5, y: 0.5, zoom: 100};
+    }
+
     in property <[Fader]> faders;
     in property <[int]> visible-faders;
     in property <bool> adjusted;
-    in-out property <bool> mixer-open;
+    out property <bool> mixer-open: self.panel == 2;
     callback adjust(int, int);
     callback mute(int);
     callback reset-mix;

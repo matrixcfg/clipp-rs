@@ -224,11 +224,12 @@ impl Library {
         } else {
             video_budget(edit, audio_rate * plan.count as u64)?
         };
-        let copy_video = complete(edit, input)
+        let copy_video = edit.crop.is_none()
+            && complete(edit, input)
             && input.h264
             && match edit.quality {
                 Quality::High => true,
-                Quality::Balanced => input.height.is_some_and(|h| h <= 1080),
+                Quality::Balanced => (1..=1080).contains(&input.size.height),
                 Quality::Compact => false,
             };
         for _ in 0..3 {
@@ -296,7 +297,14 @@ impl Library {
                     || "scale=ceil(iw/2)*2:ceil(ih/2)*2".into(),
                     |h| format!("scale=-2:min({h}\\,ceil(ih/2)*2)"),
                 );
-                command.args(["-vf", &super::video::share_filter(&scale)]);
+                let mut filter = super::video::share_filter(&scale);
+                if let Some(crop) = edit.crop {
+                    let [x, y, w, h] = crop.rect(&input.size).ok_or("Invalid video crop")?;
+                    // Preserve the requested display ratio after rounding to even pixels.
+                    let dar = crop.aspect.ratio();
+                    filter = format!("crop={w}:{h}:{x}:{y},{filter},setdar={dar}");
+                }
+                command.args(["-vf", &filter]);
                 if let Some((_, rate)) = budget {
                     // Leave headroom for the initial VBV burst, container and encoder delay.
                     command.args([
