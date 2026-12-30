@@ -5,7 +5,6 @@ use crate::runtime::Event;
 use anyhow::{Result, bail, ensure};
 use std::{
     cell::Cell,
-    os::windows::process::CommandExt,
     ptr::{null, null_mut},
     sync::{
         Arc, Mutex,
@@ -97,6 +96,7 @@ fn register(hwnd: HWND, keys: Keys) -> Result<()> {
                 "shared replay and bookmark",
                 "screenshot",
                 "alternate replay",
+                "Quick Clip Preview",
             ][i];
             bail!("The {action} shortcut is already in use")
         }
@@ -158,10 +158,7 @@ fn close_dashboard() {
     }
 }
 fn open_dashboard() -> Result<()> {
-    let exe = std::env::current_exe()?.with_file_name("clipp-dashboard.exe");
-    std::process::Command::new(exe)
-        .creation_flags(0x08000000)
-        .spawn()?;
+    clipp_protocol::installation::dashboard_command()?.spawn()?;
     Ok(())
 }
 pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
@@ -296,6 +293,7 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
                         4 => 6,
                         5 => 7,
                         6 => 8,
+                        7 => 9,
                         _ => 0,
                     },
                     WM_COMMAND => msg.wParam as u32 & 0xffff,
@@ -317,6 +315,9 @@ pub fn spawn(events: SyncSender<Event>) -> Result<Tray> {
                     }
                 };
                 match action {
+                    9 => {
+                        let _ = events.try_send(Event::QuickPreview(None));
+                    }
                     8 => {
                         let _ = events.try_send(Event::AlternateReplay);
                     }

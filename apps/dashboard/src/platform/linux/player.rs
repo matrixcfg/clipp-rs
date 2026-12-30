@@ -1,9 +1,9 @@
-use crate::{Dashboard, platform::filmstrip::Info};
+use crate::platform::{PlaybackView, filmstrip::Info};
 use anyhow::{Context, Result, bail, ensure};
 use gst::{ClockTime, State, prelude::*};
 use gst_app::AppSink;
 use gst_video::{VideoFrameRef, VideoInfo, prelude::*};
-use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer};
+use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use std::{
     cell::Cell,
     path::Path,
@@ -28,7 +28,7 @@ impl PlaybackRuntime {
 
 // One outstanding repaint per player. A slow compositor must never queue the
 // decoded video in the UI event loop. Hover previews pull on their own timer.
-fn callbacks(ui: &Dashboard) -> gst_app::AppSinkCallbacks {
+fn callbacks(ui: &impl PlaybackView) -> gst_app::AppSinkCallbacks {
     let weak = ui.as_weak();
     let pending = Arc::new(AtomicBool::new(false));
     let repaint = move |_: &AppSink| {
@@ -36,7 +36,7 @@ fn callbacks(ui: &Dashboard) -> gst_app::AppSinkCallbacks {
             let pending = pending.clone();
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 pending.store(false, Ordering::Relaxed);
-                ui.invoke_refresh_player();
+                ui.refresh();
             });
         }
         Ok(gst::FlowSuccess::Ok)
@@ -61,20 +61,20 @@ pub struct Player {
 
 impl Player {
     pub fn open(
-        ui: &Dashboard,
+        ui: &impl PlaybackView,
         path: &Path,
         media: &mut Option<PlaybackRuntime>,
         start_progress: Option<f32>,
         muted: bool,
         volume: u8,
     ) -> Result<Self> {
-        let mut player = Self::load(Some(ui), path, media, muted, volume)?;
+        let mut player = Self::load(Some(callbacks(ui)), path, media, muted, volume)?;
         player.start_progress = start_progress.filter(|v| *v > 0.);
         Ok(player)
     }
 
     pub(in crate::platform) fn load(
-        ui: Option<&Dashboard>,
+        callbacks: Option<gst_app::AppSinkCallbacks>,
         path: &Path,
         media: &mut Option<PlaybackRuntime>,
         muted: bool,
@@ -87,7 +87,7 @@ impl Player {
         let mut caps = gst::Caps::builder("video/x-raw")
             .field("format", "RGBA")
             .field("pixel-aspect-ratio", gst::Fraction::new(1, 1));
-        if ui.is_none() {
+        if callbacks.is_none() {
             caps = caps
                 .field("width", gst::IntRange::new(1i32, 720))
                 .field("height", gst::IntRange::new(1i32, 480));
@@ -99,8 +99,8 @@ impl Player {
             .sync(true)
             .wait_on_eos(false)
             .build();
-        if let Some(ui) = ui {
-            sink.set_callbacks(callbacks(ui));
+        if let Some(callbacks) = callbacks {
+            sink.set_callbacks(callbacks);
         }
         let pipeline = runtime
             .factory

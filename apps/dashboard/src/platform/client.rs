@@ -361,6 +361,7 @@ fn status() -> Result<Status> {
         .settings
         .screenshot_hotkey
         .clone_from(&status.screenshot_hotkey);
+    status.settings.preview_hotkey = status.preview_hotkey.take();
     status.settings.discord_game = status.discord_game;
     status.settings.discord_presence = status.discord_presence;
     status.settings.start_clips_muted = status.start_clips_muted;

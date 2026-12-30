@@ -52,6 +52,7 @@ pub fn connect(ui: &Dashboard) {
     ]));
     ui.set_system_index(1);
     store.set_has_screenshot_support(true);
+    store.set_has_quick_preview(true);
     store.set_has_recording_options(true);
     store.set_has_preferences(true);
     store.set_has_encoding(true);

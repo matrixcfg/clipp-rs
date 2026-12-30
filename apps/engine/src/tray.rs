@@ -19,6 +19,7 @@ pub(crate) use platform::{Tray, recording_sound, spawn};
 pub(crate) use platform::{check_application, run, talk_events};
 
 use anyhow::{Context, Result, bail, ensure};
+use clipp_protocol::Settings;
 
 struct ShortcutRules {
     partial_registration: bool,
@@ -51,8 +52,9 @@ pub(crate) struct Chord {
     trigger: Trigger,
 }
 
-// Slots for replay, session, bookmark, shared replay/bookmark, screenshot and alternate replay.
-type Keys = [Option<Chord>; 6];
+// Replay, session, bookmark, shared replay/bookmark, screenshot, alternate replay, preview.
+const KEY_COUNT: usize = 7;
+type Keys = [Option<Chord>; KEY_COUNT];
 
 fn chord(s: &str) -> Result<Option<Chord>> {
     if s.trim().is_empty() {
@@ -103,7 +105,7 @@ fn chord(s: &str) -> Result<Option<Chord>> {
         trigger: key.context("Shortcut needs a key")?,
     }))
 }
-pub fn validate(save: &str, session: &str, bookmark: &str, screenshot: &str) -> Result<Keys> {
+fn validate(save: &str, session: &str, bookmark: &str, screenshot: &str) -> Result<Keys> {
     let (save, session, bookmark, screenshot) = (
         chord(save)?,
         chord(session)?,
@@ -119,44 +121,59 @@ pub fn validate(save: &str, session: &str, bookmark: &str, screenshot: &str) -> 
         "Choose a separate screenshot shortcut"
     );
     if save.is_some() && save == bookmark {
-        Ok([None, session, None, save, screenshot, None])
+        Ok([None, session, None, save, screenshot, None, None])
     } else {
-        Ok([save, session, bookmark, None, screenshot, None])
+        Ok([save, session, bookmark, None, screenshot, None, None])
     }
 }
 
 #[cfg(not(target_os = "macos"))]
 impl Tray {
-    pub fn bind_saved(&self, settings: &clipp_protocol::Settings) -> Result<()> {
+    pub fn bind_saved(&self, settings: &Settings) -> Result<()> {
         self.bind(settings)
     }
 }
 
-// Preserve legacy shortcuts when the new screenshot default conflicts.
+// Preserve recording shortcuts when preview or the screenshot default conflicts.
 // Backends that install a subset report conflicts even after a successful bind.
-pub(crate) fn bind_initial(tray: &Tray, settings: &mut clipp_protocol::Settings) -> Result<()> {
-    let result = tray.bind_saved(settings);
-    if result.is_err()
-        && (!SHORTCUTS.partial_registration || bindings(settings).is_err())
-        && settings
-            .screenshot_hotkey
-            .as_ref()
-            .is_some_and(|key| !key.is_empty())
-    {
-        let screenshot = settings.screenshot_hotkey.replace(String::new());
-        if bindings(settings).is_err() {
-            settings.screenshot_hotkey = screenshot;
-        } else if let Err(error) = tray.bind_saved(settings) {
-            if !SHORTCUTS.partial_registration {
-                settings.screenshot_hotkey = screenshot;
-            }
-            return Err(error);
+pub(crate) fn bind_initial(
+    settings: &mut Settings,
+    bind: impl Fn(&Settings) -> Result<()>,
+) -> Result<()> {
+    let result = bind(settings);
+    if result.is_ok() || (SHORTCUTS.partial_registration && bindings(settings).is_ok()) {
+        return result;
+    }
+    // Win32 rolls back the entire set on a conflict. Either or both optional
+    // shortcuts may have been claimed by another application since last launch.
+    let assigned = |key: &Option<String>| key.as_ref().is_some_and(|s| !s.is_empty());
+    for (skip_preview, skip_screenshot) in [(true, false), (false, true), (true, true)] {
+        if (skip_preview && !assigned(&settings.preview_hotkey))
+            || (skip_screenshot && !assigned(&settings.screenshot_hotkey))
+        {
+            continue;
+        }
+        let mut next = settings.clone();
+        if skip_preview {
+            next.preview_hotkey = None;
+        }
+        if skip_screenshot {
+            next.screenshot_hotkey = Some(String::new());
+        }
+        if bindings(&next).is_err() {
+            continue;
+        }
+        let retry = bind(&next);
+        if retry.is_ok() || SHORTCUTS.partial_registration {
+            *settings = next;
+            retry?;
+            break;
         }
     }
     result
 }
 
-fn bindings(settings: &clipp_protocol::Settings) -> Result<Keys> {
+pub(crate) fn bindings(settings: &Settings) -> Result<Keys> {
     let mut keys = validate(
         &settings.save_hotkey,
         &settings.session_hotkey,
@@ -171,6 +188,12 @@ fn bindings(settings: &clipp_protocol::Settings) -> Result<Keys> {
         );
         keys[5] = alt;
     }
+    let preview = chord(settings.preview_hotkey.as_deref().unwrap_or_default())?;
+    ensure!(
+        preview.is_none() || !keys.contains(&preview),
+        "Choose a separate Quick Clip Preview shortcut"
+    );
+    keys[6] = preview;
 
     Ok(keys)
 }
@@ -209,24 +232,69 @@ mod tests {
     }
 
     #[test]
+    fn preview_is_opt_in_and_cannot_replace_a_recording_shortcut() {
+        let mut settings = clipp_protocol::Settings {
+            screenshot_hotkey: Some("F7".into()),
+            preferences: Some(clipp_protocol::Preferences {
+                alternate_key: "F9".into(),
+                alternate_seconds: 45,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut expected = super::bindings(&settings).unwrap();
+        assert_eq!(expected[6], None);
+        for key in ["f8", "F7", "F7 + ALT", "f9", "Ctrl+F12"] {
+            settings.preview_hotkey = Some(key.into());
+            assert!(super::bindings(&settings).is_err(), "{key}");
+        }
+        settings.preview_hotkey = Some("Ctrl+Alt+P".into());
+        expected[6] = chord("Ctrl+Alt+P").unwrap();
+        assert_eq!(super::bindings(&settings).unwrap(), expected);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn startup_preserves_recording_keys_through_optional_conflicts() {
+        for (preview_taken, screenshot_taken) in [(true, false), (false, true), (true, true)] {
+            let mut settings = Settings {
+                preview_hotkey: Some("Ctrl+Alt+P".into()),
+                screenshot_hotkey: Some("F7".into()),
+                ..Default::default()
+            };
+            let result = bind_initial(&mut settings, |candidate| {
+                let keys = super::bindings(candidate)?;
+                assert_eq!(keys[3], chord("F8")?);
+                ensure!(!screenshot_taken || keys[4].is_none(), "Screenshot in use");
+                ensure!(!preview_taken || keys[6].is_none(), "Preview in use");
+                Ok(())
+            });
+            assert!(result.is_err());
+            let keys = super::bindings(&settings).unwrap();
+            assert_eq!(keys[4].is_none(), screenshot_taken);
+            assert_eq!(keys[6].is_none(), preview_taken);
+        }
+    }
+
+    #[test]
     fn shared_shortcut_uses_one_registration() {
         let f8 = chord("F8").unwrap();
         let session = chord("Alt+F7").unwrap();
         assert_eq!(
             validate("F8", "Alt+F7", " f8 ", "F7").unwrap(),
-            [None, session, None, f8, chord("F7").unwrap(), None]
+            [None, session, None, f8, chord("F7").unwrap(), None, None]
         );
         assert_eq!(
             validate("F8", "", "Alt+F7", "").unwrap(),
-            [f8, None, session, None, None, None]
+            [f8, None, session, None, None, None, None]
         );
         assert_eq!(
             validate("", "Alt+F7", "F8", "").unwrap(),
-            [None, session, f8, None, None, None]
+            [None, session, f8, None, None, None, None]
         );
         assert_eq!(
             validate("F8", "Alt+F7", "", "").unwrap(),
-            [f8, session, None, None, None, None]
+            [f8, session, None, None, None, None, None]
         );
     }
 }

@@ -12,6 +12,59 @@ use std::{
 };
 
 #[test]
+fn latest_clip_uses_only_available_published_clips_in_library_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().into(), PathBuf::new(), PathBuf::new()).unwrap();
+    let reader = Library::open_catalog(lib.root.clone()).unwrap();
+    let media = lib.root.join("media");
+    assert_eq!(reader.latest_clip().unwrap(), None);
+    for (id, kind, created, ready) in [
+        ("Edit-a", "clip", 1, true),
+        ("Clip-a", "clip", 2, true),
+        ("Clip-b", "clip", 2, true),
+        ("Clip-c", "clip", 3, false),
+        ("Clip-d", "clip", 4, true),
+        ("Session-a", "session", 5, true),
+        ("Import-a", "import", 6, true),
+        ("Screenshot-a", "screenshot", 7, true),
+    ] {
+        let extension = if kind == "screenshot" { "png" } else { "mp4" };
+        let filename = format!("{id}.{extension}");
+        fs::write(media.join(&filename), b"x").unwrap();
+        lib.db
+            .execute(
+                "INSERT INTO clips (id,title,filename,kind,duration_ms,created_ms,bytes,ready)
+                 VALUES (?1,'Test',?2,?3,10,?4,1,?5)",
+                rusqlite::params![id, filename, kind, created, ready],
+            )
+            .unwrap();
+    }
+    fs::write(lib.root.join("outside.mp4"), b"x").unwrap();
+    lib.db
+        .execute(
+            "UPDATE clips SET filename='../outside.mp4' WHERE id='Clip-d'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        reader.latest_clip().unwrap(),
+        Some(media.join("Clip-b.mp4"))
+    );
+    lib.trash("Clip-b").unwrap();
+    assert_eq!(
+        reader.latest_clip().unwrap(),
+        Some(media.join("Clip-a.mp4"))
+    );
+    fs::remove_file(media.join("Clip-a.mp4")).unwrap();
+    assert_eq!(
+        reader.latest_clip().unwrap(),
+        Some(media.join("Edit-a.mp4"))
+    );
+    lib.trash("Edit-a").unwrap();
+    assert_eq!(reader.latest_clip().unwrap(), None);
+}
+
+#[test]
 fn game_filter_counts_before_paging_and_preserves_older_libraries() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();

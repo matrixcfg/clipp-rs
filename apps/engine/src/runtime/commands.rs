@@ -20,6 +20,7 @@ impl Engine {
         let options = settings.recording_options.take().unwrap_or_default();
         let encoding = settings.encoding.take().unwrap_or_default();
         let screenshot_hotkey = settings.screenshot_hotkey.take();
+        let preview_hotkey = Some(settings.preview_hotkey.take().unwrap_or_default());
         let mut capture = self
             .capture
             .status_for_target(&self.settings.target, self.selected_window.as_deref());
@@ -86,6 +87,7 @@ impl Engine {
             last_event: self.last.clone(),
             update: self.updates.status(),
             screenshot_hotkey,
+            preview_hotkey,
         }
     }
     fn configure(&mut self, mut next: Settings) -> Result<()> {
@@ -132,6 +134,10 @@ impl Engine {
         next.screenshot_hotkey = next
             .screenshot_hotkey
             .or_else(|| self.settings.screenshot_hotkey.clone());
+        next.preview_hotkey = next
+            .preview_hotkey
+            .or_else(|| self.settings.preview_hotkey.clone())
+            .filter(|key| !key.is_empty());
         next.validate()?;
         // Match the picker's decimal spelling before comparing sources or saving settings.
         #[cfg(unix)]
@@ -153,12 +159,7 @@ impl Engine {
                 return Ok(());
             }
         }
-        tray::validate(
-            &next.save_hotkey,
-            &next.session_hotkey,
-            &next.bookmark_hotkey,
-            next.screenshot_hotkey.as_deref().unwrap_or_default(),
-        )?;
+        tray::bindings(&next)?;
         #[cfg(windows)]
         if let Some(window) = &self.selected_window {
             window.normalize(&mut next.target);

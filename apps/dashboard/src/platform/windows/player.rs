@@ -1,5 +1,5 @@
 use super::{hwnd, wide};
-use crate::{Dashboard, features::library::timestamp};
+use crate::platform::{PlaybackView, playback_view::set_position};
 use anyhow::{Context, Result, ensure};
 use slint::ComponentHandle;
 use std::path::Path;
@@ -253,7 +253,7 @@ pub struct Player {
 
 impl Player {
     pub fn open(
-        ui: &Dashboard,
+        ui: &impl ComponentHandle,
         path: &Path,
         media: &mut Option<MediaFoundation>,
         start_progress: Option<f32>,
@@ -297,15 +297,9 @@ impl Player {
         })
     }
 
-    fn resize(&mut self, ui: &Dashboard) -> Result<()> {
+    fn resize(&mut self, ui: &impl PlaybackView) -> Result<()> {
         let scale = ui.window().scale_factor();
-        let [x, y, width, height] = [
-            ui.get_video_x(),
-            ui.get_video_y(),
-            ui.get_video_width(),
-            ui.get_video_height(),
-        ]
-        .map(|px| (px * scale).round() as i32);
+        let [x, y, width, height] = ui.video_rect().map(|px| (px * scale).round() as i32);
         let bounds = if let Some(aspect) = self.aspect {
             let w = width
                 .min((f64::from(height) * aspect).round() as i32)
@@ -335,11 +329,7 @@ impl Player {
             // Cover the vacated video margins before UpdateVideoStream can
             // block on the decoder. The child clips the overlapping area.
             if self.visible {
-                super::backdrop::fill(
-                    hwnd(ui)?,
-                    previous,
-                    ui.global::<crate::Theme>().get_player(),
-                );
+                super::backdrop::fill(hwnd(ui)?, previous, ui.theme().get_player());
             }
             let rect = RECT {
                 left: 0,
@@ -354,7 +344,7 @@ impl Player {
             };
             self.bounds = bounds;
         }
-        let cutouts = [ui.get_video_overlay(), ui.get_player_volume_overlay()].map(|overlay| {
+        let cutouts = ui.overlays().map(|overlay| {
             if overlay.width <= 0. {
                 return None;
             }
@@ -371,7 +361,7 @@ impl Player {
         let region_changed =
             self.cutouts != cutouts || (moved && cutouts.iter().any(Option::is_some));
         if region_changed {
-            let fullscreen = ui.global::<crate::Store>().get_player_fullscreen();
+            let fullscreen = ui.playback().get_player_fullscreen();
             let mut openings = cutouts;
             for (index, cutout) in cutouts.into_iter().enumerate() {
                 if moved || self.cutouts[index] != cutout {
@@ -393,7 +383,7 @@ impl Player {
         Ok(())
     }
 
-    pub fn hide(&self, ui: &Dashboard) {
+    pub fn hide(&self, ui: &impl ComponentHandle) {
         if self.visible {
             unsafe {
                 // Slint repaints the exposed area. An intervening system erase can flash white.
@@ -416,10 +406,11 @@ impl Player {
         }
     }
 
-    pub fn tick(&mut self, ui: &Dashboard) -> Result<()> {
+    pub fn tick(&mut self, ui: &impl PlaybackView) -> Result<()> {
         if !self.playback.ready()? {
             return Ok(());
         }
+        let store = ui.playback();
         if !self.visible {
             ensure!(
                 unsafe { self.playback.engine.HasVideo().as_bool() },
@@ -446,39 +437,28 @@ impl Player {
             unsafe {
                 let _ = ShowWindow(self.surface.0, SW_SHOWNA);
             }
-            ui.global::<crate::Store>()
-                .set_playback_has_audio(unsafe { self.playback.engine.HasAudio().as_bool() });
-            ui.set_playback_ready(true);
+            store.set_playback_has_audio(unsafe { self.playback.engine.HasAudio().as_bool() });
+            store.set_playback_ready(true);
         } else {
             self.resize(ui)?;
         }
         let duration = unsafe { self.playback.engine.GetDuration() };
         let position = unsafe { self.playback.engine.GetCurrentTime() };
-        if duration.is_finite() && duration > 0.0 && position.is_finite() {
-            ui.set_clip_duration(duration as f32);
-            ui.set_play_position((position / duration).clamp(0.0, 1.0) as f32);
-            ui.set_time_label(
-                format!(
-                    "{} / {}",
-                    timestamp(position as u64),
-                    timestamp(duration as u64)
+        set_position(&store, position, duration);
+        if position.is_finite()
+            && position > 0.0
+            && let Some(hwnd) = self.probe
+        {
+            let milliseconds = (position * 1000.0) as usize;
+            let _ = unsafe {
+                SetPropW(
+                    hwnd,
+                    w!("ClippRS.PlaybackMilliseconds"),
+                    Some(HANDLE(milliseconds as *mut _)),
                 )
-                .into(),
-            );
-            if position > 0.0
-                && let Some(hwnd) = self.probe
-            {
-                let milliseconds = (position * 1000.0) as usize;
-                let _ = unsafe {
-                    SetPropW(
-                        hwnd,
-                        w!("ClippRS.PlaybackMilliseconds"),
-                        Some(HANDLE(milliseconds as *mut _)),
-                    )
-                };
-            }
+            };
         }
-        ui.set_playing(self.playing());
+        store.set_playing(self.playing());
         Ok(())
     }
 
@@ -601,7 +581,7 @@ impl Player {
 }
 
 // Slint may have already painted its back buffer while Windows clipped the video child.
-fn repaint_exposed(ui: &Dashboard, bounds: [i32; 4]) {
+fn repaint_exposed(ui: &impl ComponentHandle, bounds: [i32; 4]) {
     use slint::private_unstable_api::re_exports::{LogicalRect, WindowInner};
     let [x, y, w, h] = bounds.map(|px| px as f32 / ui.window().scale_factor());
     let exposed = LogicalRect::new((x, y).into(), (w, h).into());

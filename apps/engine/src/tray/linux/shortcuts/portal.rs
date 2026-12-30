@@ -109,9 +109,16 @@ pub(super) async fn listen(
                 }
                 signal = activated.next() => signal.context("Shortcut service disconnected")?,
             };
-            if let Some(event) =
+            if let Some(mut event) =
                 bindings.activation(signal.session_handle().as_str(), signal.shortcut_id())
             {
+                if let Event::QuickPreview(token) = &mut event {
+                    *token = signal
+                        .options()
+                        .get("activation_token")
+                        .and_then(|value| <&str>::try_from(value).ok())
+                        .map(str::to_owned);
+                }
                 let _ = events.try_send(event);
             }
         }
@@ -135,6 +142,7 @@ mod tests {
         let mut keys = Keys::default();
         keys[1] = chord("Alt+F7").unwrap();
         keys[4] = chord("F7").unwrap();
+        keys[6] = chord("Ctrl+Alt+P").unwrap();
         assert_eq!(trigger(keys[1].unwrap()), "ALT+F7");
         let mut bindings = Bindings {
             session: "/current".try_into().unwrap(),
@@ -151,7 +159,12 @@ mod tests {
         assert!(bindings.activation("/current", "screenshot").is_none());
         assert!(bindings.activation("/current", "unknown").is_none());
         assert!(bindings.activation("/current", "save").is_none());
-        bindings.update("/current", ["screenshot"].into_iter());
+        assert!(bindings.activation("/current", "preview").is_none());
+        bindings.update("/current", ["screenshot", "preview"].into_iter());
+        assert!(matches!(
+            bindings.activation("/current", "preview"),
+            Some(Event::QuickPreview(None))
+        ));
         assert!(bindings.activation("/current", "session").is_none());
         assert!(matches!(
             bindings.activation("/current", "screenshot"),

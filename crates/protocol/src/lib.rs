@@ -35,6 +35,19 @@ pub const APPLICATION_AUDIO: &str = "clipp:apps";
 pub const MACOS_LOGIN_APPROVAL_NOTICE: &str =
     "Allow clipp-rs in System Settings → General → Login Items & Extensions";
 pub const VERSION: u16 = 1;
+
+/// One activation on the private pipe from the recorder to its preview window.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct ClipPreview {
+    pub path: std::path::PathBuf,
+    pub theme: AppTheme,
+    pub muted: bool,
+    pub volume: u8,
+    /// Optional focus grant from the desktop's GlobalShortcuts portal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activation_token: Option<String>,
+}
+
 #[cfg_attr(windows, path = "installation/windows.rs")]
 #[cfg_attr(target_os = "linux", path = "installation/linux.rs")]
 #[cfg_attr(target_os = "macos", path = "installation/macos.rs")]

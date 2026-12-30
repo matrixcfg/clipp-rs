@@ -283,6 +283,33 @@ def check_game_presets():
     print("Automatic capture skips disabled games and follows preset changes")
 
 
+def check_quick_preview(clip):
+    # Test scopes skip desktop shortcuts. Use the same private pipe as the recorder.
+    before = command("status")["capture"]
+
+    def visible():
+        return sp.run(["xdotool", "search", "--onlyvisible", "--name", "^Quick Clip Preview"],
+                      capture_output=True, timeout=5).stdout.strip()
+
+    with sp.Popen([dashboard, "--quick-preview"], stdin=sp.PIPE, text=True) as player:
+        try:
+            request = dict(path=str(clip), theme="oled", muted=True, volume=35)
+            print(json.dumps(request), file=player.stdin, flush=True)
+            wait_for(visible, "Quick Clip Preview did not open")
+            with (runtime / "dashboard.lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            wait_for(lambda: command("status")["capture"]["frames"] > before["frames"],
+                     "Recording stalled during preview")
+            player.stdin.close()
+            assert player.wait(timeout=10) == 0
+        finally:
+            if player.poll() is None:
+                player.terminate()
+    after = command("status")["capture"]
+    assert after["recording"] and after["encoder_pid"] == before["encoder_pid"]
+    print("Quick Clip Preview opened and closed during recording with the dashboard closed")
+
+
 def exercise():
     app = sp.Popen([engine, "--background"] if engine_only else [dashboard, "--software-rendering"])
     try:
@@ -316,6 +343,7 @@ def exercise():
                 sender.sendto(b"quit", str(runtime / "dashboard.sock"))
             assert app.wait(timeout=10) == 0
             print("Dashboard activation and exit passed")
+            check_quick_preview(media("Clip-*.mp4"))
         assert command("status")["capture"]["recording"]
         time.sleep(1)
         command("bookmark")

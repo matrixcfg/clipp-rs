@@ -52,6 +52,11 @@ impl From<&Settings> for Shortcuts {
             replay: settings.save_hotkey.as_str().into(),
             session: settings.session_hotkey.as_str().into(),
             bookmark: settings.bookmark_hotkey.as_str().into(),
+            preview: settings
+                .preview_hotkey
+                .as_deref()
+                .unwrap_or_default()
+                .into(),
             screenshot: settings
                 .screenshot_hotkey
                 .as_deref()
@@ -75,12 +80,17 @@ impl Shortcuts {
         if let Some(key) = &mut settings.screenshot_hotkey {
             *key = self.screenshot.to_string();
         }
+        if let Some(key) = &mut settings.preview_hotkey {
+            *key = self.preview.to_string();
+        }
     }
 }
 
 pub(crate) fn populate_shortcuts(ui: &Dashboard, settings: &Settings, shortcuts: Shortcuts) {
     ui.global::<Store>()
         .set_has_screenshot_support(settings.screenshot_hotkey.is_some());
+    ui.global::<Store>()
+        .set_has_quick_preview(settings.preview_hotkey.is_some());
     ui.set_saved_shortcuts(shortcuts);
     ui.set_save_keycaps(keycaps(&settings.save_hotkey));
     ui.set_session_keycaps(keycaps(&settings.session_hotkey));
@@ -833,6 +843,7 @@ mod tests {
     fn editing_one_shortcut_preserves_other_saved_values_verbatim() {
         let original = Settings {
             save_hotkey: "control + alt + F0008".into(),
+            preview_hotkey: Some("Ctrl+Alt+P".into()),
             bookmark_hotkey: String::new(),
             fps: 25,
             ..Settings::default()
@@ -848,6 +859,20 @@ mod tests {
                 ..original
             }
         );
+    }
+
+    #[test]
+    fn preview_shortcut_can_be_set_and_cleared_on_supported_recorders() {
+        let mut settings = Settings::default();
+        let mut shortcuts = Shortcuts::from(&settings);
+        shortcuts.preview = "Ctrl+Alt+P".into();
+        shortcuts.apply(&mut settings);
+        assert_eq!(settings.preview_hotkey, None);
+        settings.preview_hotkey = Some(String::new());
+        shortcuts.apply(&mut settings);
+        assert_eq!(Shortcuts::from(&settings).preview, "Ctrl+Alt+P");
+        Shortcuts::from(&Settings::default()).apply(&mut settings);
+        assert_eq!(settings.preview_hotkey.as_deref(), Some(""));
     }
 
     #[test]

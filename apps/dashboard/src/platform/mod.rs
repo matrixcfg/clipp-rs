@@ -1,6 +1,8 @@
 pub(crate) mod client;
 pub(crate) mod clipboard;
 pub(crate) mod filmstrip;
+mod playback_view;
+use playback_view::PlaybackView;
 
 #[cfg(target_os = "linux")]
 mod linux;

@@ -2,7 +2,7 @@
 #import "desktop.m"
 #include <assert.h>
 
-static const int expected[] = {7, 4, 0, 1, 2, 1, 6};
+static const int expected[] = {-2, 4, 0, 1, 2, 1, -1};
 static size_t delivered;
 
 static bool receive(const void *queue, int event) {

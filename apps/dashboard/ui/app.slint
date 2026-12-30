@@ -15,6 +15,7 @@ import { Settings } from "features/settings.slint";
 import { RecorderMenu } from "features/recorder-menu.slint";
 
 export { Theme } from "shared/tokens.slint";
+export { QuickPreview } from "features/quick-preview.slint";
 export { AppPage, AudioApp, ClipCard, ClipGroup, PresetField, PresetGroup, PresetItem, SettingsSection, Shortcuts, Store, UpdateAction, UpdateView } from "shared/models.slint";
 
 export component Dashboard inherits Window {
@@ -42,7 +43,6 @@ export component Dashboard inherits Window {
     callback refresh-player;
     changed page => { root.recorder-menu-open = false; Store.selected-ids = []; }
     changed immersive => { root.recorder-menu-open = false; }
-    out property <brush> player-surface: Theme.surface;
     private property <VideoOverlay> fullscreen-overlay;
     private property <VideoOverlay> volume-overlay;
     out property <VideoOverlay> player-volume-overlay: {

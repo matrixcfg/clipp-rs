@@ -1,9 +1,9 @@
 //! AVFoundation supplies playback timing and audio. Slint pulls only the
 //! latest frame and owns its RGBA buffer. Hover previews use their own timer.
 mod software;
-use crate::{Dashboard, platform::filmstrip::Info};
+use crate::platform::{PlaybackView, filmstrip::Info};
 use anyhow::{Context, Result, ensure};
-use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode};
+use slint::{Image, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode};
 use std::{
     cell::{Cell, RefCell},
     ffi::{CString, c_char, c_void},
@@ -48,6 +48,7 @@ unsafe extern "C" {
 }
 
 type Pixels = SharedPixelBuffer<Rgba8Pixel>;
+type WindowSize = Box<dyn Fn() -> Option<slint::PhysicalSize>>;
 
 extern "C" fn allocate(destination: *mut c_void, width: u32, height: u32) -> *mut u8 {
     if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) {
@@ -75,7 +76,7 @@ pub(crate) struct Player {
     software: RefCell<Option<software::Decoder>>,
     buffering: Cell<Option<Instant>>,
     context: Rc<ContextRef>,
-    window: Option<slint::Weak<Dashboard>>,
+    window_size: Option<WindowSize>,
     repaint: Timer,
     time: Cell<PlayerTime>,
     playing: Cell<bool>,
@@ -87,20 +88,30 @@ pub(crate) struct Player {
 
 impl Player {
     pub fn open(
-        ui: &Dashboard,
+        ui: &impl PlaybackView,
         path: &Path,
         media: &mut Option<PlaybackRuntime>,
         start_progress: Option<f32>,
         muted: bool,
         volume: u8,
     ) -> Result<Self> {
-        let mut player = Self::load(Some(ui), path, media, muted, volume)?;
+        let window = ui.as_weak();
+        let size = Box::new(move || window.upgrade().map(|ui| ui.window().size()));
+        let mut player = Self::load(Some(size), path, media, muted, volume)?;
+        let weak = ui.as_weak();
+        player
+            .repaint
+            .start(TimerMode::Repeated, Duration::from_millis(16), move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.refresh();
+                }
+            });
         player.start_progress = start_progress.unwrap_or_default();
         Ok(player)
     }
 
     pub(in crate::platform) fn load(
-        ui: Option<&Dashboard>,
+        window_size: Option<WindowSize>,
         path: &Path,
         media: &mut Option<PlaybackRuntime>,
         muted: bool,
@@ -117,23 +128,14 @@ impl Player {
         };
         let handle = NonNull::new(unsafe { clipp_player_open(filename.as_ptr(), muted, volume) })
             .context("Could not open this clip in AVFoundation")?;
-        let repaint = Timer::default();
-        if let Some(ui) = ui {
-            let weak = ui.as_weak();
-            repaint.start(TimerMode::Repeated, Duration::from_millis(16), move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.invoke_refresh_player();
-                }
-            });
-        }
         Ok(Self {
             handle,
             path: path.to_owned(),
             software: RefCell::default(),
             buffering: Cell::default(),
             context: runtime.0.clone(),
-            window: ui.map(ComponentHandle::as_weak),
-            repaint,
+            window_size,
+            repaint: Timer::default(),
             time: Cell::default(),
             playing: Cell::new(true),
             rate: Cell::new(1.),
@@ -144,11 +146,8 @@ impl Player {
     }
 
     fn bounds(&self) -> (u32, u32) {
-        match self.window.as_ref().and_then(slint::Weak::upgrade) {
-            Some(ui) => {
-                let size = ui.window().size();
-                (size.width.clamp(1, 4096), size.height.clamp(1, 4096))
-            }
+        match self.window_size.as_ref().and_then(|size| size()) {
+            Some(size) => (size.width.clamp(1, 4096), size.height.clamp(1, 4096)),
             None => (640, 480),
         }
     }

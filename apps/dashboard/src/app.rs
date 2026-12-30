@@ -5,6 +5,7 @@ mod navigation;
 mod playback;
 mod presets;
 mod previews;
+mod quick_preview;
 mod recorder;
 mod resize;
 mod updates;
@@ -72,6 +73,13 @@ struct App {
 
 pub(crate) fn run() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
+    if args.next_if(|arg| arg == "--quick-preview").is_some() {
+        ensure!(args.next().is_none(), "Unexpected preview arguments");
+        if clipp_protocol::installation_in_progress() {
+            return Ok(());
+        }
+        return quick_preview::run();
+    }
     #[cfg(target_os = "macos")]
     if args.next_if(|arg| arg == "--check-application").is_some() {
         ensure!(args.next().is_none(), "Unexpected startup check arguments");
@@ -165,11 +173,14 @@ fn launch_dashboard(
     retry_software()
 }
 
-fn create_dashboard(accelerated: bool) -> Result<Dashboard> {
+fn backend(accelerated: bool) -> slint::BackendSelector {
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name(if accelerated { "femtovg" } else { "software" }.into())
-        .select()?;
+}
+
+fn create_dashboard(accelerated: bool) -> Result<Dashboard> {
+    backend(accelerated).select()?;
     let ui = Dashboard::new()?;
     crate::platform::configure(&ui);
     Ok(ui)
