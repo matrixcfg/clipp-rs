@@ -35,8 +35,10 @@ fn callbacks(ui: &impl PlaybackView) -> gst_app::AppSinkCallbacks {
         if !pending.swap(true, Ordering::Relaxed) {
             let pending = pending.clone();
             let _ = weak.upgrade_in_event_loop(move |ui| {
-                pending.store(false, Ordering::Relaxed);
+                // Keep the repaint pending while copying the frame. Otherwise a fast
+                // producer can keep the event loop draining callbacks ahead of input.
                 ui.refresh();
+                pending.store(false, Ordering::Relaxed);
             });
         }
         Ok(gst::FlowSuccess::Ok)
