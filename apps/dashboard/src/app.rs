@@ -245,7 +245,7 @@ fn run_window(
         {
             return EventResult::PreventDefault;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if let Some(frame) = instance.as_mut()
             && frame.handle(&ui, event)
         {
