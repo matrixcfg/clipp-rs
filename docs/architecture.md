@@ -290,18 +290,20 @@ scrubbing, the playhead follows the pointer directly. The player requests the
 latest preview frame when the previous seek finishes. Releasing the pointer
 seeks to the selected frame immediately.
 
-The dashboard sends the source ID, start and exclusive end in microseconds, audio choice, quality,
-optional crop, size limit and destination to the engine. The dashboard and
-engine use the [same crop calculation](../crates/protocol/src/crop.rs) to map
-position and either a preset zoom or freeform dimensions to even pixels after
-video rotation. Freeform crops preserve the source pixel aspect ratio. While
-framing, the player shows the full source with guides aligned to the picture
-inside any letterboxing. Slint handles input on all platforms. Windows draws
-the same guides in a click-through layer over the native video surface.
-The worker crops before scaling to the selected quality. A single render can be queued
-or running. Its token and progress travel in Status independently of recorder
-notices. Closing the dashboard releases the preview and leaves the job with the
-library worker.
+The [crop editor](../apps/dashboard/src/app/editor/crop.rs) keeps the selection
+in source pixels after display rotation. The player maps that rectangle onto
+the picture inside any letterboxing. Slint handles input on all platforms.
+Windows draws the same guides over the native video in a click-through layer.
+
+The dashboard sends the source ID, start and exclusive end in microseconds,
+audio choice, quality, optional [crop](../crates/protocol/src/crop.rs), size
+limit and destination to the engine. The engine checks that the rectangle
+fits the source and uses even pixel coordinates and dimensions. FFmpeg crops
+before scaling and preserves the display ratio of fixed presets.
+
+Only one render can be queued or running. Its token and progress travel in
+Status independently of recorder notices. Closing the dashboard releases
+the preview and leaves the job with the library worker.
 
 The worker encodes H.264 and optional stereo AAC into a staging file. Keeping
 all tracks copies compatible AAC for full-length, uncapped exports. Trims and
