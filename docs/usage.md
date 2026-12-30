@@ -48,7 +48,8 @@ fills as you record. Shortcuts work with the dashboard closed.
 
 Open **Keyboard shortcuts**, select **Quick Clip Preview** and press an unused
 combination. With the recorder running, press it to play the latest saved replay
-or edited clip in a separate, resizable window. The dashboard can stay closed.
+or edited clip in a [resizable preview window](images/quick-clip-preview.png).
+The dashboard can stay closed.
 Press the shortcut again to restart playback with the newest saved clip.
 Sessions, imports, screenshots, unfinished saves and items in Trash are skipped.
 
@@ -59,6 +60,11 @@ Changing volume in this window only affects the preview.
 
 Recording continues while you watch. If you're recording a whole display,
 the preview can appear in the recording like any other window on that display.
+
+The preview screenshot shows a frame from *Riviera drive*, a demo edited from
+footage by [Klen](https://www.youtube.com/watch?v=hNTi9YfHhn0) and
+[Mateus PC](https://www.youtube.com/watch?v=NfYc92hasLY)
+([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
 
 ## Record a session
 
