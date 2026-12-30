@@ -1,113 +1,96 @@
 use serde::{Deserialize, Serialize};
 
-/// Position is a fraction of the available travel on each axis.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+/// A chroma-aligned rectangle in source pixels, after display rotation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Crop {
-    pub aspect: Aspect,
-    pub x: f32,
-    pub y: f32,
-    pub zoom: u16,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub aspect: CropAspect,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+impl Crop {
+    pub fn fits(self, size: VideoSize) -> bool {
+        let fits = |start: u32, length: u32, limit: u32| {
+            start.is_multiple_of(2)
+                && length.is_multiple_of(2)
+                && length > 0
+                && length <= limit
+                && start <= limit - length
+        };
+        fits(self.x, self.width, size.width) && fits(self.y, self.height, size.height)
+    }
+}
+
+/// Fixed presets keep their display ratio after rounding to even pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Aspect {
+pub enum CropAspect {
+    Free,
     Portrait,
     Square,
-    /// Dimensions in oriented source pixels, including any resizing by the user.
-    Free {
-        width: u32,
-        height: u32,
-    },
 }
 
-impl Aspect {
-    pub fn fixed_ratio(self) -> Option<f32> {
+impl CropAspect {
+    pub fn ratio(self) -> Option<f32> {
         match self {
+            Self::Free => None,
             Self::Portrait => Some(9. / 16.),
             Self::Square => Some(1.),
-            Self::Free { .. } => None,
         }
     }
 }
 
-/// Fields from the first non-cover video stream in FFprobe.
-#[derive(Clone, Debug, Default, Deserialize)]
+/// Dimensions seen by FFmpeg filters, which run after autorotation.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(from = "Stream")]
 pub struct VideoSize {
-    #[serde(default)]
     pub width: u32,
-    #[serde(default)]
     pub height: u32,
+    pub pixel_aspect: f32,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Stream {
+    width: u32,
+    height: u32,
     sample_aspect_ratio: Option<String>,
-    #[serde(default)]
     side_data_list: Vec<SideData>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Deserialize)]
 struct SideData {
     rotation: Option<i32>,
 }
 
-impl VideoSize {
-    // FFmpeg autorotates before applying video filters.
-    pub fn oriented(&self) -> (u32, u32, f32) {
-        let sar = self
+impl From<Stream> for VideoSize {
+    fn from(stream: Stream) -> Self {
+        let pixel_aspect = stream
             .sample_aspect_ratio
-            .as_deref()
             .and_then(|s| {
                 let (n, d) = s.split_once(':')?;
                 let ratio = n.parse::<u32>().ok()? as f32 / d.parse::<u32>().ok()? as f32;
                 (ratio.is_finite() && ratio > 0.).then_some(ratio)
             })
             .unwrap_or(1.);
-        if self
+        let mut size = Self {
+            width: stream.width,
+            height: stream.height,
+            pixel_aspect,
+        };
+        if stream
             .side_data_list
             .iter()
-            .any(|side| side.rotation.is_some_and(|r| r.rem_euclid(180) == 90))
+            .filter_map(|s| s.rotation)
+            .any(|r| r.rem_euclid(180) == 90)
         {
-            (self.height, self.width, 1. / sar)
-        } else {
-            (self.width, self.height, sar)
+            std::mem::swap(&mut size.width, &mut size.height);
+            size.pixel_aspect = pixel_aspect.recip();
         }
-    }
-}
-
-impl Crop {
-    /// Chroma-aligned x, y, width and height in the oriented source.
-    pub fn rect(self, size: &VideoSize) -> Option<[u32; 4]> {
-        if !(100..=300).contains(&self.zoom)
-            || ![self.x, self.y].iter().all(|v| (0.0..=1.0).contains(v))
-        {
-            return None;
-        }
-        let (w, h, sar) = size.oriented();
-        if w < 2 || h < 2 {
-            return None;
-        }
-        let even = |n: f32| (n / 2.).round() as u32 * 2;
-        let (width, height) = match self.aspect {
-            Aspect::Free { width, height } => {
-                if self.zoom != 100 || width > w || height > h || width < 2 || height < 2 {
-                    return None;
-                }
-                (width & !1, height & !1)
-            }
-            fixed => {
-                let ratio = fixed.fixed_ratio()? / sar;
-                let scale = 100. / f32::from(self.zoom);
-                let width = even((w as f32).min(h as f32 * ratio) * scale).clamp(2, w & !1);
-                let height = even((h as f32).min(w as f32 / ratio) * scale).clamp(2, h & !1);
-                (width, height)
-            }
-        };
-        let offset = |span: u32, pos: f32| even(span as f32 * pos).min(span & !1);
-        Some([
-            offset(w - width, self.x),
-            offset(h - height, self.y),
-            width,
-            height,
-        ])
+        size
     }
 }
 
@@ -117,51 +100,39 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn free_crop_is_bounded_by_the_oriented_source() {
-        let size = serde_json::from_value(json!({
-            "width": 1280, "height": 720, "side_data_list": [{"rotation": 90}]
+    fn rotation_swaps_dimensions_and_inverts_pixel_aspect() {
+        let size: VideoSize = serde_json::from_value(json!({
+            "width": 720, "height": 576, "sample_aspect_ratio": "16:15",
+            "side_data_list": [{}, {"rotation": -90}]
         }))
         .unwrap();
-        let rect = |width, height| {
-            Crop {
-                aspect: Aspect::Free { width, height },
-                x: 1.,
-                y: 0.5,
-                zoom: 100,
-            }
-            .rect(&size)
-        };
-        assert_eq!(rect(501, 904), Some([220, 188, 500, 904]));
-        assert!(rect(722, 904).is_none());
-        assert!(rect(500, 0).is_none());
+        assert_eq!((size.width, size.height), (576, 720));
+        assert!((size.pixel_aspect - 15. / 16.).abs() < 1e-6);
     }
 
     #[test]
-    fn framing_tracks_display_rotation_and_pixel_aspect() {
-        let size = |value| serde_json::from_value::<VideoSize>(value).unwrap();
-        let landscape = size(json!({"width":1920, "height":1080}));
-        let rotated =
-            size(json!({"width":1920, "height":1080, "side_data_list":[{"rotation":-90}]}));
-        let wide = size(json!({"width":720, "height":576, "sample_aspect_ratio":"16:15"}));
-        let mut crop = Crop {
-            aspect: Aspect::Portrait,
-            x: 0.5,
-            y: 0.5,
-            zoom: 100,
+    fn crop_must_be_even_nonempty_and_fully_inside_the_picture() {
+        let size = VideoSize {
+            width: 641,
+            height: 360,
+            pixel_aspect: 1.,
         };
-        assert_eq!(crop.rect(&landscape), Some([656, 0, 608, 1080]));
-        assert_eq!(crop.rect(&rotated), Some([0, 0, 1080, 1920]));
-        crop.aspect = Aspect::Square;
-        assert_eq!(crop.rect(&wide), Some([90, 0, 540, 576]));
-        crop.y = 1.;
-        assert_eq!(crop.rect(&rotated), Some([0, 840, 1080, 1080]));
-        crop.x = 0.;
-        crop.zoom = 200;
-        assert_eq!(crop.rect(&landscape), Some([0, 540, 540, 540]));
-        crop.zoom = 0;
-        assert!(crop.rect(&landscape).is_none());
-        crop.zoom = 100;
-        crop.x = 1.01;
-        assert!(crop.rect(&landscape).is_none());
+        let fits = |x, y, width, height| {
+            Crop {
+                x,
+                y,
+                width,
+                height,
+                aspect: CropAspect::Free,
+            }
+            .fits(size)
+        };
+        assert!(fits(200, 40, 440, 320));
+        assert!(!fits(201, 40, 440, 320));
+        assert!(!fits(200, 40, 440, 319));
+        assert!(!fits(200, 40, 0, 320));
+        assert!(!fits(200, 42, 440, 320));
+        assert!(!fits(u32::MAX - 1, 0, 2, 2));
+        assert!(!fits(2, 0, u32::MAX - 1, 2));
     }
 }

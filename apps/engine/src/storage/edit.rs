@@ -5,7 +5,8 @@ use super::{
 };
 use crate::{media_process::mp4_metadata, work::Render};
 use clipp_protocol::{
-    Clip, ClipEdit, EditAudio, EditOutput, MAX_EDIT_TITLE_CHARS, Quality, RenderState,
+    Clip, ClipEdit, Crop, EditAudio, EditOutput, MAX_EDIT_TITLE_CHARS, Quality, RenderState,
+    VideoSize,
     media::{file_input, media_command, run_media},
 };
 use std::{
@@ -293,20 +294,7 @@ impl Library {
                 if height.is_none() {
                     command.args(["-x264-params", "sync-lookahead=2"]);
                 }
-                let scale = height.map_or_else(
-                    || "scale=ceil(iw/2)*2:ceil(ih/2)*2".into(),
-                    |h| format!("scale=-2:min({h}\\,ceil(ih/2)*2)"),
-                );
-                let mut filter = super::video::share_filter(&scale);
-                if let Some(crop) = edit.crop {
-                    let [x, y, w, h] = crop.rect(&input.size).ok_or("Invalid video crop")?;
-                    filter = format!("crop={w}:{h}:{x}:{y},{filter}");
-                    // Fixed presets may need a small correction after chroma alignment.
-                    if let Some(dar) = crop.aspect.fixed_ratio() {
-                        filter.push_str(&format!(",setdar={dar}"));
-                    }
-                }
-                command.args(["-vf", &filter]);
+                command.args(["-vf", &video_filter(input.size, edit.crop, height)?]);
                 if let Some((_, rate)) = budget {
                     // Leave headroom for the initial VBV burst, container and encoder delay.
                     command.args([
@@ -390,6 +378,34 @@ impl Library {
         }
         Err("The clip exceeds the size limit. Shorten it or raise the limit.".into())
     }
+}
+
+fn video_filter(
+    size: VideoSize,
+    crop: Option<Crop>,
+    height: Option<u32>,
+) -> Result<String, String> {
+    let scale = height.map_or_else(
+        || "scale=ceil(iw/2)*2:ceil(ih/2)*2".into(),
+        |h| format!("scale=-2:min({h}\\,ceil(ih/2)*2)"),
+    );
+    let scale = super::video::share_filter(&scale);
+    let Some(crop) = crop else { return Ok(scale) };
+    if !crop.fits(size) {
+        return Err("Invalid video crop".into());
+    }
+    let Crop {
+        x,
+        y,
+        width,
+        height,
+        aspect,
+    } = crop;
+    let mut filter = format!("crop={width}:{height}:{x}:{y},{scale}");
+    if let Some(ratio) = aspect.ratio() {
+        filter.push_str(&format!(",setdar={ratio}"));
+    }
+    Ok(filter)
 }
 
 fn video_budget(edit: &ClipEdit, audio_rate: u64) -> Result<Option<(u64, u64)>, String> {

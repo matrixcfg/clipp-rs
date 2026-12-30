@@ -1,7 +1,7 @@
 mod artwork;
 mod crop;
 pub use artwork::{artwork_path, icon_path};
-pub use crop::{Aspect, Crop, VideoSize};
+pub use crop::{Crop, CropAspect, VideoSize};
 pub mod media;
 pub mod mixer;
 mod model;

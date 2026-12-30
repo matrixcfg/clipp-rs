@@ -124,7 +124,7 @@ impl Library {
         );
         Ok(VideoInfo {
             mix,
-            size: video.size.clone(),
+            size: video.size,
             game: probed
                 .format
                 .tags

@@ -1,4 +1,4 @@
-use super::{App, Dashboard, Editor, message};
+use super::{App, Dashboard, Editor, crop, message};
 use crate::{
     features::library::export_name,
     platform::{
@@ -135,10 +135,7 @@ impl App {
             (None, None)
         } else {
             match size_limit(editor.get_size_index(), &editor.get_custom_size()) {
-                Ok(limit) => (
-                    limit,
-                    editor.get_crop().request().filter(|_| editor.get_cropped()),
-                ),
+                Ok(limit) => (limit, crop::request(&editor)),
                 Err(e) => return self.feedback(ui, &clip.id, e, true),
             }
         };

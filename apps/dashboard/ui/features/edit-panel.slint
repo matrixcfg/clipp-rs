@@ -6,7 +6,7 @@ import { DropDown } from "../shared/dropdown.slint";
 import { ScrollView } from "std-widgets.slint";
 import { RecordingLevel } from "recording-level.slint";
 import { CropPanel } from "edit-crop.slint";
-import { Editor } from "editor-model.slint";
+import { Editor, EditorTab } from "editor-model.slint";
 
 component Label inherits Text {
     font-size: 12px; font-weight: 550; color: Theme.muted; vertical-alignment: center;
@@ -60,24 +60,27 @@ component EditorModes inherits Rectangle {
     accessible-role: radio-group; accessible-label: "Editor panel";
     HorizontalLayout {
         padding: 2px; spacing: 2px;
-        for name[index] in ["Clip", "Crop", "Mixer"]: Action {
-            property <bool> edited: index == 1 ? Editor.cropped : index == 2 && Editor.adjusted;
-            label: self.edited ? name + ", edited" : name;
+        for tab in [
+            {id: EditorTab.clip, name: "Clip"},
+            {id: EditorTab.crop, name: "Crop"},
+            {id: EditorTab.mixer, name: "Mixer"}
+        ]: Action {
+            property <bool> edited: tab.id == EditorTab.crop ? Editor.cropped : tab.id == EditorTab.mixer && Editor.adjusted;
+            label: self.edited ? tab.name + ", edited" : tab.name;
             display-text: ""; height: 28px; min-width: 0px; preferred-width: 0px;
             horizontal-stretch: 1; border-radius: Theme.radius - 2px;
             accessible-role: radio-button; accessible-checkable: true; accessible-checked: self.selected;
-            enabled: index == 0 || (index == 1 ? Editor.ready && Editor.source-aspect > 0 : Editor.faders.length > 0);
-            selected: Editor.panel == index;
+            enabled: tab.id == EditorTab.clip || (tab.id == EditorTab.crop
+                ? Editor.ready && Editor.source-aspect > 0 : Editor.faders.length > 0);
+            selected: Editor.panel == tab.id;
             background: Theme.high-contrast ? transparent : self.focus-visible ? Theme.focus-fill
                 : self.selected ? Theme.track : self.hovered ? Theme.raised-hover : transparent;
             clicked => {
-                Editor.preview-crop = false;
-                Editor.panel = index;
-                if index == 1 && Editor.crop.preset == 0 { Editor.select-crop(3); }
+                Editor.select-panel(tab.id);
                 if !self.focus-visible { root.focus-player(); }
             }
             caption := Text {
-                text: name; font-size: 12px; font-weight: parent.selected ? 600 : 500;
+                text: tab.name; font-size: 12px; font-weight: parent.selected ? 600 : 500;
                 color: parent.selected || parent.focus-visible || parent.hovered ? Theme.text : Theme.muted;
                 width: self.preferred-width; x: (parent.width - self.width) / 2;
                 vertical-alignment: center;
@@ -145,13 +148,13 @@ export component EditPanel inherits Rectangle {
             }
         }
         EditorModes { focus-player => { root.focus-player(); } }
-        if Editor.panel == 1: CropPanel { compact: root.compact; focus-player => { root.focus-player(); } }
-        if Editor.panel == 0: VerticalLayout {
+        if Editor.panel == EditorTab.crop: CropPanel { compact: root.compact; focus-player => { root.focus-player(); } }
+        if Editor.panel == EditorTab.clip: VerticalLayout {
             spacing: 5px;
             Label { text: "Clip title"; }
             Field { label: "Clip title"; value <=> Editor.title; }
         }
-        if Editor.panel != 1: VerticalLayout {
+        if Editor.panel != EditorTab.crop: VerticalLayout {
             spacing: 5px;
             HorizontalLayout {
                 height: root.compact ? 20px : 24px; spacing: 4px;
@@ -203,7 +206,7 @@ export component EditPanel inherits Rectangle {
                 }
             }
         }
-        if Editor.panel == 0: VerticalLayout {
+        if Editor.panel == EditorTab.clip: VerticalLayout {
             spacing: 5px;
             Label { text: "Video quality"; }
             DropDown {
@@ -212,7 +215,7 @@ export component EditPanel inherits Rectangle {
                 current-index <=> Editor.quality;
             }
         }
-        if Editor.panel == 0: VerticalLayout {
+        if Editor.panel == EditorTab.clip: VerticalLayout {
             spacing: 5px;
             Label { text: "File size limit"; }
             HorizontalLayout {
@@ -227,7 +230,7 @@ export component EditPanel inherits Rectangle {
                 }
             }
         }
-        if Editor.panel == 0: Rectangle { vertical-stretch: 1; min-height: 0; }
+        if Editor.panel == EditorTab.clip: Rectangle { vertical-stretch: 1; min-height: 0; }
         if Editor.rendering: VerticalLayout {
             spacing: 6px;
             HorizontalLayout {
