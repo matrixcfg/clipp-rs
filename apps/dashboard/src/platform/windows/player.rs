@@ -73,7 +73,9 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
     }
 }
 
+mod crop;
 mod edge;
+mod overlay;
 
 struct Surface(HWND);
 
@@ -255,7 +257,7 @@ pub struct Player {
     cutouts: [Option<OverlayCutout>; 2],
     aspect: Option<f64>,
     crop: MFVideoNormalizedRect,
-    guides: Option<edge::Guides>,
+    guides: Option<crop::Guides>,
     visible: bool,
     probe: Option<HWND>,
 }
@@ -401,17 +403,7 @@ impl Player {
             self.surface.set_cutouts(width, height, openings)?;
             self.cutouts = cutouts;
         }
-        if ui.editor().get_framing() {
-            self.guides = Some(edge::Guides::update(
-                self.guides.take(),
-                ui,
-                bounds,
-                cutouts,
-                moved || region_changed,
-            )?);
-        } else {
-            self.guides = None;
-        }
+        self.update_guides(ui, moved, region_changed)?;
         if self.visible && (moved || region_changed) {
             repaint_exposed(ui, previous);
         }
