@@ -370,6 +370,11 @@ pub(super) fn attach(ui: &Dashboard, app: &Rc<RefCell<App>>) {
             .filter(|path| path.is_file());
         #[cfg(windows)]
         let started = path.is_some_and(|path| dialogs::drag_file(&ui, &path).is_ok());
+        #[cfg(target_os = "macos")]
+        let started = {
+            drop(app);
+            path.is_some_and(|path| dialogs::drag_file(&path))
+        };
         #[cfg(target_os = "linux")]
         let started = path
             .zip(app.drag.as_mut())

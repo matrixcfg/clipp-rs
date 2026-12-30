@@ -4,6 +4,9 @@ use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, Messag
 use slint::{ComponentHandle, winit_030::WinitWindowAccessor};
 use std::{ffi::OsStr, path::PathBuf};
 
+#[cfg(target_os = "macos")]
+pub(crate) use super::super::macos::drag_file;
+
 fn dialog(ui: &Dashboard) -> FileDialog {
     ui.window()
         .with_winit_window(|w| FileDialog::new().set_parent(w))

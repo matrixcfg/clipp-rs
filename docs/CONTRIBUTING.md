@@ -177,8 +177,10 @@ of published evidence.
   output in a compatible player. Measure CPU, GPU, memory, dropped frames and
   audio drift with the dashboard open and closed, including sleep and wake.
 - Verify global shortcuts, menu, notifications, clipboard, dialogs, startup
-  and removal of the login item. Test first launch from a downloaded image
-  and a signed upgrade under a standard account.
+  and removal of the login item. Drag a clip to Finder and confirm the original
+  stays in the library. Press Esc during a second drag to check cancellation.
+  Test first launch from a downloaded image and a signed upgrade under a
+  standard account.
 
 ### Windows
 

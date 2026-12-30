@@ -29,6 +29,15 @@ pub(crate) const FORMATS: [VideoFormat; 3] =
 unsafe extern "C" {
     fn clipp_reduced_motion() -> bool;
     fn clipp_bundle_executable(path: *const c_char, buffer: *mut u8, capacity: usize) -> usize;
+    fn clipp_drag_file(path: *const c_char) -> bool;
+}
+
+pub(crate) fn drag_file(path: &Path) -> bool {
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: the dashboard calls on the AppKit thread and the URL copies the path.
+    unsafe { clipp_drag_file(path.as_ptr()) }
 }
 
 pub(crate) fn start_at_login() -> Result<()> {
