@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-GPLv3-30A46C?style=flat-square" alt="License: GPLv3"></a>
+  <a href="https://discord.gg/fX5yC8CduV"><img src="https://img.shields.io/badge/Discord-5865F2?style=flat-square&amp;logo=discord&amp;logoColor=white" alt="Join Discord"></a>
   <a href="https://github.com/ohne-b/clipp-rs/releases"><img src="https://img.shields.io/badge/Download-30A46C?style=flat-square&amp;logo=github&amp;logoColor=white" alt="Download clipp-rs"></a>
 </p>
 
